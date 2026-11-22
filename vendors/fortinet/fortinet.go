@@ -17,6 +17,7 @@ type FortiOS struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var _ driver.ConfigReader = FortiOS{}
@@ -33,15 +34,17 @@ func Grammar() terminal.Grammar {
 	})
 	g.Login.Banner = append(g.Login.Banner, terminal.Rule{Name: "press_any_key", Pattern: `(?i)Press any key to continue[^\r\n]*`, Reply: terminal.Key(" ")},
 		terminal.Rule{Name: "accept_disclaimer", Pattern: `(?i)\(Press 'a' to accept\)\s*:?`, Reply: terminal.Key("a")})
+	g.Logout = "exit"
 	return g
 }
 
 // New returns the FortiOS platform.
 func New() FortiOS {
 	return FortiOS{
-		Base:       driver.NewBase("fortinet", Grammar()),
-		ConfigRead: family.ConfigRead{Command: family.Command("show full-configuration", 10*time.Minute)},
-		Verbs:      driver.Verbs{"get", "show"},
+		Base:        driver.NewBase("fortinet", Grammar()),
+		ConfigRead:  family.ConfigRead{Command: family.Command("show full-configuration", 10*time.Minute)},
+		Verbs:       driver.Verbs{"get", "show"},
+		Fingerprint: driver.Fingerprint{Probe: "get system status", Output: regexp.MustCompile(`(?m)^Version:\s*Forti`)},
 		Matcher: driver.Matcher{Any: []driver.Matcher{
 			{Vendor: regexp.MustCompile(`\bfortigate\b`)},
 			{Vendor: regexp.MustCompile(`\bfortinet\b`), OS: regexp.MustCompile(`^fortios$`)},

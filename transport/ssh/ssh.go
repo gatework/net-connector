@@ -81,41 +81,14 @@ func New(o Options) (*Dialer, error) {
 // Dial connects, authenticates, requests a PTY of size w and starts a
 // shell.
 func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth, w transport.Window) (io.ReadWriteCloser, error) {
-	var closers []io.Closer
-	fail := func(err error) (io.ReadWriteCloser, error) {
-		for _, c := range slices.Backward(closers) {
-			_ = c.Close()
-		}
+	c, closers, err := d.connect(ctx, t, a)
+	if err != nil {
 		return nil, err
 	}
-	dial := func(ctx context.Context, addr string) (net.Conn, error) {
-		var nd net.Dialer
-		return nd.DialContext(ctx, "tcp", addr)
+	fail := func(err error) (io.ReadWriteCloser, error) {
+		closeAll(closers)
+		return nil, err
 	}
-	if d.o.Jump != "" {
-		jt, ju, err := parseJump(d.o.Jump)
-		if err != nil {
-			return nil, err
-		}
-		ja := a
-		if d.o.JumpAuth != nil {
-			ja = *d.o.JumpAuth
-		}
-		if ju != "" {
-			ja.Username = ju
-		}
-		jc, err := d.client(ctx, jt.Address(22), ja, dial)
-		if err != nil {
-			return nil, err
-		}
-		closers = append(closers, jc)
-		dial = func(ctx context.Context, addr string) (net.Conn, error) { return jc.DialContext(ctx, "tcp", addr) }
-	}
-	c, err := d.client(ctx, t.Address(22), a, dial)
-	if err != nil {
-		return fail(err)
-	}
-	closers = append(closers, c)
 	sess, err := c.NewSession()
 	if err != nil {
 		return fail(failure.Wrap(failure.CodeClosed, "ssh: session", err))
@@ -144,6 +117,48 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 		go s.keepAlive(c, d.o.KeepAlive)
 	}
 	return s, nil
+}
+
+// connect dials t, through the jump host when configured, and
+// authenticates. It returns the client and the closers to release, the
+// client last.
+func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Auth) (*xssh.Client, []io.Closer, error) {
+	var closers []io.Closer
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		var nd net.Dialer
+		return nd.DialContext(ctx, "tcp", addr)
+	}
+	if d.o.Jump != "" {
+		jt, ju, err := parseJump(d.o.Jump)
+		if err != nil {
+			return nil, nil, err
+		}
+		ja := a
+		if d.o.JumpAuth != nil {
+			ja = *d.o.JumpAuth
+		}
+		if ju != "" {
+			ja.Username = ju
+		}
+		jc, err := d.client(ctx, jt.Address(22), ja, dial)
+		if err != nil {
+			return nil, nil, err
+		}
+		closers = append(closers, jc)
+		dial = func(ctx context.Context, addr string) (net.Conn, error) { return jc.DialContext(ctx, "tcp", addr) }
+	}
+	c, err := d.client(ctx, t.Address(22), a, dial)
+	if err != nil {
+		closeAll(closers)
+		return nil, nil, err
+	}
+	return c, append(closers, c), nil
+}
+
+func closeAll(closers []io.Closer) {
+	for _, c := range slices.Backward(closers) {
+		_ = c.Close()
+	}
 }
 
 func (d *Dialer) client(ctx context.Context, addr string, a transport.Auth, dial func(context.Context, string) (net.Conn, error)) (*xssh.Client, error) {

@@ -146,11 +146,9 @@ func Command(text string, timeout time.Duration) terminal.Command {
 	return terminal.Command{Text: text, Timeout: timeout}
 }
 
-var token = regexp.MustCompile(`^[A-Za-z0-9._:/@-]+$`)
-
 // Token reports whether s is safe to place in a command as one word: a
 // server address, file name, VRF or interface.
-func Token(s string) bool { return token.MatchString(s) }
+func Token(s string) bool { return terminal.SafeWord(s) }
 
 // ValidateExport checks the words an export command embeds.
 func ValidateExport(server, file string, extra ...string) error {
@@ -217,6 +215,11 @@ type ConfigRead struct {
 	Command terminal.Command
 	// Drop removes preamble lines such as "Building configuration...".
 	Drop []*regexp.Regexp
+	// Trailer, when set, must match the last non-blank line: the closing
+	// line ("return", "end") that proves the device printed the whole
+	// configuration. Platforms without a reliable closing line leave it
+	// nil.
+	Trailer *regexp.Regexp
 }
 
 // ConfigSteps returns the one read command.
@@ -229,7 +232,13 @@ func (c ConfigRead) CleanConfig(rs []terminal.Response) (string, error) {
 	}
 	text := Clean(rs[0].Body, c.Drop...)
 	if text == "" {
-		return "", fmt.Errorf("%w: empty configuration", driver.ErrUnsupported)
+		return "", fmt.Errorf("%w: empty configuration", driver.ErrIncomplete)
+	}
+	if c.Trailer != nil {
+		last := text[strings.LastIndexByte(text, '\n')+1:]
+		if !c.Trailer.MatchString(strings.TrimSpace(last)) {
+			return "", fmt.Errorf("%w: configuration without its closing line", driver.ErrIncomplete)
+		}
 	}
 	return text, nil
 }
@@ -237,4 +246,30 @@ func (c ConfigRead) CleanConfig(rs []terminal.Response) (string, error) {
 // Read returns a ConfigRead of command with a five-minute bound.
 func Read(command string, drop ...*regexp.Regexp) ConfigRead {
 	return ConfigRead{Command: Command(command, 5*time.Minute), Drop: drop}
+}
+
+// Ending returns c requiring the closing line trailer.
+func (c ConfigRead) Ending(trailer string) ConfigRead {
+	c.Trailer = regexp.MustCompile(trailer)
+	return c
+}
+
+// Closing lines with corpus evidence (2026-10-14 backups: 857 Comware,
+// 20 StoneOS, 8 Alteon) or a documented IOS format.
+const (
+	TrailerComware = `^return$`
+	TrailerIOS     = `^end$`
+	TrailerStoneOS = `(?i)^end$`
+	TrailerAlteon  = `^script end\b`
+)
+
+// StartupCapture reads the file a Comware or VRP device boots from out of
+// "display startup", preferring the next startup file. "NULL" never
+// matches: a file name has an extension.
+func StartupCapture() []terminal.Signature {
+	const file = `(?P<startup>\S+\.(?:cfg|zip))\s*$`
+	return []terminal.Signature{
+		terminal.Sig("startup_file", `(?mi)^\s*Next (?:main )?startup saved-configuration file:\s*`+file),
+		terminal.Sig("startup_file", `(?mi)^\s*(?:Current )?startup saved-configuration file:\s*`+file),
+	}
 }

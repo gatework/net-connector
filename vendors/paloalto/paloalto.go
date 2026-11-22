@@ -17,6 +17,7 @@ type PANOS struct {
 	driver.Base
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var (
@@ -43,6 +44,7 @@ func Grammar() terminal.Grammar {
 		Name: "acknowledge_banner", Pattern: `(?is)(?:acknowledge|accept).*(?:yes/no|\[y/n\]|enter\s+yes)[^\r\n]*`, Reply: terminal.Answer("yes"),
 	})
 	g.Config = terminal.ConfigMode{Enter: "configure", Leave: "exit"}
+	g.Logout = "exit"
 	g.Preparation = []string{"set cli pager off"}
 	g.Rules = []terminal.Rule{
 		{Name: "exit_uncommitted", Pattern: `(?i)Exit with uncommitted changes\?\s*\(y(?:es)?(?:\s+or\s+|/)n(?:o)?\)`, Reply: terminal.Answer("y")},
@@ -53,9 +55,10 @@ func Grammar() terminal.Grammar {
 // New returns the PAN-OS platform.
 func New() PANOS {
 	return PANOS{
-		Base:    driver.NewBase("palo_alto", Grammar()),
-		Verbs:   driver.Verbs{"show", "ping", "traceroute"},
-		Matcher: driver.Matcher{Vendor: regexp.MustCompile(`palo\s*alto|paloalto`)},
+		Base:        driver.NewBase("palo_alto", Grammar()),
+		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
+		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`palo\s*alto|paloalto`)},
+		Fingerprint: driver.Fingerprint{Probe: "show system info", Output: regexp.MustCompile(`(?m)^model:\s*PA-|^sw-version:\s*\d`)},
 	}
 }
 

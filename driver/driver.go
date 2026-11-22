@@ -15,6 +15,10 @@ import (
 // ErrUnsupported reports a capability the platform does not declare.
 var ErrUnsupported = errors.New("driver: unsupported")
 
+// ErrIncomplete reports output that does not prove it is whole, such as a
+// configuration without its closing line.
+var ErrIncomplete = errors.New("driver: incomplete")
+
 // Driver is one platform.
 type Driver interface {
 	// Platform is the canonical key, such as "h3c" or "cisco_nxos".
@@ -64,15 +68,30 @@ type Checkpointer interface {
 	RollbackProcedure(name string) (terminal.Procedure, error)
 }
 
+// Protocol is a file transfer protocol a device uses to upload.
+type Protocol string
+
+// Protocols. The zero value means TFTP.
+const (
+	ProtocolTFTP Protocol = "tftp"
+)
+
 // Export is where an Exporter uploads the configuration.
 type Export struct {
-	Protocol string // "tftp" (default) or "scp"/"ftp" where supported
-	Server   string // server address
-	File     string // remote file name
-	VRF      string // management VRF, when the platform needs one
-	Source   string // source interface or file, when the platform needs one
-	Timeout  time.Duration
+	Protocol Protocol // empty means ProtocolTFTP
+	Server   string   // server address
+	File     string   // remote file name
+	VRF      string   // management VRF, when the platform needs one
+	// Source is the device file to upload, on platforms that upload a
+	// file rather than the running configuration; empty means the file
+	// the device will boot from (Comware, VRP read it from
+	// "display startup").
+	Source  string
+	Timeout time.Duration
 }
+
+// TFTP reports whether e asks for TFTP.
+func (e Export) TFTP() bool { return e.Protocol == "" || e.Protocol == ProtocolTFTP }
 
 // Exporter uploads the configuration from the device itself.
 type Exporter interface {
@@ -96,6 +115,31 @@ type LoginInspector interface {
 // ReadOnly decides before connecting whether a command only reads.
 type ReadOnly interface {
 	ReadOnly(command string) bool
+}
+
+// Detector recognizes the platform from a live session when the
+// inventory does not name it.
+type Detector interface {
+	// DetectProbe is the read command whose output identifies the
+	// platform, such as "display version".
+	DetectProbe() string
+	// Detect reports whether the probe's output is this platform's.
+	Detect(output string) bool
+}
+
+// Fingerprint is a Detector: a probe command and the output that
+// identifies the platform. Vendor types embed it.
+type Fingerprint struct {
+	Probe  string
+	Output *regexp.Regexp
+}
+
+// DetectProbe implements Detector.
+func (f Fingerprint) DetectProbe() string { return f.Probe }
+
+// Detect implements Detector.
+func (f Fingerprint) Detect(output string) bool {
+	return f.Output != nil && f.Output.MatchString(output)
 }
 
 // Base implements Driver; vendor types embed it and add capabilities.
@@ -240,6 +284,7 @@ const (
 	CapCommit     Capability = "commit"
 	CapLogin      Capability = "login"
 	CapReadOnly   Capability = "readonly"
+	CapDetect     Capability = "detect"
 )
 
 // Capabilities lists what d declares, in report order: the capability
@@ -258,6 +303,7 @@ func Capabilities(d Driver) []Capability {
 	_, commit := As[Committer](d)
 	_, login := As[LoginInspector](d)
 	_, readOnly := As[ReadOnly](d)
+	_, detect := As[Detector](d)
 	add(config, CapConfig)
 	add(save, CapSave)
 	add(export, CapExport)
@@ -265,5 +311,6 @@ func Capabilities(d Driver) []Capability {
 	add(commit, CapCommit)
 	add(login, CapLogin)
 	add(readOnly, CapReadOnly)
+	add(detect, CapDetect)
 	return out
 }

@@ -2,6 +2,30 @@
 
 ## 未发布
 
+商用化修复与能力补齐，见 [ADR 0002](docs/adr/0002-commercial-capabilities.md)。
+
+- 修复：
+  - HA 备机此前可以 Save、Checkpoint、Rollback，现在与 Write、Commit 一样拒绝。
+  - 会话失步（超时、流关闭、中止后未回到提示符）后不再继续发送，返回 `desynced`。
+  - 缺少结尾行的配置报 `config_truncated`。
+  - Close 先离开配置模式并登出（`Grammar.Logout`），之后才关流。
+  - 关闭错误的判定改为 `errors.Is`，不再匹配字符串。
+  - Comware/VRP 导出先 `display startup` 取启动文件名。
+- 新增：
+  - `Session.Apply`：批量下发，支持停止、继续、回滚到检查点。
+  - `terminal.Script`/`Session.RunScript` 与 `script` 包（YAML）。
+  - `transfer`/`transfer/tftp` 与 `Session.Backup(ViaTFTP)`：以服务端回执核验 TFTP 备份。
+  - `Session.Backup(ViaSFTP)`、`transport.Fetcher`/`FetcherOf`、`transport/ssh.Dialer.Fetch`（pkg/sftp，无 SFTP 时回落 `scp -f`）：拉取运维指定的设备文件，错误不携带设备原文。
+  - `Options.Identity`、`TransportFor`、`PortFor`、`PerDevice`、`Observer`。
+  - `transport.Fallback`。
+  - `driver.Detector`/`Fingerprint` 与 `Dialer.Detect`。
+  - `Command.Capture`：规程内的步骤间捕获。
+  - `Session.Healthy`、`Session.CloseContext`。
+- 破坏性：
+  - `driver.Export.Protocol` 改为 `driver.Protocol`。
+  - 删除 `h3c.StartupFile`。
+  - `ConfigRead.CleanConfig` 的空配置错误改为 `driver.ErrIncomplete`。
+
 - 将共享运维内核 netops 更新到 v0.5.1（新增事件、调度、设备租约、生命周期、权限与报表能力；本模块实现的 `ops` 端口不变）。
 
 ## v0.10.3（2026-11-21）

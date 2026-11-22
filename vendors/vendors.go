@@ -14,6 +14,9 @@
 //	fortinet      fortinet.FortiOS   config
 //	juniper       juniper.Junos      config, commit
 //
+// Every platform except radware and topsec also declares detect (a
+// driver.Fingerprint for connector.Dialer.Detect).
+//
 // Declared capabilities follow the dialogue evidence carried over from the
 // retired implementation; none is proven on real devices by unit tests.
 package vendors

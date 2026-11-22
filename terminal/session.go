@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -42,6 +43,23 @@ type Options struct {
 	Label string
 	// Now is the clock; nil uses time.Now.
 	Now func() time.Time
+	// Observe, when set, receives an Event after every command, including
+	// preparation, mode changes and procedure steps. It must not block.
+	Observe func(Event)
+}
+
+// Event describes one finished command for metrics and audit. It carries
+// no device output; a sensitive command is masked.
+type Event struct {
+	Command  string        `json:"command"`
+	Mode     Mode          `json:"mode"`
+	Verdict  Verdict       `json:"verdict"`
+	Reason   Reason        `json:"reason,omitempty"`
+	Answered []string      `json:"answered,omitempty"`
+	Bytes    int           `json:"bytes"`
+	Duration time.Duration `json:"duration"`
+	// Failure is the session failure code, when the command failed.
+	Failure failure.Code `json:"failure,omitempty"`
 }
 
 // Session is a CLI conversation over one stream. It is not safe for
@@ -57,6 +75,11 @@ type Session struct {
 	mode    Mode
 	prompt  string
 	banner  string
+	// broken is set when the session lost track of the device: a timeout,
+	// a closed stream, or an abort that found no prompt. Every later call
+	// fails at once instead of reading stale output or answering a
+	// question it never saw.
+	broken bool
 }
 
 type modePrompt struct {
@@ -178,8 +201,44 @@ func nilStream(stream io.ReadWriteCloser) bool {
 	}
 }
 
-// Close ends the session and closes the stream.
+// Close ends the session and closes the stream. It does not log out; see
+// Logout.
 func (s *Session) Close() error { return s.x.Close() }
+
+// logoutWait bounds how long Logout waits for the device to hang up.
+const logoutWait = 3 * time.Second
+
+// Logout leaves configuration mode, discarding an uncommitted exclusive
+// candidate through the grammar's rules, and sends the grammar's Logout
+// command, waiting briefly for the device to close the stream. It is best
+// effort: a device that stays connected is not an error, and Close must
+// still be called. A broken session is not logged out.
+func (s *Session) Logout(ctx context.Context) error {
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+	if s.mode.Configuring() {
+		if err := s.enter(ctx, ModePrivileged); err != nil {
+			return err
+		}
+	}
+	if s.c.g.Logout == "" {
+		return nil
+	}
+	if _, err := s.x.SendLine(ctx, s.c.g.Logout); err != nil {
+		return s.fail("terminal: logout", err)
+	}
+	cases := append(s.promptCases(), expect.Case{Pattern: expect.EOF()})
+	_, err = s.x.Expect(ctx, cases, expect.WithTimeout(logoutWait))
+	// Whatever happened, the conversation is over.
+	s.broken = true
+	if err != nil && !errors.Is(err, expect.ErrTimeout) && !errors.Is(err, expect.ErrClosed) && !errors.Is(err, io.EOF) {
+		return classify("terminal: logout", err)
+	}
+	return nil
+}
 
 // Host returns the hostname learned from the prompt.
 func (s *Session) Host() string { return s.host }
@@ -307,8 +366,15 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 	}
 	defer release()
 	rec := Receipt{Procedure: p.Name}
+	caps, err := newCaptures(p.Steps)
+	if err != nil {
+		return rec, failure.Wrap(failure.CodeInvalid, "terminal: procedure", err)
+	}
 	var body []string
 	for _, step := range p.Steps {
+		if step.Text, err = caps.expand(step.Text); err != nil {
+			return rec, failure.Wrap(failure.CodeInvalid, "terminal: "+p.Name, err)
+		}
 		if err := s.enter(ctx, step.Mode); err != nil {
 			return rec, err
 		}
@@ -318,6 +384,12 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 		}
 		rec.Responses = append(rec.Responses, r)
 		body = append(body, r.Body...)
+		if len(step.Capture) > 0 && r.OK() {
+			sigs, _ := compileSigs(step.Capture)
+			if !caps.take(sigs, r.Text()) {
+				return rec, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoCapture))
+			}
+		}
 		if sg, ok := match(fail, strings.Join(body, "\n")); ok {
 			return rec, failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(sg.Reason))
 		}
@@ -325,7 +397,18 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 			return rec, failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(r.Reason()))
 		}
 	}
-	text := strings.Join(body, "\n")
+	if len(caps.values) > 0 {
+		rec.Values = maps.Clone(caps.values)
+	}
+	if evidence(&rec, success, strings.Join(body, "\n")) {
+		return rec, nil
+	}
+	return rec, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoEvidence))
+}
+
+// evidence records the first success signature matching text, with its
+// named groups, in rec.
+func evidence(rec *Receipt, success []Signature, text string) bool {
 	for _, sg := range success {
 		m := sg.re.FindStringSubmatch(text)
 		if m == nil {
@@ -340,20 +423,19 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 				rec.Values[name] = m[i]
 			}
 		}
-		return rec, nil
+		return true
 	}
-	return rec, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoEvidence))
+	return false
 }
 
 // String identifies the session without device data.
 func (s *Session) String() string { return fmt.Sprintf("terminal.Session(%s)", s.mode) }
 
-func (s *Session) acquire() (func(), error) {
-	if !s.busy.CompareAndSwap(false, true) {
-		return nil, failure.New(failure.CodeBusy, "terminal")
-	}
-	return func() { s.busy.Store(false) }, nil
-}
+// Healthy reports whether the session is still synchronized with the
+// device. After a timeout, a closed stream or an abort that did not find
+// the prompt again, every call fails with CodeClosed and reason
+// "desynced"; the caller should close the session.
+func (s *Session) Healthy() bool { return !s.broken }
 
 // pin compiles the prompts for host ("" means any hostname).
 func (s *Session) pin(host string) error {
@@ -367,6 +449,17 @@ func (s *Session) pin(host string) error {
 	}
 	s.prompts, s.host = ps, host
 	return nil
+}
+
+func (s *Session) acquire() (func(), error) {
+	if !s.busy.CompareAndSwap(false, true) {
+		return nil, failure.New(failure.CodeBusy, "terminal")
+	}
+	if s.broken {
+		s.busy.Store(false)
+		return nil, failure.New(failure.CodeClosed, "terminal").Because(string(ReasonDesynced))
+	}
+	return func() { s.busy.Store(false) }, nil
 }
 
 func (s *Session) login(ctx context.Context) error {
@@ -515,6 +608,7 @@ func (s *Session) escalate(ctx context.Context) error {
 	sent := false
 	cases := s.promptCases()
 	for _, re := range s.c.enable {
+		// The password prompt is not output that can report a failure.
 		cases = append(cases, expect.Case{Pattern: pattern(re), Omit: true, Handler: func(ctx context.Context, x *expect.Session, _ expect.Result) (expect.Action, error) {
 			if sent || s.creds.Enable.Empty() {
 				return stop(failure.CodeAuth, ReasonEnableFailed)
@@ -586,6 +680,22 @@ func (s *Session) transition(ctx context.Context, text string, want Mode) error 
 }
 
 func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
+	start := s.o.Now()
+	r, err := s.exchange(ctx, cmd)
+	if s.o.Observe != nil {
+		ev := Event{Command: cmd.Text, Mode: s.mode, Verdict: r.Verdict, Reason: r.Reason(), Answered: r.Answered, Bytes: len(r.Raw), Duration: s.o.Now().Sub(start)}
+		if cmd.Sensitive {
+			ev.Command = secret.Mask
+		}
+		if err != nil {
+			ev.Failure = failure.Primary(err)
+		}
+		s.o.Observe(ev)
+	}
+	return r, err
+}
+
+func (s *Session) exchange(ctx context.Context, cmd Command) (Response, error) {
 	rules, err := compileRules(cmd.Rules)
 	if err != nil {
 		return Response{}, failure.Wrap(failure.CodeInvalid, "terminal: command", err)
@@ -607,9 +717,11 @@ func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
 		return Response{}, s.failed(ctx, err)
 	}
 	if r.CaseIndex >= n {
+		s.broken = true
 		return Response{}, failure.New(failure.CodeProtocol, "terminal: command")
 	}
 	if err := s.arrive(r); err != nil {
+		s.broken = true
 		return Response{}, err
 	}
 	resp := s.response(cmd, r.Output, r.Match)
@@ -618,18 +730,26 @@ func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
 }
 
 // abort cancels a pending question or output and waits briefly for the
-// prompt so the session stays usable.
-func (s *Session) abort(ctx context.Context) {
+// prompt so the session stays usable. It reports whether the prompt came
+// back.
+func (s *Session) abort(ctx context.Context) bool {
 	key := s.c.g.Abort
 	if key == "" {
 		key = "\x03"
 	}
 	if _, err := s.x.Send(ctx, key); err != nil {
-		return
+		return false
 	}
-	if r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(5*time.Second)); err == nil {
-		_ = s.arrive(r)
+	r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(5*time.Second))
+	return err == nil && s.arrive(r) == nil
+}
+
+// resync aborts and keeps err; a failed abort breaks the session.
+func (s *Session) resync(ctx context.Context, err error) error {
+	if !s.abort(ctx) {
+		s.broken = true
 	}
+	return err
 }
 
 // response renders and classifies the output of cmd.
@@ -669,8 +789,15 @@ func (s *Session) response(cmd Command, raw, prompt string) Response {
 	return resp
 }
 
-// fail classifies an expect error.
+// fail classifies an expect error and breaks the session: after it the
+// conversation state is unknown.
 func (s *Session) fail(op string, err error) error {
+	s.broken = true
+	return classify(op, err)
+}
+
+// classify maps an expect error to a failure code.
+func classify(op string, err error) error {
 	if _, ok := errors.AsType[*failure.Error](err); ok {
 		return err
 	}
@@ -698,15 +825,13 @@ func (s *Session) fail(op string, err error) error {
 // the device may still be waiting on a question or streaming output.
 func (s *Session) failed(ctx context.Context, err error) error {
 	if errors.Is(err, expect.ErrIdleTimeout) {
-		s.abort(ctx)
-		return failure.Wrap(failure.CodeInteraction, "terminal: command", err).Because(string(ReasonStalled))
+		return s.resync(ctx, failure.Wrap(failure.CodeInteraction, "terminal: command", err).Because(string(ReasonStalled)))
 	}
 	if errors.Is(err, expect.ErrOutputLimit) {
-		s.abort(ctx)
-		return failure.New(failure.CodeLimit, "terminal: response")
+		return s.resync(ctx, failure.New(failure.CodeLimit, "terminal: response"))
 	}
 	if code := failure.Primary(err); code == failure.CodeInteraction || code == failure.CodeLimit {
-		s.abort(ctx)
+		return s.resync(ctx, classify("terminal: command", err))
 	}
 	return s.fail("terminal: command", err)
 }

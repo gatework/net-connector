@@ -1,0 +1,57 @@
+package connector_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/script"
+	"github.com/gatework/netops/failure"
+)
+
+func TestRunScript(t *testing.T) {
+	t.Parallel()
+	sc, err := script.Load("../script/testdata/rotate-ntp.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := append(append([]step{}, h3cLogin...),
+		reply("display ntp-service sessions\n", "display ntp-service sessions\r\n  [1] 198.51.100.7    Reference:INIT  Stratum:16\r\n Total sessions: 1\r\n<core-1>"),
+		reply("system-view\n", "system-view\r\n[core-1]"),
+		reply("undo ntp-service unicast-server 198.51.100.7\n", "undo ntp-service unicast-server 198.51.100.7\r\n[core-1]"),
+		reply("ntp-service unicast-server 192.0.2.1\n", "ntp-service unicast-server 192.0.2.1\r\n[core-1]"),
+		reply("return\n", "return\r\n<core-1>"),
+		reply("save force\n", "save force\r\nSaved the current configuration to mainboard device successfully.\r\n<core-1>"),
+	)
+	err = open(t, "h3c", script, func(ctx context.Context, s *connector.Session) error {
+		res, err := s.RunScript(ctx, sc)
+		if err == nil && (res.Vars["old"] != "198.51.100.7" || len(res.Steps) != 4 || res.Steps[3].Evidence != "expected") {
+			t.Errorf("result = %+v", res)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunScriptRefusedOnStandby(t *testing.T) {
+	t.Parallel()
+	sc, _ := script.Parse([]byte("name: x\nsteps: [{send: save all}]"))
+	ro, _ := script.Parse([]byte("name: y\nsteps: [{send: show version, expect: ['SG-6000']}]"))
+	steps := []step{
+		send("\r\nSG-6000(B)# "),
+		reply("terminal length 0\n", "terminal length 0\r\nSG-6000(B)# "),
+		reply("show version\n", "show version\r\nHillstone Networks StoneOS software, SG-6000\r\nSG-6000(B)# "),
+	}
+	err := open(t, "hillstone", steps, func(ctx context.Context, s *connector.Session) error {
+		if _, err := s.RunScript(ctx, sc); code(err) != failure.CodeUnsupported {
+			t.Errorf("write script on backup: %v", err)
+		}
+		_, err := s.RunScript(ctx, ro)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -50,6 +50,9 @@ func (r *Registry) Platforms() []string {
 	return out
 }
 
+// Drivers returns the platforms in classification order.
+func (r *Registry) Drivers() []Driver { return slices.Clone(r.order) }
+
 // Classify returns the first platform whose Classifier matches id.
 func (r *Registry) Classify(id device.Identity) (string, bool) {
 	n := id.Normalized()

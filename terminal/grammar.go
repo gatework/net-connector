@@ -73,6 +73,8 @@ const (
 	ReasonDisruptive    Reason = "disruptive_question"
 	ReasonStalled       Reason = "stalled"
 	ReasonNoEvidence    Reason = "no_success_evidence"
+	ReasonDesynced      Reason = "desynced"
+	ReasonNoCapture     Reason = "capture_missing"
 )
 
 // Signature is one recognizable device utterance. Pattern is a Go regular
@@ -213,6 +215,11 @@ type Grammar struct {
 	Rules []Rule
 	// Abort is sent to cancel an unanswered question; empty means Ctrl-C.
 	Abort string
+	// Logout ends the CLI session from the user or privileged mode
+	// ("quit", "exit", "logout"), so the device frees its VTY line at once
+	// instead of at its idle timeout. Empty means the stream is just
+	// closed.
+	Logout string
 	// Redact are regular expressions whose submatches (or whole matches)
 	// are masked in session transcripts, for secrets the device prints in
 	// configuration ("password cipher (\S+)"). Results keep the raw text.

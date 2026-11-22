@@ -1,0 +1,185 @@
+package connector
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/terminal"
+	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/failure"
+)
+
+// OnError is what Apply does when the device rejects a line.
+type OnError uint8
+
+// Error policies.
+const (
+	// StopOnError sends nothing after the first rejected line and leaves
+	// what was applied in place.
+	StopOnError OnError = iota
+	// ContinueOnError sends every line and reports each rejection.
+	ContinueOnError
+	// RollbackOnError stops at the first rejected line and restores the
+	// checkpoint taken before the first line. It needs a platform that
+	// declares checkpoints and ConfigSet.Checkpoint.
+	RollbackOnError
+)
+
+// ConfigSet is a block of configuration lines for one device.
+type ConfigSet struct {
+	Lines   []change.Command
+	OnError OnError
+	// Save persists the configuration after every line was accepted, on
+	// platforms that save (candidate platforms persist on commit).
+	Save bool
+	// Checkpoint names a checkpoint to take before the first line.
+	Checkpoint string
+	// Commit configures candidate platforms (Junos, PAN-OS).
+	Commit driver.CommitOptions
+}
+
+// LineResult is the device's verdict on one line.
+type LineResult struct {
+	// Command is the line, masked when sensitive.
+	Command string           `json:"command"`
+	Verdict terminal.Verdict `json:"verdict"`
+	Reason  terminal.Reason  `json:"reason,omitempty"`
+}
+
+// ApplyReport is what Apply did.
+type ApplyReport struct {
+	// Lines are the lines sent, in order; lines after a stop are absent.
+	// Candidate platforms report no lines: the commit is atomic.
+	Lines      []LineResult      `json:"lines,omitempty"`
+	Rejected   int               `json:"rejected"`
+	Checkpoint string            `json:"checkpoint,omitempty"`
+	Commit     *terminal.Receipt `json:"commit,omitempty"`
+	Saved      bool              `json:"saved"`
+	RolledBack bool              `json:"rolled_back"`
+}
+
+// Apply sends a block of configuration. On candidate platforms it loads
+// and commits the block atomically; elsewhere it enters configuration
+// mode once, sends each line and records the device's verdict, follows
+// the error policy, leaves configuration mode and optionally saves. Any
+// rejection is returned as a CodeRejected error with the first line's
+// reason, alongside the report; a session failure stops at once.
+func (s *Session) Apply(ctx context.Context, set ConfigSet) (ApplyReport, error) {
+	var rep ApplyReport
+	if err := s.guardWrite("connector: apply"); err != nil {
+		return rep, err
+	}
+	if len(set.Lines) == 0 {
+		return rep, failure.New(failure.CodeInvalid, "connector: apply").Because("empty")
+	}
+	if _, ok := driver.As[driver.Committer](s.drv); ok {
+		return s.applyCandidate(ctx, set)
+	}
+	if set.OnError == RollbackOnError && (set.Checkpoint == "" || !s.CanCheckpoint()) {
+		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("rollback_needs_checkpoint")
+	}
+	if set.Checkpoint != "" {
+		if err := s.Checkpoint(ctx, set.Checkpoint); err != nil {
+			return rep, err
+		}
+		rep.Checkpoint = set.Checkpoint
+	}
+	first, err := s.applyLines(ctx, set, &rep)
+	if s.t.Mode().Configuring() && s.t.Healthy() {
+		err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+	}
+	if err != nil {
+		return rep, err
+	}
+	if first != "" {
+		if set.OnError == RollbackOnError {
+			if rerr := s.Rollback(ctx, set.Checkpoint); rerr != nil {
+				return rep, errors.Join(rejectedBecause(first), rerr)
+			}
+			rep.RolledBack = true
+		}
+		return rep, rejectedBecause(first)
+	}
+	if set.Save {
+		if _, ok := driver.As[driver.Saver](s.drv); ok {
+			if err := s.Save(ctx); err != nil {
+				return rep, err
+			}
+			rep.Saved = true
+		}
+	}
+	return rep, nil
+}
+
+// applyLines sends the lines in configuration mode. It returns the reason
+// of the first rejection, and an error only for session failures.
+func (s *Session) applyLines(ctx context.Context, set ConfigSet, rep *ApplyReport) (terminal.Reason, error) {
+	var first terminal.Reason
+	for _, l := range set.Lines {
+		// ModeConfigSub accepts any configuration view, so a line that
+		// enters an interface view keeps the next line there.
+		r, err := s.t.Run(ctx, terminal.Command{Text: l.Text, Sensitive: l.Sensitive, Mode: terminal.ModeConfigSub})
+		if err != nil {
+			return first, err
+		}
+		lr := LineResult{Command: l.Display(), Verdict: r.Verdict, Reason: r.Reason()}
+		rep.Lines = append(rep.Lines, lr)
+		if r.OK() {
+			continue
+		}
+		rep.Rejected++
+		if first == "" {
+			first = lr.Reason
+		}
+		if set.OnError != ContinueOnError {
+			break
+		}
+	}
+	return first, nil
+}
+
+func (s *Session) applyCandidate(ctx context.Context, set ConfigSet) (ApplyReport, error) {
+	var rep ApplyReport
+	if set.OnError == ContinueOnError {
+		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("candidate_is_atomic")
+	}
+	if slices.ContainsFunc(set.Lines, func(c change.Command) bool { return c.Sensitive }) {
+		// A commit body is not masked line by line.
+		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("sensitive_commit")
+	}
+	body := make([]string, len(set.Lines))
+	for i, l := range set.Lines {
+		body[i] = l.Text
+	}
+	rec, err := s.Commit(ctx, body, set.Commit)
+	if err != nil {
+		return rep, err
+	}
+	rep.Commit, rep.Saved = &rec, true
+	return rep, nil
+}
+
+func rejectedBecause(r terminal.Reason) error {
+	return failure.New(failure.CodeRejected, "connector: apply").Because(string(r))
+}
+
+// RunScript runs an interactive script. A script with any step the
+// platform does not declare read-only (or any configuration-mode step) is
+// a change: HA standbys and identity mismatches refuse it before the
+// first byte is sent.
+func (s *Session) RunScript(ctx context.Context, sc terminal.Script) (terminal.ScriptResult, error) {
+	if slices.ContainsFunc(sc.Steps, func(st terminal.ScriptStep) bool {
+		return st.Mode.Configuring() || !ReadOnly(s.drv, st.Send)
+	}) {
+		if err := s.guardWrite("connector: script"); err != nil {
+			return terminal.ScriptResult{Name: sc.Name}, err
+		}
+	}
+	res, err := s.t.RunScript(ctx, sc)
+	if s.t.Mode().Configuring() && s.t.Healthy() {
+		err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+	}
+	return res, err
+}

@@ -85,6 +85,54 @@ func (r Retrying) Dial(ctx context.Context, t Target, a Auth, w Window) (io.Read
 	}
 }
 
+// Fetcher copies a file from the device over the transport itself, such
+// as SFTP over SSH: a pull that needs no server on the operator's side.
+type Fetcher interface {
+	// Fetch copies the device file path into w, failing with CodeLimit
+	// beyond limit bytes, and returns the bytes copied.
+	Fetch(ctx context.Context, t Target, a Auth, path string, w io.Writer, limit int64) (int64, error)
+}
+
+// FetcherOf finds a Fetcher in d or in the dialers it wraps: Retrying's
+// dialer and Fallback's primary.
+func FetcherOf(d Dialer) (Fetcher, bool) {
+	for d != nil {
+		if f, ok := d.(Fetcher); ok {
+			return f, true
+		}
+		switch w := d.(type) {
+		case Retrying:
+			d = w.Dialer
+		case Fallback:
+			d = w.Primary
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+// Fallback dials Secondary when Primary fails before authentication, such
+// as SSH refused on a device that only runs Telnet. Authentication and
+// host key failures are returned at once: a credential is never offered
+// twice.
+type Fallback struct {
+	Primary, Secondary Dialer
+}
+
+// Dial dials Primary, then Secondary.
+func (f Fallback) Dial(ctx context.Context, t Target, a Auth, w Window) (io.ReadWriteCloser, error) {
+	s, err := f.Primary.Dial(ctx, t, a, w)
+	if err == nil || !Retryable(err) || f.Secondary == nil || ctx.Err() != nil {
+		return s, err
+	}
+	s, err2 := f.Secondary.Dial(ctx, t, a, w)
+	if err2 != nil {
+		return nil, errors.Join(err, err2)
+	}
+	return s, nil
+}
+
 // Retryable reports whether err is a connection failure that happened
 // before any credential was sent.
 func Retryable(err error) bool {

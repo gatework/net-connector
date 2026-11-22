@@ -6,7 +6,7 @@ net-connector 是设备交互模块：传输、CLI 对话、多厂商驱动，�
 
 ## 边界
 
-- 分层自下而上：`transport` → `terminal` → `driver` → `vendors` → `connector`，由 `architecture.yaml` 强制。新增包先登记。
+- 分层自下而上：`transport`、`transfer`（上传契约与只收 TFTP 服务端）→ `terminal`（`script` 只依赖它）→ `driver` → `vendors` → `connector`，由 `architecture.yaml` 强制。新增包先登记。
 - 只做设备交互。备份归档、拓扑/描述修正、批量调度、清单、配置文件等业务与通用能力属于 netops 或各工具，不进入本模块。
 - 厂商差异只以数据表达：`terminal.Grammar`（提示符、错误回显、自动应答、分页、异步日志）与 `terminal.Procedure`（保存、提交、检查点、传输及其正向证据）。厂商包不写 expect 循环，不出现 `if vendor == ...` 分支。
 - 能力是可选接口（`driver.Saver`、`Committer`、`Checkpointer`、`Exporter`……），只有对话证据（`connector` 中的逐字节对话测试）存在时才声明。
@@ -16,7 +16,9 @@ net-connector 是设备交互模块：传输、CLI 对话、多厂商驱动，�
 - 每个凭据每次登录最多发送一次；第二次出现密码提示即认证失败（`auth_failed`），锁定单独报告（`locked`），均不重试。只有认证前的连接失败可重试。
 - 未登记的问题（`[Y/N]`、`[confirm]` 等）一律中止（`interaction`），不猜测；`RiskDisruptive` 规则只在命令显式 `Allow` 时应答。
 - 保存、提交、检查点、传输只以正向签名为成功；回到提示符不算证据（`unconfirmed`）。失败签名按行锚定，避免把提示性文字误判为失败。
-- 写入一旦发出不重放；HA 备机（`LoginState.Writable=false`）在发送前拒绝写入。
+- 写入一旦发出不重放；HA 备机（`LoginState.Writable=false`）与身份不符（`Options.Identity` 为 Enforce 时）在发送前拒绝一切变更（Write/Save/Commit/Checkpoint/Rollback/Apply/非只读脚本）；Export 只读，不受限。
+- 会话失步（超时、流关闭、中止后未回到提示符）即熔断：之后不再发送任何字节，报 `desynced`。
+- 备份必须证明完整：有结尾行证据的平台缺结尾行即 `config_truncated`；TFTP 备份以服务端回执（一次性文件名、来源地址、字节数一致）为准。
 - 错误只携带 netops `failure.Code` 与稳定 `Reason`，不含设备回显或凭据；凭据只以 `secret.Secret` 传递并在会话中注册脱敏。
 - 主机密钥 `replace` 策略必须显式指定专用 known_hosts。
 

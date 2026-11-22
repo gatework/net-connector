@@ -43,7 +43,7 @@ func Grammar() terminal.Grammar {
 func New() Alteon {
 	return Alteon{
 		Base:       driver.NewBase("radware", Grammar()),
-		ConfigRead: family.Read("/cfg/dump"),
+		ConfigRead: family.Read("/cfg/dump").Ending(family.TrailerAlteon),
 		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\bradware\b`)},
 	}
 }

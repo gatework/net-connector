@@ -18,6 +18,7 @@ type IOS struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 // NXOS is an NX-OS switch.
@@ -26,6 +27,7 @@ type NXOS struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var (
@@ -43,6 +45,7 @@ func grammar() terminal.Grammar {
 	g := family.Grammar(family.IOS(), family.CaretErrors())
 	g.Privilege = family.Enable()
 	g.Config = terminal.ConfigMode{Enter: "configure terminal", Leave: "end"}
+	g.Logout = "exit"
 	g.Preparation = []string{"terminal length 0", "terminal width 511"}
 	g.Rules = []terminal.Rule{
 		{Name: "destination_filename", Pattern: `(?i)Destination filename \[[^\]]*\]\?`, Reply: terminal.Enter()},
@@ -57,9 +60,11 @@ func grammar() terminal.Grammar {
 func NewIOS() IOS {
 	return IOS{
 		Base:       driver.NewBase("cisco_ios", grammar()),
-		ConfigRead: family.Read("show running-config", preamble...),
+		ConfigRead: family.Read("show running-config", preamble...).Ending(family.TrailerIOS),
 		Verbs:      driver.Verbs{"show", "dir", "ping", "traceroute"},
 		Matcher:    driver.Matcher{Vendor: cisco, OS: regexp.MustCompile(`\bios\b|\bios\s*xe\b`)},
+		// Not "Cisco IOS XR Software": XR is its own platform.
+		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Cisco IOS(?: XE)? Software|\bIOS-XE Software`)},
 	}
 }
 
@@ -76,6 +81,7 @@ func NewNXOS() NXOS {
 			{Vendor: cisco, OS: regexp.MustCompile(`nx\s*os|nexus`)},
 			{Vendor: cisco, Model: regexp.MustCompile(`\bnexus\b|\bn\s*[3579]k\b`)},
 		}},
+		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Cisco Nexus Operating System|\bNX-OS\b`)},
 	}
 }
 
@@ -103,7 +109,7 @@ func (NXOS) SaveProcedure() terminal.Procedure { return save() }
 
 // ExportProcedure answers the interactive "copy running-config tftp:".
 func (IOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
-	if e.Protocol != "" && e.Protocol != "tftp" {
+	if !e.TFTP() {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
 	if err := family.ValidateExport(e.Server, e.File); err != nil {
@@ -123,7 +129,7 @@ func (IOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 // ExportProcedure copies the running configuration to a TFTP URL in the
 // management VRF unless another is given.
 func (NXOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
-	if e.Protocol != "" && e.Protocol != "tftp" {
+	if !e.TFTP() {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
 	vrf := e.VRF

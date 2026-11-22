@@ -19,6 +19,7 @@ type Junos struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var (
@@ -39,6 +40,7 @@ func Grammar() terminal.Grammar {
 		terminal.Sig(terminal.ReasonCommandFailed, `(?i)^\s*error:`),
 	})
 	g.Config = terminal.ConfigMode{Enter: "configure exclusive", Leave: "exit configuration-mode"}
+	g.Logout = "exit"
 	g.Preparation = []string{"set cli screen-length 0", "set cli screen-width 0"}
 	g.Rules = []terminal.Rule{
 		// Leaving an exclusive candidate discards it; that is the intended
@@ -52,10 +54,11 @@ func Grammar() terminal.Grammar {
 // New returns the Junos platform.
 func New() Junos {
 	return Junos{
-		Base:       driver.NewBase("juniper", Grammar()),
-		ConfigRead: family.Read("show configuration | display set | no-more"),
-		Verbs:      driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\bjuniper\b`), OS: regexp.MustCompile(`^junos$`)},
+		Base:        driver.NewBase("juniper", Grammar()),
+		ConfigRead:  family.Read("show configuration | display set | no-more"),
+		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
+		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bjuniper\b`), OS: regexp.MustCompile(`^junos$`)},
+		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`(?m)^Junos:\s|\bJUNOS .*(?:Software|Kernel)`)},
 	}
 }
 

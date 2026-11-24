@@ -46,6 +46,12 @@ type Options struct {
 	// Observe, when set, receives an Event after every command, including
 	// preparation, mode changes and procedure steps. It must not block.
 	Observe func(Event)
+	// Guard, when set, runs before every command line is sent, including
+	// preparation, mode changes, privilege escalation and procedure and
+	// script steps. An error vetoes the command: nothing is sent and the
+	// session stays usable. Credentials, pager keys, answers to questions
+	// and the logout command are not commands.
+	Guard func(ctx context.Context, cmd Command) error
 }
 
 // Event describes one finished command for metrics and audit. It carries
@@ -618,6 +624,11 @@ func (s *Session) escalate(ctx context.Context) error {
 			return expect.Continue, err
 		}})
 	}
+	if s.o.Guard != nil {
+		if err := s.o.Guard(ctx, Command{Text: p.Command, Mode: p.From}); err != nil {
+			return err
+		}
+	}
 	if _, err := s.x.SendLine(ctx, p.Command); err != nil {
 		return s.fail("terminal: enable", err)
 	}
@@ -680,6 +691,11 @@ func (s *Session) transition(ctx context.Context, text string, want Mode) error 
 }
 
 func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
+	if s.o.Guard != nil {
+		if err := s.o.Guard(ctx, cmd); err != nil {
+			return Response{}, err
+		}
+	}
 	start := s.o.Now()
 	r, err := s.exchange(ctx, cmd)
 	if s.o.Observe != nil {

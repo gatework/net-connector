@@ -32,7 +32,19 @@ func (d *Dialer) Detect(ctx context.Context, dev device.Device) (string, error) 
 		return "", err
 	}
 	defer release()
-	t, err := d.login(ctx, dev, g)
+	hooks := chain(d.o.Hooks)
+	op := Operation{Kind: OpDetect, Device: dev.Clone(), Platform: dev.Platform}
+	start := d.o.Now()
+	var platform string
+	if err = hooks.before(ctx, op); err == nil {
+		platform, err = d.detect(ctx, dev, g, drivers)
+	}
+	hooks.after(ctx, op, outcome(err, nil, d.o.Now().Sub(start)))
+	return platform, err
+}
+
+func (d *Dialer) detect(ctx context.Context, dev device.Device, g terminal.Grammar, drivers []driver.Driver) (string, error) {
+	t, err := d.login(ctx, dev, g, &tracker{dev: dev.Clone(), hooks: d.o.Hooks, op: OpDetect})
 	if err != nil {
 		return "", err
 	}

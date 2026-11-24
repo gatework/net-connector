@@ -52,7 +52,7 @@ func TestIdentityEnforce(t *testing.T) {
 		connectortest.Hangup("quit\n"))
 	ev := &events{}
 	o := options(t, connectortest.NewDialer(t, script))
-	o.Identity, o.Observer = connector.IdentityEnforce, ev
+	o.Identity, o.Hooks = connector.IdentityEnforce, []connector.Hooks{connector.ObserverHooks(ev)}
 	d, err := connector.NewDialer(o)
 	if err != nil {
 		t.Fatal(err)

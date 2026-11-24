@@ -9,6 +9,7 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/secret"
 )
 
 // OnError is what Apply does when the device rejects a line.
@@ -68,9 +69,20 @@ type ApplyReport struct {
 // reason, alongside the report; a session failure stops at once.
 func (s *Session) Apply(ctx context.Context, set ConfigSet) (ApplyReport, error) {
 	var rep ApplyReport
-	if err := s.guardWrite("connector: apply"); err != nil {
-		return rep, err
+	lines := make([]string, len(set.Lines))
+	for i, l := range set.Lines {
+		lines[i] = l.Display()
 	}
+	err := s.perform(ctx, OpApply, lines, true, func(ctx context.Context) (*terminal.Receipt, error) {
+		var err error
+		rep, err = s.apply(ctx, set)
+		return rep.Commit, err
+	})
+	return rep, err
+}
+
+func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error) {
+	var rep ApplyReport
 	if len(set.Lines) == 0 {
 		return rep, failure.New(failure.CodeInvalid, "connector: apply").Because("empty")
 	}
@@ -170,16 +182,24 @@ func rejectedBecause(r terminal.Reason) error {
 // a change: HA standbys and identity mismatches refuse it before the
 // first byte is sent.
 func (s *Session) RunScript(ctx context.Context, sc terminal.Script) (terminal.ScriptResult, error) {
-	if slices.ContainsFunc(sc.Steps, func(st terminal.ScriptStep) bool {
+	write := slices.ContainsFunc(sc.Steps, func(st terminal.ScriptStep) bool {
 		return st.Mode.Configuring() || !ReadOnly(s.drv, st.Send)
-	}) {
-		if err := s.guardWrite("connector: script"); err != nil {
-			return terminal.ScriptResult{Name: sc.Name}, err
+	})
+	cmds := make([]string, len(sc.Steps))
+	for i, st := range sc.Steps {
+		cmds[i] = st.Send
+		if st.Sensitive {
+			cmds[i] = secret.Mask
 		}
 	}
-	res, err := s.t.RunScript(ctx, sc)
-	if s.t.Mode().Configuring() && s.t.Healthy() {
-		err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
-	}
+	res := terminal.ScriptResult{Name: sc.Name}
+	err := s.op(ctx, OpScript, cmds, write, func(ctx context.Context) error {
+		var err error
+		res, err = s.t.RunScript(ctx, sc)
+		if s.t.Mode().Configuring() && s.t.Healthy() {
+			err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+		}
+		return err
+	})
 	return res, err
 }

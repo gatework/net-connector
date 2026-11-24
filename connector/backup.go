@@ -79,6 +79,16 @@ type Backup struct {
 // when the server received the reserved file from the device and, when
 // the device reported a byte count, the counts agree.
 func (s *Session) Backup(ctx context.Context, o BackupOptions) (Backup, error) {
+	var b Backup
+	err := s.perform(ctx, OpBackup, nil, false, func(ctx context.Context) (*terminal.Receipt, error) {
+		var err error
+		b, err = s.backup(ctx, o)
+		return b.Device, err
+	})
+	return b, err
+}
+
+func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	switch o.Via {
 	case ViaSession:
 		text, err := s.Config(ctx)

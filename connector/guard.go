@@ -6,20 +6,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 )
-
-// observe adapts the Observer to the terminal hook of one device.
-func (d *Dialer) observe(dev device.Device) func(terminal.Event) {
-	if d.o.Observer == nil {
-		return nil
-	}
-	o, dev := d.o.Observer, dev.Clone()
-	return func(ev terminal.Event) { o.Observe(dev, ev) }
-}
 
 // fetcher binds the device's transport, when it can pull files, to dev
 // and its credentials.

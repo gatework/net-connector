@@ -23,7 +23,14 @@
   - `driver.Detector`/`Fingerprint` 与 `Dialer.Detect`。
   - `Command.Capture`：规程内的步骤间捕获。
   - `Session.Healthy`、`Session.CloseContext`。
+  - 生命周期钩子 `connector.Hooks`（仿 `httptrace.ClientTrace`，见 [ADR 0003](docs/adr/0003-learning-from-python-libraries.md)）：
+    - `OnOpen`/`OnClose`：会话打开后、关闭前；
+    - `Before`/`After`：每个操作，Before 可否决，After 总会调用；
+    - `BeforeCommand`/`AfterCommand`：逐条命令，BeforeCommand 可否决。
+    - 钩子在内建守卫之后执行，不能改写命令或结果；被否决的操作不发送任何字节，报 `vetoed`。
+    - 另有 `terminal.Options.Guard`。
 - 破坏性：
+  - `connector.Options.Observer` 改为 `Options.Hooks`（`connector.ObserverHooks` 可适配原有的 Observer）。
   - `driver.Export.Protocol` 改为 `driver.Protocol`。
   - 删除 `h3c.StartupFile`。
   - `ConfigRead.CleanConfig` 的空配置错误改为 `driver.ErrIncomplete`。

@@ -4,7 +4,15 @@
 
 商用化修复与能力补齐，见 [ADR 0002](docs/adr/0002-commercial-capabilities.md)。
 
-- 依赖：固定已发布的 expect v0.2.0 与 netops v0.5.2（`ops.ConfigReader` 自 v0.4.0 起提供），`make check` 以 `GOWORK=off` 直接通过。
+- 依赖：固定已发布的 expect v0.3.0 与 netops v0.5.2（`ops.ConfigReader` 自 v0.4.0 起提供），`make check` 以 `GOWORK=off` 直接通过。
+
+- 命令与应答保持同步（expect v0.3.0）：
+  - 提示符需静默确认（`terminal.Options.PromptSettle`，默认 50ms）：输出恰好在行首类似提示符的文字处断块时，不再提前结束命令、截断输出。
+  - 发送命令前丢弃残留输入（迟到的输出、异步消息、重绘的提示符），不再被下一条命令当作应答。`Grammar.EchoSync` 改为以命令回显为锚点，只在回显形态经实机确认的平台开启。
+  - 匹配基于屏幕显示的文本：带颜色的提示符和重绘的分页能正确匹配，录像仍保留原始字节。
+  - `terminal.Options.Charset` 声明 GB18030、GBK、Big5 设备，`Response.Encoding` 报告声明的编码。
+  - `Healthy` 同时要求设备侧存活；`terminal.Session.Done`、`connector.Session.Done` 在设备断开时关闭；断开后的命令不再发送，直接失败。
+  - `connectortest.Later` 和 `Step.Wait` 用于模拟迟到的输出。
 
 - 修复：
   - HA 备机此前可以 Save、Checkpoint、Rollback，现在与 Write、Commit 一样拒绝。

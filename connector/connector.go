@@ -308,6 +308,10 @@ func (s *Session) CloseContext(ctx context.Context) error {
 // closed.
 func (s *Session) Healthy() bool { return s.t.Healthy() }
 
+// Done is closed when the device hangs up or the session closes, so a pool
+// can drop a dead session without sending anything.
+func (s *Session) Done() <-chan struct{} { return s.t.Done() }
+
 // Run sends one command and returns the answer.
 func (s *Session) Run(ctx context.Context, cmd terminal.Command) (terminal.Response, error) {
 	var r terminal.Response

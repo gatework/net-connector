@@ -18,20 +18,25 @@ import (
 // for the real one instead of truncating the response.
 func TestRunPromptCutAtReadBoundary(t *testing.T) {
 	t.Parallel()
-	s, _ := session(t, steps(
-		connectortest.Reply("show run\n", "show run\r\ninterface Gi1\r\n description to sw1#"),
-		connectortest.Send("2 uplink\r\n!\r\nsw1#"),
+	stream, _ := connectortest.Start(t, steps(
+		connectortest.Reply("show banner motd\n", "show banner motd\r\nAuthorized access only.\r\nsw1#"),
+		connectortest.Later(20*time.Millisecond, " is monitored by the NOC.\r\nsw1#"),
 		connectortest.Reply("show clock\n", "show clock\r\n10:00:00 UTC\r\nsw1#"),
 	)...)
-	if err := s.Login(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	r, err := s.Run(t.Context(), terminal.Command{Text: "show run"})
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled(), PromptSettle: 200 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := r.Text(), "interface Gi1\n description to sw1#2 uplink\n!"; got != want {
-		t.Fatalf("show run = %q, want %q", got, want)
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Run(t.Context(), terminal.Command{Text: "show banner motd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := r.Text(), "Authorized access only.\nsw1# is monitored by the NOC."; got != want {
+		t.Fatalf("banner = %q, want %q", got, want)
 	}
 	r, err = s.Run(t.Context(), terminal.Command{Text: "show clock"})
 	if err != nil || r.Text() != "10:00:00 UTC" {
@@ -46,7 +51,7 @@ func TestRunLateOutputDoesNotAnswerNextCommand(t *testing.T) {
 	t.Parallel()
 	s, _ := session(t, steps(
 		connectortest.Reply("show clock\n", "show clock\r\n10:00:00 UTC\r\nsw1#"),
-		connectortest.Send("\r\n*Nov 24 10:00:01.123: %LINK-3-UPDOWN: Interface Gi1/0/1, changed state to up\r\nsw1#"),
+		connectortest.Later(150*time.Millisecond, "\r\n*Nov 24 10:00:01.123: %LINK-3-UPDOWN: Interface Gi1/0/1, changed state to up\r\nsw1#"),
 		connectortest.Reply("show version\n", "show version\r\nCisco IOS Software\r\nsw1#"),
 	)...)
 	if err := s.Login(t.Context()); err != nil {
@@ -55,7 +60,7 @@ func TestRunLateOutputDoesNotAnswerNextCommand(t *testing.T) {
 	if _, err := s.Run(t.Context(), terminal.Command{Text: "show clock"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond) // let the late output arrive
+	time.Sleep(400 * time.Millisecond) // the late output arrives meanwhile
 	r, err := s.Run(t.Context(), terminal.Command{Text: "show version"})
 	if err != nil || r.Text() != "Cisco IOS Software" {
 		t.Fatalf("show version answered by %q, %v", r.Text(), err)
@@ -70,7 +75,7 @@ func TestRunEchoSync(t *testing.T) {
 	g.EchoSync = true
 	stream, _ := connectortest.Start(t, steps(
 		connectortest.Reply("show clock\n", "show clock\r\n10:00:00 UTC\r\nsw1#"),
-		connectortest.Send("\r\nsw1#"),
+		connectortest.Later(150*time.Millisecond, "\r\nsw1#"),
 		connectortest.Reply("show version\n", "show version\r\nCisco IOS Software\r\nsw1#"),
 	)...)
 	s, err := terminal.New(stream, g, creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled()})
@@ -85,7 +90,7 @@ func TestRunEchoSync(t *testing.T) {
 	if _, err := s.Run(t.Context(), terminal.Command{Text: "show clock"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
 	r, err := s.Run(t.Context(), terminal.Command{Text: "show version"})
 	if err != nil || r.Text() != "Cisco IOS Software" {
 		t.Fatalf("show version answered by %q, %v", r.Text(), err)

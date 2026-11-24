@@ -12,10 +12,11 @@ import (
 )
 
 // Step is one turn of a scripted device. When Want is set the device first
-// reads exactly those bytes; then it sends Send. Close ends the stream
-// after Send.
+// reads exactly those bytes; then it waits Wait and sends Send. Close ends
+// the stream after Send.
 type Step struct {
 	Want  string
+	Wait  time.Duration
 	Send  string
 	Close bool
 }
@@ -25,6 +26,10 @@ func Send(s string) Step { return Step{Send: s} }
 
 // Reply returns a step that reads want and answers send.
 func Reply(want, send string) Step { return Step{Want: want, Send: send} }
+
+// Later returns a step that waits d, then sends s: output that arrives
+// late, such as an asynchronous message after a prompt.
+func Later(d time.Duration, s string) Step { return Step{Wait: d, Send: s} }
 
 // Hangup returns a step that reads want and closes the stream.
 func Hangup(want string) Step { return Step{Want: want, Close: true} }
@@ -113,6 +118,9 @@ func (d *Device) serve(script []Step) {
 					return
 				}
 			}
+		}
+		if st.Wait > 0 {
+			time.Sleep(st.Wait)
 		}
 		if st.Send != "" {
 			if _, err := io.WriteString(d.conn, st.Send); err != nil {

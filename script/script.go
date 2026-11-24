@@ -48,6 +48,8 @@ type Step struct {
 	Answers   []Answer `yaml:"answers,omitempty"`
 	Expect    []string `yaml:"expect,omitempty"`
 	Reject    []string `yaml:"reject,omitempty"`
+	Fail      []string `yaml:"fail,omitempty"`  // lines that reject the step, besides the platform's errors
+	Until     []string `yaml:"until,omitempty"` // ends the step at a question instead of a prompt
 	Capture   []string `yaml:"capture,omitempty"`
 	Timeout   Duration `yaml:"timeout,omitempty"`
 	Idle      Duration `yaml:"idle,omitempty"`
@@ -147,6 +149,7 @@ func (st Step) step() (terminal.ScriptStep, error) {
 	ts := terminal.ScriptStep{
 		Name: st.Name, Send: st.Send, Sensitive: st.Sensitive, Mode: mode, Allow: allow,
 		Expect: sigs("expected", st.Expect), Reject: sigs("rejected_by_script", st.Reject), Capture: sigs("captured", st.Capture),
+		Fail: sigs("failed_by_script", st.Fail), Until: sigs("until", st.Until),
 		Timeout: time.Duration(st.Timeout), Idle: time.Duration(st.Idle), Continue: st.Continue,
 	}
 	for _, a := range st.Answers {

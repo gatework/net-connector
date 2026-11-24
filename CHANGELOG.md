@@ -29,6 +29,7 @@
     - `BeforeCommand`/`AfterCommand`：逐条命令，BeforeCommand 可否决。
     - 钩子在内建守卫之后执行，不能改写命令或结果；被否决的操作不发送任何字节，报 `vetoed`。
     - 另有 `terminal.Options.Guard`。
+  - 单次调用模式：`terminal.Command.Fail`/`ScriptStep.Fail`（YAML `fail:`）在平台 Errors 之外追加失败签名，只追加不替换；`ScriptStep.Until`（YAML `until:`）让步骤停在设备提问处，用于多段对话，脚本不能停在对话中途，对话中途失败会中止并重新同步。
 - 破坏性：
   - `connector.Options.Observer` 改为 `Options.Hooks`（`connector.ObserverHooks` 可适配原有的 Observer）。
   - `driver.Export.Protocol` 改为 `driver.Protocol`。

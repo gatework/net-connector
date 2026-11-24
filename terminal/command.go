@@ -29,6 +29,9 @@ type Command struct {
 	// Idle bounds the silence between two chunks of output; zero means
 	// no separate bound.
 	Idle time.Duration
+	// Fail are line signatures that reject this command, in addition to
+	// the grammar's Errors (never instead of them).
+	Fail []Signature
 	// Capture, in a Procedure step, are signatures tried in order against
 	// the step's body; the named groups of the first that matches become
 	// Receipt.Values and replace "{name}" in the text of later steps.
@@ -51,6 +54,9 @@ func (c Command) Validate() error {
 		if r.Name == "" {
 			return fmt.Errorf("terminal: command rule without a name")
 		}
+	}
+	if _, err := compileSigs(c.Fail); err != nil {
+		return fmt.Errorf("terminal: command: %w", err)
 	}
 	return nil
 }

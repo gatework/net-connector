@@ -75,6 +75,7 @@ const (
 	ReasonNoEvidence    Reason = "no_success_evidence"
 	ReasonDesynced      Reason = "desynced"
 	ReasonNoCapture     Reason = "capture_missing"
+	ReasonNoUntil       Reason = "until_not_seen"
 )
 
 // Signature is one recognizable device utterance. Pattern is a Go regular
@@ -349,6 +350,16 @@ func compileRules(in []Rule) ([]Rule, error) {
 		out[i].re = re
 	}
 	return out, nil
+}
+
+// matchAny returns the first signature of sets, in order, matching s.
+func matchAny(s string, sets ...[]Signature) (Signature, bool) {
+	for _, set := range sets {
+		if sg, ok := match(set, s); ok {
+			return sg, true
+		}
+	}
+	return Signature{}, false
 }
 
 // match returns the first signature whose pattern matches s.

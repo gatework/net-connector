@@ -86,6 +86,9 @@ type Session struct {
 	// fails at once instead of reading stale output or answering a
 	// question it never saw.
 	broken bool
+	// talking is set while a script dialogue left the device at a
+	// question rather than a prompt (ScriptStep.Until).
+	talking bool
 }
 
 type modePrompt struct {
@@ -699,16 +702,21 @@ func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
 	start := s.o.Now()
 	r, err := s.exchange(ctx, cmd)
 	if s.o.Observe != nil {
-		ev := Event{Command: cmd.Text, Mode: s.mode, Verdict: r.Verdict, Reason: r.Reason(), Answered: r.Answered, Bytes: len(r.Raw), Duration: s.o.Now().Sub(start)}
-		if cmd.Sensitive {
-			ev.Command = secret.Mask
-		}
+		ev := Event{Command: maskIf(cmd), Mode: s.mode, Verdict: r.Verdict, Reason: r.Reason(), Answered: r.Answered, Bytes: len(r.Raw), Duration: s.o.Now().Sub(start)}
 		if err != nil {
 			ev.Failure = failure.Primary(err)
 		}
 		s.o.Observe(ev)
 	}
 	return r, err
+}
+
+// maskIf returns the command text, masked when sensitive.
+func maskIf(cmd Command) string {
+	if cmd.Sensitive {
+		return secret.Mask
+	}
+	return cmd.Text
 }
 
 func (s *Session) exchange(ctx context.Context, cmd Command) (Response, error) {
@@ -770,6 +778,7 @@ func (s *Session) resync(ctx context.Context, err error) error {
 
 // response renders and classifies the output of cmd.
 func (s *Session) response(cmd Command, raw, prompt string) Response {
+	fail, _ := compileSigs(cmd.Fail) // validated by Command.Validate
 	text, enc := decode([]byte(raw))
 	lines := render(text)
 	full := strings.Join(lines, "\n")
@@ -790,7 +799,7 @@ func (s *Session) response(cmd Command, raw, prompt string) Response {
 			continue
 		}
 		resp.Body = append(resp.Body, l)
-		if sg, ok := match(s.c.errors, l); ok {
+		if sg, ok := matchAny(l, s.c.errors, fail); ok {
 			resp.Issues = append(resp.Issues, Issue{Reason: sg.Reason, Line: len(resp.Body)})
 		} else if sg, ok := match(s.c.warnings, l); ok {
 			resp.Notices = append(resp.Notices, Issue{Reason: sg.Reason, Line: len(resp.Body)})

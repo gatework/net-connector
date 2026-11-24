@@ -8,8 +8,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/expect"
 	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
 )
 
 // Script is an operator-defined dialogue: commands sent in order, each
@@ -40,6 +40,14 @@ type ScriptStep struct {
 	// enough. Reject signatures fail the step.
 	Expect []Signature
 	Reject []Signature
+	// Fail are line signatures that reject the step, in addition to the
+	// grammar's Errors.
+	Fail []Signature
+	// Until, when set, ends the step at the first matching signature
+	// instead of at a prompt, for multi-part dialogues ("Destination
+	// filename?"): the next step continues the dialogue and must not
+	// change mode. A script cannot end inside a dialogue.
+	Until []Signature
 	// Capture signatures set Vars from their named groups (first match
 	// wins); captured values must be safe words.
 	Capture []Signature
@@ -115,6 +123,14 @@ func (sc Script) Validate() error {
 	}
 	for i, st := range sc.Steps {
 		captured, err := st.validate(known)
+		if err == nil && len(st.Until) > 0 {
+			switch {
+			case i == len(sc.Steps)-1:
+				err = fmt.Errorf("until on the last step leaves the dialogue open")
+			case sc.Steps[i+1].Mode != ModeAny:
+				err = fmt.Errorf("the step after an until step continues the dialogue and cannot change mode")
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("terminal: script %s step %d: %w", sc.Name, i+1, err)
 		}
@@ -146,7 +162,7 @@ func (st ScriptStep) validate(known map[string]bool) ([]string, error) {
 			return nil, fmt.Errorf("rule %s answers a disruptive question the step does not allow", r.Name)
 		}
 	}
-	for _, set := range [][]Signature{st.Expect, st.Reject} {
+	for _, set := range [][]Signature{st.Expect, st.Reject, st.Fail, st.Until} {
 		if _, err := compileSigs(set); err != nil {
 			return nil, err
 		}
@@ -183,43 +199,130 @@ func (s *Session) RunScript(ctx context.Context, sc Script) (ScriptResult, error
 	}
 	defer release()
 	for i, st := range sc.Steps {
-		name := st.Name
-		if name == "" {
-			name = fmt.Sprintf("step%d", i+1)
+		sr, err := s.step(ctx, i, st, res.Vars)
+		if sr.Name != "" {
+			res.Steps = append(res.Steps, sr)
 		}
-		text, err := expandVars(st.Send, res.Vars)
+		if !sr.OK() {
+			res.Failed++
+		}
 		if err != nil {
-			return res, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
-		}
-		cmd := Command{Text: text, Sensitive: st.Sensitive, Rules: st.Rules, Allow: st.Allow, Mode: st.Mode, Timeout: st.Timeout, Idle: st.Idle}
-		if err := cmd.Validate(); err != nil {
-			return res, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
-		}
-		sr := StepResult{Name: name, Command: text}
-		if st.Sensitive {
-			sr.Command = secret.Mask
-		}
-		if err := s.enter(ctx, st.Mode); err != nil {
-			return res, err
-		}
-		r, err := s.run(ctx, cmd)
-		if err != nil {
-			sr.Failure, sr.Reason = failure.Primary(err), Reason(failure.Reason(err))
-			res.Steps, res.Failed = append(res.Steps, sr), res.Failed+1
-			return res, err
-		}
-		sr.Response = r
-		sr.Failure, sr.Reason, sr.Evidence = judge(st, r, res.Vars)
-		res.Steps = append(res.Steps, sr)
-		if sr.OK() {
-			continue
-		}
-		res.Failed++
-		if !st.Continue {
-			return res, failure.New(sr.Failure, "terminal: script "+name).Because(string(sr.Reason))
+			return res, s.hangUp(ctx, err)
 		}
 	}
 	return res, nil
+}
+
+// step runs one script step. It returns an error for a session failure,
+// or for a failed step that the script must not continue past.
+func (s *Session) step(ctx context.Context, i int, st ScriptStep, vars map[string]string) (StepResult, error) {
+	name := st.Name
+	if name == "" {
+		name = fmt.Sprintf("step%d", i+1)
+	}
+	text, err := expandVars(st.Send, vars)
+	if err != nil {
+		return StepResult{}, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
+	}
+	cmd := Command{Text: text, Sensitive: st.Sensitive, Rules: st.Rules, Allow: st.Allow, Mode: st.Mode, Timeout: st.Timeout, Idle: st.Idle, Fail: st.Fail}
+	if err := cmd.Validate(); err != nil {
+		return StepResult{}, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
+	}
+	sr := StepResult{Name: name, Command: maskIf(cmd)}
+	if err := s.enter(ctx, st.Mode); err != nil {
+		return StepResult{}, err
+	}
+	var r Response
+	if len(st.Until) > 0 {
+		r, err = s.dialogue(ctx, cmd, st.Until)
+	} else {
+		r, err = s.run(ctx, cmd)
+		s.talking = s.talking && err != nil
+	}
+	if err != nil {
+		sr.Failure, sr.Reason = failure.Primary(err), Reason(failure.Reason(err))
+		return sr, err
+	}
+	sr.Response = r
+	sr.Failure, sr.Reason, sr.Evidence = judge(st, r, vars)
+	if sr.OK() && len(st.Until) > 0 {
+		if !s.talking {
+			sr.Failure, sr.Reason = failure.CodeUnconfirmed, ReasonNoUntil
+		} else if sr.Evidence == "" && len(r.Notices) > 0 {
+			sr.Evidence = r.Notices[len(r.Notices)-1].Reason // the until signature
+		}
+	}
+	if !sr.OK() && (!st.Continue || s.talking) {
+		// A failed step inside a dialogue cannot be continued safely.
+		return sr, failure.New(sr.Failure, "terminal: script "+name).Because(string(sr.Reason))
+	}
+	return sr, nil
+}
+
+// hangUp ends an open dialogue before returning err: it aborts and waits
+// for the prompt, or breaks the session.
+func (s *Session) hangUp(ctx context.Context, err error) error {
+	if !s.talking {
+		return err
+	}
+	s.talking = false
+	return s.resync(ctx, err)
+}
+
+// dialogue sends cmd and waits for one of until, or for a prompt (the
+// dialogue did not happen). An until match leaves the session talking.
+func (s *Session) dialogue(ctx context.Context, cmd Command, until []Signature) (Response, error) {
+	if s.o.Guard != nil {
+		if err := s.o.Guard(ctx, cmd); err != nil {
+			return Response{}, err
+		}
+	}
+	sigs, err := compileSigs(until)
+	if err != nil {
+		return Response{}, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
+	}
+	start := s.o.Now()
+	cases := make([]expect.Case, 0, len(sigs)+len(s.prompts)+1)
+	for _, sg := range sigs {
+		cases = append(cases, expect.Case{Pattern: pattern(sg.re)})
+	}
+	n := len(cases)
+	cases = append(cases, s.promptCases()...)
+	cases = append(cases, expect.Case{Pattern: expect.EOF(), Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		return stop(failure.CodeClosed, "")
+	}})
+	if _, err := s.x.SendLine(ctx, cmd.Text); err != nil {
+		return Response{}, s.fail("terminal: send", err)
+	}
+	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(cmp(cmd.Timeout, s.o.Timeout)), expect.WithOutputLimit(s.o.MaxOutput))
+	if err != nil {
+		return Response{}, s.failed(ctx, err)
+	}
+	var resp Response
+	if r.CaseIndex < n {
+		s.talking = true
+		resp = s.response(cmd, r.Output, "")
+		resp.Prompt, resp.Mode = "", s.mode
+		resp.Issues = append(resp.Issues, Issue{Reason: sigs[r.CaseIndex].Reason, Line: len(resp.Body)})
+		if resp.Verdict == Accepted {
+			// The until signature is evidence, not a rejection.
+			resp.Issues = resp.Issues[:len(resp.Issues)-1]
+			resp.Notices = append(resp.Notices, Issue{Reason: sigs[r.CaseIndex].Reason, Line: len(resp.Body)})
+		}
+	} else {
+		r.CaseIndex -= n
+		if err := s.arrive(r); err != nil {
+			s.broken = true
+			return Response{}, err
+		}
+		s.talking = false
+		resp = s.response(cmd, r.Output, r.Match)
+	}
+	resp.Duration = s.o.Now().Sub(start)
+	if s.o.Observe != nil {
+		s.o.Observe(Event{Command: maskIf(cmd), Mode: s.mode, Verdict: resp.Verdict, Reason: resp.Reason(), Bytes: len(resp.Raw), Duration: resp.Duration})
+	}
+	return resp, nil
 }
 
 // judge decides the step from the device's answer and takes captures

@@ -33,6 +33,8 @@ func TestInvalid(t *testing.T) {
 		"disruptive not allowed": "name: x\nsteps: [{send: reboot, answers: [{name: c, match: '\\[Y/N\\]', reply: Y, risk: disruptive}]}]",
 		"reply and secret":       "name: x\nsteps: [{send: a, answers: [{name: c, match: 'x', reply: Y, secret: password}]}]",
 		"control characters":     "name: x\nsteps: [{send: \"a\\u0003\"}]",
+		"until on last step":     "name: x\nsteps: [{send: a, until: ['\\?']}]",
+		"bad fail regexp":        "name: x\nsteps: [{send: a, fail: ['(']}]",
 	} {
 		if _, err := script.Parse([]byte(doc)); !errors.Is(err, script.ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
@@ -45,6 +47,7 @@ func TestInvalid(t *testing.T) {
 
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("name: x\nsteps: [{send: a}]"))
+	f.Add([]byte("name: x\nsteps: [{send: a, until: ['\\?'], fail: ['^%']}, {send: b}]"))
 	f.Add([]byte("name: x\nvars: {a: b}\nsteps: [{send: '{{.a}}', capture: ['(?P<c>x)']}, {send: '{{.c}}'}]"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		sc, err := script.Parse(data)

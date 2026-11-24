@@ -226,10 +226,10 @@ func TestJunosCommitCheckFailureLeavesCandidate(t *testing.T) {
 	t.Parallel()
 	script := []step{
 		send("admin@mx1> "),
-		reply("set cli screen-length 0\n", "\r\nadmin@mx1> "),
-		reply("set cli screen-width 0\n", "\r\nadmin@mx1> "),
+		reply("set cli screen-length 0\n", "set cli screen-length 0\r\nScreen length set to 0\r\n\r\nadmin@mx1> "),
+		reply("set cli screen-width 0\n", "set cli screen-width 0\r\nScreen width set to 0\r\n\r\nadmin@mx1> "),
 		reply("configure exclusive\n", "configure exclusive\r\nEntering configuration mode\r\n\r\n[edit]\r\nadmin@mx1# "),
-		reply("set protocols ospf area 0 interface ge-0/0/9\n", "\r\n[edit]\r\nadmin@mx1# "),
+		reply("set protocols ospf area 0 interface ge-0/0/9\n", "set protocols ospf area 0 interface ge-0/0/9\r\n\r\n[edit]\r\nadmin@mx1# "),
 		reply("commit check\n", "commit check\r\n[edit protocols ospf]\r\n  'area 0.0.0.0'\r\n    interface ge-0/0/9: interface not found\r\nerror: configuration check-out failed\r\n\r\n[edit]\r\nadmin@mx1# "),
 		reply("exit configuration-mode\n", "exit configuration-mode\r\nThe configuration has been changed but not committed\r\nExit with uncommitted changes? [yes,no] (yes) "),
 		reply("yes\n", "\r\nExiting configuration mode\r\n\r\nadmin@mx1> "),

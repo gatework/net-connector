@@ -248,6 +248,8 @@ type Session struct {
 	// inventory names.
 	identity error
 	release  func()
+	// pending is when a "commit confirmed" this session made rolls back.
+	pending time.Time
 	// fetch pulls a device file over the session's transport, when it
 	// implements transport.Fetcher.
 	fetch func(ctx context.Context, path string, w io.Writer) (int64, error)
@@ -392,7 +394,9 @@ func (s *Session) Save(ctx context.Context) error {
 	return err
 }
 
-// Commit loads body into the candidate configuration and commits it.
+// Commit loads body into the candidate configuration and commits it. With
+// o.Confirm the commit rolls back unless ConfirmCommit confirms it in
+// time; see PendingCommit.
 func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOptions) (terminal.Receipt, error) {
 	cm, ok := driver.As[driver.Committer](s.drv)
 	if !ok {
@@ -402,15 +406,16 @@ func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOpti
 	if err != nil {
 		return terminal.Receipt{}, failure.Wrap(failure.CodeInvalid, "connector: commit", err)
 	}
-	return s.opReceipt(ctx, OpCommit, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
+	rec, err := s.opReceipt(ctx, OpCommit, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
 		rec, err := s.t.Execute(ctx, p)
-		if err != nil && s.t.Mode().Configuring() && s.t.Healthy() {
-			// Leave the candidate so the session is usable; the device
-			// discards an exclusive candidate on exit.
-			err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
-		}
-		return rec, err
+		// Leave the candidate so the session is usable; the device
+		// discards an exclusive candidate on exit.
+		return rec, s.leave(ctx, err)
 	})
+	if err == nil && o.Confirm > 0 {
+		s.pend(rec, o.Confirm)
+	}
+	return rec, err
 }
 
 // Export uploads the configuration from the device. It changes nothing on

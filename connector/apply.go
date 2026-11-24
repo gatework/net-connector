@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
@@ -57,8 +58,11 @@ type ApplyReport struct {
 	Rejected   int               `json:"rejected"`
 	Checkpoint string            `json:"checkpoint,omitempty"`
 	Commit     *terminal.Receipt `json:"commit,omitempty"`
-	Saved      bool              `json:"saved"`
-	RolledBack bool              `json:"rolled_back"`
+	// Deadline, when set, is when a commit made with Commit.Confirm rolls
+	// back unless Session.ConfirmCommit confirms it.
+	Deadline   time.Time `json:"deadline,omitzero"`
+	Saved      bool      `json:"saved"`
+	RolledBack bool      `json:"rolled_back"`
 }
 
 // Apply sends a block of configuration. On candidate platforms it loads
@@ -170,6 +174,9 @@ func (s *Session) applyCandidate(ctx context.Context, set ConfigSet) (ApplyRepor
 		return rep, err
 	}
 	rep.Commit, rep.Saved = &rec, true
+	if set.Commit.Confirm > 0 {
+		rep.Deadline, _ = s.PendingCommit()
+	}
 	return rep, nil
 }
 

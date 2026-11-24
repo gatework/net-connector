@@ -30,6 +30,8 @@
     - 钩子在内建守卫之后执行，不能改写命令或结果；被否决的操作不发送任何字节，报 `vetoed`。
     - 另有 `terminal.Options.Guard`。
   - 单次调用模式：`terminal.Command.Fail`/`ScriptStep.Fail`（YAML `fail:`）在平台 Errors 之外追加失败签名，只追加不替换；`ScriptStep.Until`（YAML `until:`）让步骤停在设备提问处，用于多段对话，脚本不能停在对话中途，对话中途失败会中止并重新同步。
+  - 候选配置工作流（NAPALM 式）：`Session.Candidate` 返回句柄，提供 `Load`、`Commit`、`Discard`、`Close`（未提交即丢弃）；`Session.ConfirmCommit`、`PendingCommit`、`ApplyReport.Deadline`。驱动能力为 `driver.Candidate`/`driver.Confirmer`，本轮只有 Junos 声明：PAN-OS 候选是共享的，且没有丢弃的对话证据，不声明。
+- 修复（破坏性）：Junos `CommitOptions.Confirm` 原来发出 `commit confirmed N` 后立即 `commit`，确认窗口与自动回滚形同虚设；现在只发 `commit confirmed N`，回执为 `commit_confirmed`（`confirm_minutes`），需在窗口内调用 `ConfirmCommit`。
 - 破坏性：
   - `connector.Options.Observer` 改为 `Options.Hooks`（`connector.ObserverHooks` 可适配原有的 Observer）。
   - `driver.Export.Protocol` 改为 `driver.Protocol`。

@@ -50,16 +50,39 @@ type Saver interface {
 
 // CommitOptions configure a candidate commit.
 type CommitOptions struct {
-	// Confirm, when positive, commits with automatic rollback unless
-	// confirmed within this many minutes (Junos "commit confirmed").
+	// Confirm, when positive, commits with automatic rollback unless the
+	// commit is confirmed within this many minutes (Junos "commit
+	// confirmed"). The procedure does not confirm: the caller verifies the
+	// device and confirms with a Confirmer.
 	Confirm int
 	Comment string
 }
 
-// Committer commits a candidate configuration. Its procedure enters the
-// candidate, sends the body, checks and commits.
+// Committer commits a candidate configuration in one procedure: it enters
+// the candidate, sends the body, checks and commits.
 type Committer interface {
 	CommitProcedure(body []string, o CommitOptions) (terminal.Procedure, error)
+}
+
+// Confirmer confirms a commit made with CommitOptions.Confirm, from
+// outside configuration mode.
+type Confirmer interface {
+	ConfirmProcedure() terminal.Procedure
+}
+
+// Candidate edits a private candidate configuration step by step, in the
+// manner of NAPALM's load/commit/discard: open, load lines, then either
+// commit or discard. Only platforms whose candidate is private to the
+// session and discarded when it ends declare it.
+type Candidate interface {
+	// OpenCandidate enters a candidate no other session can change.
+	OpenCandidate() terminal.Procedure
+	// LoadCandidate returns the commands that merge lines into it.
+	LoadCandidate(lines []string) []terminal.Command
+	// CommitCandidate checks and commits the candidate and leaves it.
+	CommitCandidate(o CommitOptions) (terminal.Procedure, error)
+	// DiscardCandidate drops the candidate and leaves it.
+	DiscardCandidate() terminal.Procedure
 }
 
 // Checkpointer takes and restores named configuration checkpoints.
@@ -285,6 +308,8 @@ const (
 	CapLogin      Capability = "login"
 	CapReadOnly   Capability = "readonly"
 	CapDetect     Capability = "detect"
+	CapCandidate  Capability = "candidate"
+	CapConfirm    Capability = "confirm"
 )
 
 // Capabilities lists what d declares, in report order: the capability
@@ -304,11 +329,15 @@ func Capabilities(d Driver) []Capability {
 	_, login := As[LoginInspector](d)
 	_, readOnly := As[ReadOnly](d)
 	_, detect := As[Detector](d)
+	_, candidate := As[Candidate](d)
+	_, confirm := As[Confirmer](d)
 	add(config, CapConfig)
 	add(save, CapSave)
 	add(export, CapExport)
 	add(checkpoint, CapCheckpoint)
 	add(commit, CapCommit)
+	add(candidate, CapCandidate)
+	add(confirm, CapConfirm)
 	add(login, CapLogin)
 	add(readOnly, CapReadOnly)
 	add(detect, CapDetect)

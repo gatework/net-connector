@@ -58,7 +58,7 @@ func TestCapabilities(t *testing.T) {
 		"centec":       {"config", "save", "readonly", "detect"},
 		"topsec":       {"config", "readonly"},
 		"fortinet":     {"config", "readonly", "detect"},
-		"juniper":      {"config", "commit", "readonly", "detect"},
+		"juniper":      {"config", "commit", "candidate", "confirm", "readonly", "detect"},
 	}
 	r := vendors.Builtin()
 	for _, key := range r.Platforms() {

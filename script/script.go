@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -43,7 +44,7 @@ type Step struct {
 	Name      string   `yaml:"name,omitempty"`
 	Send      string   `yaml:"send"`
 	Sensitive bool     `yaml:"sensitive,omitempty"`
-	Mode      string   `yaml:"mode,omitempty"`  // any, user, privileged, config, config_sub
+	Mode      string   `yaml:"mode,omitempty"`  // any, user, privileged, config, config_sub or a platform mode
 	Allow     string   `yaml:"allow,omitempty"` // routine (default) or disruptive
 	Answers   []Answer `yaml:"answers,omitempty"`
 	Expect    []string `yaml:"expect,omitempty"`
@@ -112,9 +113,18 @@ func Load(path string) (terminal.Script, error) {
 	return Decode(f)
 }
 
-var modes = map[string]terminal.Mode{
-	"": terminal.ModeAny, "any": terminal.ModeAny, "user": terminal.ModeUser, "privileged": terminal.ModePrivileged,
-	"config": terminal.ModeConfig, "config_sub": terminal.ModeConfigSub,
+// modeName is what a mode name may look like; the platform's grammar
+// decides at run time whether it has that mode.
+var modeName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
+func mode(name string) (terminal.Mode, bool) {
+	switch {
+	case name == "" || name == "any":
+		return terminal.ModeAny, true
+	case modeName.MatchString(name):
+		return terminal.Mode(name), true
+	}
+	return terminal.ModeAny, false
 }
 
 var risks = map[string]terminal.Risk{"": terminal.RiskRoutine, "routine": terminal.RiskRoutine, "disruptive": terminal.RiskDisruptive}
@@ -138,7 +148,7 @@ func (f File) Script() (terminal.Script, error) {
 }
 
 func (st Step) step() (terminal.ScriptStep, error) {
-	mode, ok := modes[st.Mode]
+	mode, ok := mode(st.Mode)
 	if !ok {
 		return terminal.ScriptStep{}, fmt.Errorf("mode %q", st.Mode)
 	}

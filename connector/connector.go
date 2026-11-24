@@ -479,9 +479,9 @@ func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []te
 			err = rejected("connector: config", r)
 		}
 		if err != nil {
-			if s.t.Mode().Configuring() {
+			if s.t.Configuring() {
 				// Never leave a read inside configuration mode.
-				err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+				err = errors.Join(err, s.t.Leave(ctx))
 			}
 			return "", err
 		}

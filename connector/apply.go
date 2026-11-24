@@ -103,8 +103,8 @@ func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error)
 		rep.Checkpoint = set.Checkpoint
 	}
 	first, err := s.applyLines(ctx, set, &rep)
-	if s.t.Mode().Configuring() && s.t.Healthy() {
-		err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+	if s.t.Configuring() && s.t.Healthy() {
+		err = errors.Join(err, s.t.Leave(ctx))
 	}
 	if err != nil {
 		return rep, err
@@ -190,7 +190,7 @@ func rejectedBecause(r terminal.Reason) error {
 // first byte is sent.
 func (s *Session) RunScript(ctx context.Context, sc terminal.Script) (terminal.ScriptResult, error) {
 	write := slices.ContainsFunc(sc.Steps, func(st terminal.ScriptStep) bool {
-		return st.Mode.Configuring() || !ReadOnly(s.drv, st.Send)
+		return s.t.ModeConfiguring(st.Mode) || !ReadOnly(s.drv, st.Send)
 	})
 	cmds := make([]string, len(sc.Steps))
 	for i, st := range sc.Steps {
@@ -203,8 +203,8 @@ func (s *Session) RunScript(ctx context.Context, sc terminal.Script) (terminal.S
 	err := s.op(ctx, OpScript, cmds, write, func(ctx context.Context) error {
 		var err error
 		res, err = s.t.RunScript(ctx, sc)
-		if s.t.Mode().Configuring() && s.t.Healthy() {
-			err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+		if s.t.Configuring() && s.t.Healthy() {
+			err = errors.Join(err, s.t.Leave(ctx))
 		}
 		return err
 	})

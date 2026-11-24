@@ -28,7 +28,7 @@ func TestInvalid(t *testing.T) {
 		"undefined variable":     "name: x\nsteps: [{send: 'ping {{.host}}'}]",
 		"capture after use":      "name: x\nsteps: [{send: 'ping {{.host}}'}, {send: a, capture: ['(?P<host>\\S+)']}]",
 		"bad regexp":             "name: x\nsteps: [{send: a, expect: ['(']}]",
-		"bad mode":               "name: x\nsteps: [{send: a, mode: root}]",
+		"bad mode":               "name: x\nsteps: [{send: a, mode: Root!}]",
 		"bad duration":           "name: x\nsteps: [{send: a, timeout: soon}]",
 		"disruptive not allowed": "name: x\nsteps: [{send: reboot, answers: [{name: c, match: '\\[Y/N\\]', reply: Y, risk: disruptive}]}]",
 		"reply and secret":       "name: x\nsteps: [{send: a, answers: [{name: c, match: 'x', reply: Y, secret: password}]}]",

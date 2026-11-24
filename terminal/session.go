@@ -228,10 +228,8 @@ func (s *Session) Logout(ctx context.Context) error {
 		return err
 	}
 	defer release()
-	if s.mode.Configuring() {
-		if err := s.enter(ctx, ModePrivileged); err != nil {
-			return err
-		}
+	if err := s.enter(ctx, modeOperational); err != nil {
+		return err
 	}
 	if s.c.g.Logout == "" {
 		return nil
@@ -254,6 +252,24 @@ func (s *Session) Host() string { return s.host }
 
 // Mode returns the current mode.
 func (s *Session) Mode() Mode { return s.mode }
+
+// Configuring reports whether the session is in a configuration mode.
+func (s *Session) Configuring() bool { return s.c.graph.configuring(s.mode) }
+
+// ModeConfiguring reports whether m is a configuration mode of the
+// session's grammar.
+func (s *Session) ModeConfiguring(m Mode) bool { return s.c.graph.configuring(m) }
+
+// Leave moves the session out of configuration mode, to whichever
+// operational mode the device returns to.
+func (s *Session) Leave(ctx context.Context) error {
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return s.enter(ctx, modeOperational)
+}
 
 // Prompt returns the last prompt.
 func (s *Session) Prompt() string { return s.prompt }
@@ -290,10 +306,8 @@ func (s *Session) Login(ctx context.Context) error {
 	if err := s.login(ctx); err != nil {
 		return err
 	}
-	if p := s.c.g.Privilege; p != nil && s.mode == p.From {
-		if err := s.escalate(ctx); err != nil {
-			return err
-		}
+	if err := s.enter(ctx, s.c.graph.dflt); err != nil {
+		return err
 	}
 	for _, text := range s.c.g.Preparation {
 		r, err := s.run(ctx, Command{Text: text})
@@ -599,8 +613,11 @@ func (s *Session) promptCases() []expect.Case {
 
 // arrive records the prompt a prompt case matched and learns the host.
 func (s *Session) arrive(r expect.Result) error {
-	p := s.prompts[r.CaseIndex]
-	s.mode, s.prompt = p.mode, strings.TrimSpace(strings.Trim(r.Match, "\r\n\x00"))
+	mode, ok := s.classify(r.CaseIndex, r.Match)
+	if !ok {
+		return failure.New(failure.CodeProtocol, "terminal: prompt").Because("excluded_prompt")
+	}
+	s.mode, s.prompt = mode, strings.TrimSpace(strings.Trim(r.Match, "\r\n\x00"))
 	if s.host != "" {
 		return nil
 	}
@@ -608,87 +625,6 @@ func (s *Session) arrive(r expect.Result) error {
 		if c.Name == "host" && c.Matched && c.Text != "" {
 			return s.pin(c.Text)
 		}
-	}
-	return nil
-}
-
-func (s *Session) escalate(ctx context.Context) error {
-	p := s.c.g.Privilege
-	sent := false
-	cases := s.promptCases()
-	for _, re := range s.c.enable {
-		// The password prompt is not output that can report a failure.
-		cases = append(cases, expect.Case{Pattern: pattern(re), Omit: true, Handler: func(ctx context.Context, x *expect.Session, _ expect.Result) (expect.Action, error) {
-			if sent || s.creds.Enable.Empty() {
-				return stop(failure.CodeAuth, ReasonEnableFailed)
-			}
-			sent = true
-			_, err := x.SendLine(ctx, s.creds.Enable.Reveal())
-			return expect.Continue, err
-		}})
-	}
-	if s.o.Guard != nil {
-		if err := s.o.Guard(ctx, Command{Text: p.Command, Mode: p.From}); err != nil {
-			return err
-		}
-	}
-	if _, err := s.x.SendLine(ctx, p.Command); err != nil {
-		return s.fail("terminal: enable", err)
-	}
-	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(s.o.Timeout), expect.WithOutput())
-	if err != nil {
-		return s.fail("terminal: enable", err)
-	}
-	if err := s.arrive(r); err != nil {
-		return err
-	}
-	for _, line := range render(r.Output) {
-		if _, ok := match(p.Failed, line); ok {
-			return failure.New(failure.CodeAuth, "terminal: enable").Because(string(ReasonEnableFailed))
-		}
-	}
-	if s.mode == p.From {
-		return failure.New(failure.CodeAuth, "terminal: enable").Because(string(ReasonEnableFailed))
-	}
-	return nil
-}
-
-func (s *Session) enter(ctx context.Context, m Mode) error {
-	if m == ModeAny || m == s.mode || m == ModeConfigSub && s.mode == ModeConfig {
-		return nil
-	}
-	if m.Configuring() {
-		if p := s.c.g.Privilege; p != nil && s.mode == p.From {
-			if err := s.escalate(ctx); err != nil {
-				return err
-			}
-		}
-		return s.transition(ctx, s.c.g.Config.Enter, m)
-	}
-	if s.mode.Configuring() {
-		if err := s.transition(ctx, s.c.g.Config.Leave, m); err != nil {
-			return err
-		}
-	}
-	if p := s.c.g.Privilege; p != nil && m == ModePrivileged && s.mode == p.From {
-		return s.escalate(ctx)
-	}
-	return nil
-}
-
-func (s *Session) transition(ctx context.Context, text string, want Mode) error {
-	if text == "" {
-		return failure.New(failure.CodeUnsupported, "terminal: mode")
-	}
-	r, err := s.run(ctx, Command{Text: text})
-	if err != nil {
-		return err
-	}
-	if !r.OK() {
-		return failure.New(failure.CodeRejected, "terminal: mode").Because(string(r.Reason()))
-	}
-	if s.mode.Configuring() != want.Configuring() {
-		return failure.New(failure.CodeProtocol, "terminal: mode")
 	}
 	return nil
 }

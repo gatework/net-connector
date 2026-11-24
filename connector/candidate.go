@@ -179,8 +179,8 @@ func (s *Session) pend(rec terminal.Receipt, minutes int) time.Time {
 // leave returns to a non-configuration mode after a failed candidate
 // operation, so the session stays usable.
 func (s *Session) leave(ctx context.Context, err error) error {
-	if s.t.Mode().Configuring() && s.t.Healthy() {
-		return errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+	if s.t.Configuring() && s.t.Healthy() {
+		return errors.Join(err, s.t.Leave(ctx))
 	}
 	return err
 }

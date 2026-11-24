@@ -32,7 +32,14 @@
   - 单次调用模式：`terminal.Command.Fail`/`ScriptStep.Fail`（YAML `fail:`）在平台 Errors 之外追加失败签名，只追加不替换；`ScriptStep.Until`（YAML `until:`）让步骤停在设备提问处，用于多段对话，脚本不能停在对话中途，对话中途失败会中止并重新同步。
   - 候选配置工作流（NAPALM 式）：`Session.Candidate` 返回句柄，提供 `Load`、`Commit`、`Discard`、`Close`（未提交即丢弃）；`Session.ConfirmCommit`、`PendingCommit`、`ApplyReport.Deadline`。驱动能力为 `driver.Candidate`/`driver.Confirmer`，本轮只有 Junos 声明：PAN-OS 候选是共享的，且没有丢弃的对话证据，不声明。
 - 修复（破坏性）：Junos `CommitOptions.Confirm` 原来发出 `commit confirmed N` 后立即 `commit`，确认窗口与自动回滚形同虚设；现在只发 `commit confirmed N`，回执为 `commit_confirmed`（`confirm_minutes`），需在窗口内调用 `ConfirmCommit`。
+  - 声明式模式图（scrapli 式）：`Grammar.Modes`（`ModeSpec`：是否为配置模式、提示符排除）、`Edges`（`Edge`：发送、只发一次的密码、失败签名）、`Default`（登录后进入的模式）。
+    - 按最短路径逐边切换，每走一步都从实际落点重新规划。
+    - 未声明 Edges 的平台由 `Privilege`/`Config` 派生出等价的图，12 个平台的逐字节对话不变。
+    - 新增 `Session.Configuring`、`ModeConfiguring`、`Leave`。
+    - YAML `mode:` 可以写平台声明的任意模式名；平台没有的模式报 `unknown_mode`，不可达报 `no_path`，落点不符报 `unexpected_mode`。
 - 破坏性：
+  - `terminal.Mode` 改为字符串类型（取值 `user`/`privileged`/`config`/`config_sub` 不变；`Response.Mode` 的 JSON 由整数改为字符串）。
+  - 在配置子视图中请求 `config` 时，现在先离开配置、再重新进入；原来是在子视图里直接发送 `Config.Enter`，IOS 会拒绝。
   - `connector.Options.Observer` 改为 `Options.Hooks`（`connector.ObserverHooks` 可适配原有的 Observer）。
   - `driver.Export.Protocol` 改为 `driver.Protocol`。
   - 删除 `h3c.StartupFile`。

@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/saintfish/chardet"
 	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 )
@@ -88,3 +89,11 @@ func put(buf []rune, col int, r rune) ([]rune, int) {
 }
 
 func control(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }
+
+// charsetName names a declared charset for Response.Encoding.
+func charsetName(enc encoding.Encoding) string {
+	if name, err := htmlindex.Name(enc); err == nil {
+		return name
+	}
+	return "declared"
+}

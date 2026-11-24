@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/text/encoding"
+
 	"github.com/gatework/expect"
 	"github.com/gatework/expect/record"
 	"github.com/gatework/netops/failure"
@@ -46,6 +48,16 @@ type Options struct {
 	// Observe, when set, receives an Event after every command, including
 	// preparation, mode changes and procedure steps. It must not block.
 	Observe func(Event)
+	// PromptSettle is how long input must stay quiet after a prompt matched
+	// before the prompt counts (expect Case.Settle), so a prompt-like string
+	// in output cut at a read boundary does not end a command early. Zero
+	// means 50 ms; a negative value disables it.
+	PromptSettle time.Duration
+	// Charset declares a device that speaks GB18030, GBK or Big5 instead
+	// of UTF-8 (golang.org/x/text/encoding). Input is decoded before it is
+	// matched and recorded, and commands are encoded; nil means the
+	// response encoding is detected afterwards.
+	Charset encoding.Encoding
 	// Guard, when set, runs before every command line is sent, including
 	// preparation, mode changes, privilege escalation and procedure and
 	// script steps. An error vetoes the command: nothing is sent and the
@@ -115,6 +127,12 @@ func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*S
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	switch {
+	case o.PromptSettle == 0:
+		o.PromptSettle = 50 * time.Millisecond
+	case o.PromptSettle < 0:
+		o.PromptSettle = 0
+	}
 	ending := g.LineEnding
 	if ending == "" {
 		ending = "\n"
@@ -122,6 +140,12 @@ func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*S
 	opts := []expect.SessionOption{
 		expect.WithLineEnding(ending), expect.WithBufferLimit(o.MaxOutput + (64 << 10)), expect.WithRemoveNulls(true),
 		expect.WithLogger(o.Logger), expect.WithLabel(o.Label), expect.WithWindow(g.LineWidth(), 24),
+		// Prompts, pagers and questions are matched on the text a screen
+		// shows, not on colors and cursor commands; transcripts stay raw.
+		expect.WithTerminalFilter(),
+	}
+	if o.Charset != nil {
+		opts = append(opts, expect.WithCharset(o.Charset))
 	}
 	if o.Recorder != nil {
 		opts = append(opts, expect.WithRecorder(o.Recorder))
@@ -458,7 +482,12 @@ func (s *Session) String() string { return fmt.Sprintf("terminal.Session(%s)", s
 // device. After a timeout, a closed stream or an abort that did not find
 // the prompt again, every call fails with CodeClosed and reason
 // "desynced"; the caller should close the session.
-func (s *Session) Healthy() bool { return !s.broken }
+func (s *Session) Healthy() bool { return !s.broken && s.x.Err() == nil }
+
+// Done is closed when the device side of the session ends: the stream
+// closed or failed, or the session was closed. A pool can select on it to
+// drop a dead session without sending anything.
+func (s *Session) Done() <-chan struct{} { return s.x.Done() }
 
 // pin compiles the prompts for host ("" means any hostname).
 func (s *Session) pin(host string) error {
@@ -481,6 +510,11 @@ func (s *Session) acquire() (func(), error) {
 	if s.broken {
 		s.busy.Store(false)
 		return nil, failure.New(failure.CodeClosed, "terminal").Because(string(ReasonDesynced))
+	}
+	if err := s.x.Err(); err != nil {
+		// The device hung up: fail before sending anything.
+		s.busy.Store(false)
+		return nil, failure.Wrap(failure.CodeClosed, "terminal", err)
 	}
 	return func() { s.busy.Store(false) }, nil
 }
@@ -606,7 +640,7 @@ func (s *Session) reply(ctx context.Context, r Reply) error {
 func (s *Session) promptCases() []expect.Case {
 	cases := make([]expect.Case, len(s.prompts))
 	for i, p := range s.prompts {
-		cases[i] = expect.Case{Pattern: pattern(p.re), Omit: true}
+		cases[i] = expect.Case{Pattern: pattern(p.re), Omit: true, Settle: s.o.PromptSettle}
 	}
 	return cases
 }
@@ -669,10 +703,18 @@ func (s *Session) exchange(ctx context.Context, cmd Command) (Response, error) {
 	if cmd.Idle > 0 {
 		opts = append(opts, expect.WithIdleTimeout(cmd.Idle))
 	}
-	if _, err := s.x.SendLine(ctx, cmd.Text); err != nil {
-		return Response{}, s.fail("terminal: send", err)
+	var r expect.Result
+	if s.c.g.EchoSync {
+		// Synchronize on the echo: what arrives before it belongs to an
+		// earlier command.
+		r, err = s.x.Exchange(ctx, cmd.Text, cases, append(opts, expect.WithEcho())...)
+	} else {
+		s.discardStale(ctx)
+		if _, err := s.x.SendLine(ctx, cmd.Text); err != nil {
+			return Response{}, s.fail("terminal: send", err)
+		}
+		r, err = s.x.Expect(ctx, cases, opts...)
 	}
-	r, err := s.x.Expect(ctx, cases, opts...)
 	if err != nil {
 		return Response{}, s.failed(ctx, err)
 	}
@@ -712,11 +754,31 @@ func (s *Session) resync(ctx context.Context, err error) error {
 	return err
 }
 
+// anything matches all pending input.
+var anything = expect.MustCompile(`(?s).+`)
+
+// discardStale drops input that arrived after the last prompt and before
+// the next command: late output, asynchronous messages or a prompt left
+// behind. Matched against the next command, it would answer it and put
+// every later response one command behind.
+func (s *Session) discardStale(ctx context.Context) {
+	r, err := s.x.Poll(ctx, []expect.Case{{Name: "stale", Pattern: anything}})
+	if err == nil && r.Match != "" {
+		s.o.Logger.DebugContext(ctx, "terminal: discarded stale input", "bytes", len(r.Match))
+	}
+}
+
 // response renders and classifies the output of cmd.
 func (s *Session) response(cmd Command, raw, prompt string) Response {
 	fail, _ := compileSigs(cmd.Fail) // validated by Command.Validate
 	text, enc := decode([]byte(raw))
+	if s.o.Charset != nil {
+		enc = charsetName(s.o.Charset)
+	}
 	lines := render(text)
+	if s.c.g.EchoSync && len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:] // the line ending after the synchronized echo
+	}
 	full := strings.Join(lines, "\n")
 	if p := strings.TrimSpace(strings.Trim(prompt, "\r\n\x00")); p != "" {
 		full = strings.TrimRight(full, "\n") + "\n" + p

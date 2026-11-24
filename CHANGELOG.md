@@ -4,6 +4,8 @@
 
 商用化修复与能力补齐，见 [ADR 0002](docs/adr/0002-commercial-capabilities.md)。
 
+- 依赖：固定已发布的 expect v0.2.0 与 netops v0.5.2（`ops.ConfigReader` 自 v0.4.0 起提供），`make check` 以 `GOWORK=off` 直接通过。
+
 - 修复：
   - HA 备机此前可以 Save、Checkpoint、Rollback，现在与 Write、Commit 一样拒绝。
   - 会话失步（超时、流关闭、中止后未回到提示符）后不再继续发送，返回 `desynced`。

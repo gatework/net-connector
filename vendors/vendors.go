@@ -12,7 +12,7 @@
 //	centec        centec.CNOS        config, save
 //	topsec        topsec.TOS         config
 //	fortinet      fortinet.FortiOS   config
-//	juniper       juniper.Junos      config, commit
+//	juniper       juniper.Junos      config, commit, candidate, confirm
 //
 // Every platform except radware and topsec also declares detect (a
 // driver.Fingerprint for connector.Dialer.Detect).

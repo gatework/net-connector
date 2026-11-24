@@ -18,6 +18,9 @@ net-connector 是设备交互模块：传输、CLI 对话、多厂商驱动，�
 - 保存、提交、检查点、传输只以正向签名为成功；回到提示符不算证据（`unconfirmed`）。失败签名按行锚定，避免把提示性文字误判为失败。
 - 写入一旦发出不重放；HA 备机（`LoginState.Writable=false`）与身份不符（`Options.Identity` 为 Enforce 时）在发送前拒绝一切变更（Write/Save/Commit/Checkpoint/Rollback/Apply/非只读脚本）；Export 只读，不受限。
 - 会话失步（超时、流关闭、中止后未回到提示符）即熔断：之后不再发送任何字节，报 `desynced`。
+- 钩子（`connector.Hooks`）在内建守卫之后执行，只能否决不能改写；否决不发送任何字节，会话保持可用。
+- `CommitOptions.Confirm` 只做带回滚的提交，绝不在同一流程内自行确认；确认必须经 `ConfirmCommit`。
+- 模式切换按图逐边进行并核对落点；显式图中不可达或未知的模式要报错，不能悄悄停留在当前模式。
 - 备份必须证明完整：有结尾行证据的平台缺结尾行即 `config_truncated`；TFTP 备份以服务端回执（一次性文件名、来源地址、字节数一致）为准。
 - 错误只携带 netops `failure.Code` 与稳定 `Reason`，不含设备回显或凭据；凭据只以 `secret.Secret` 传递并在会话中注册脱敏。
 - 主机密钥 `replace` 策略必须显式指定专用 known_hosts。

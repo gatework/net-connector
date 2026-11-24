@@ -54,8 +54,23 @@
   - ViaSession 读取并校验结尾行。
   - ViaSFTP 经会话的 SSH 传输另开一条连接（`transport.Fetcher`，`transport/ssh` 用 pkg/sftp 实现，设备没有 SFTP 子系统时在同一连接上改用 `scp -f` 源协议，`FetcherOf` 可穿透 Retrying/Fallback），拉取运维指定的设备文件路径（必须是安全单词，由运维给出，不做厂商路径假设），大小受 `MaxOutput` 约束，回执含字节数与 SHA-256。
   - ViaTFTP 的流程：预约一次性文件名（`transfer.Receiver`），让设备上传，然后核对服务端回执：来源地址、字节数与设备回显一致、SHA-256。
-- **身份、传输、并发、观测**：`Options.Identity`、`TransportFor`/`PortFor`、`transport.Fallback`（仅认证前降级）、`PerDevice`、`Observer`。
+- **身份、传输、并发**：`Options.Identity`、`TransportFor`/`PortFor`、`transport.Fallback`（仅认证前降级）、`PerDevice`。
 - **自动识别**（`Dialer.Detect`）：合并各平台的登录与提示符方言登录一次，按注册表顺序发送各个不同的 `driver.Fingerprint` 探测命令。
+
+## 钩子、模式图与候选配置（ADR 0003）
+
+- **生命周期钩子**（`connector.Hooks`）：
+  - 会话：`OnOpen` 在登录、HA 角色检查和身份检查之后运行，出错则关闭会话；`OnClose` 在登出之前运行。
+  - 操作：`Before` 可否决，`After` 总会调用，并带上 `Outcome`（失败码、Reason、回执）。
+  - 命令：`BeforeCommand` 可否决单条命令，`AfterCommand` 接收 `terminal.Event`。
+  - 顺序：内建守卫先执行，然后按顺序调用 Before，After 按逆序调用。否决时不发送字节，会话保持可用。钩子拿到的是值拷贝，不能改写命令或结果。
+- **模式图**（`Grammar.Modes`/`Edges`/`Default`）：
+  - `enter` 用 BFS 求最短路径，只取第一条边执行，然后从实际落点重新规划，步数有上限。
+  - 带 `Password` 的边只发送一次凭据；停在原模式即认证失败。
+  - `ModeSpec.Exclude` 用于在提示符表达式重叠时重新归类模式。
+  - 旧的 `Privilege`/`Config` 会派生出等价的图；派生图中，没有声明路径的操作模式之间不移动。
+- **单次调用模式**：`Command.Fail` 只追加、不替换平台 Errors；`ScriptStep.Until` 让脚本步骤停在设备提问处，会话在对话中途标记为 talking，脚本不能停在对话中途。
+- **候选配置**（`Session.Candidate`）：`Load`、`Commit`、`Discard`、`Close`。`Commit(Confirm)` 返回确认期限，`Session.ConfirmCommit` 在期限内确认；超时或会话断开时由设备自动回滚。
 
 ## 尚未覆盖
 
@@ -64,3 +79,4 @@
 - netman CLI 待后续轮次在 netops 之上重建；TFTP 服务端核验已由 `transfer/tftp` 提供，归档仍在 netops `store/archive`。
 - 批量粘贴（流水线下发）、Comware/IOS 配置替换回滚尚未实现：二者都需要实机或实验室对话证据（legacy 中没有）。
 - NX-OS、Junos、PAN-OS、FortiOS、TOS、Centec 没有结尾行证据，配置完整性不做判定。
+- 更多模式（Comware `super`、tclsh、Junos shell、FortiOS vdom）和 Junos/PAN-OS 候选 Diff 都需要对话证据，见 ADR 0003 后续项。

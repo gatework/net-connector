@@ -6,7 +6,7 @@
 工具（fabric / wireless / firemon）── 组装 ──▶ netops ops（采集、变更、备份……）
                                                  │ ops.Dialer / ops.Session
 net-connector ─────────────────── 实现 ──────────┘
-  connector  会话门面：登录/登出、Collect/Write/Apply/Save/Commit/Export/Backup/Checkpoint/RunScript/Detect
+  connector  会话门面：登录/登出、Collect/Write/Apply/Save/Commit/Candidate/Export/Backup/Checkpoint/RunScript/Detect，生命周期钩子
   script     YAML 交互脚本
   transfer   上传契约；transfer/tftp 只收 TFTP 服务端（一次性文件名、回执）
   vendors    12 个内建平台 + 注册表（清单识别顺序）
@@ -48,7 +48,7 @@ opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Sessi
 | `cisco_nxos` | `cisco.NXOS` | config、save、export、checkpoint、readonly、detect |
 | `cisco_ios` | `cisco.IOS` | config、save、export、readonly（enable 提权）、detect |
 | `huawei` | `huawei.VRP` | config、save、export、readonly、detect |
-| `juniper` | `juniper.Junos` | config、commit（exclusive、check、confirmed）、detect |
+| `juniper` | `juniper.Junos` | config、commit（exclusive、check、confirmed）、candidate、confirm、detect |
 | `palo_alto` | `paloalto.PANOS` | config（set 格式，前后 `show config diff` 为空才接受）、commit、HA 角色、detect |
 | `hillstone` | `hillstone.StoneOS` | config、save、HA 角色、detect |
 | `fortinet` | `fortinet.FortiOS` | config、detect |
@@ -69,6 +69,31 @@ srv, err := tftp.Listen(ctx, tftp.Options{Advertise: "192.0.2.9", Dir: spool}) /
 b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
 b, err = s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"}) // 设备需开启 SFTP 或 SCP 服务
 ```
+
+## 钩子、候选配置与模式图
+
+```go
+audit := connector.Hooks{
+    Before: func(ctx context.Context, op connector.Operation) error {
+        return policy.Allow(op) // 非 nil 即否决：不发送任何字节
+    },
+    BeforeCommand: func(ctx context.Context, dev device.Device, cmd connector.CommandInfo) error {
+        if strings.HasPrefix(cmd.Text, "reload") { return errForbidden }
+        return nil
+    },
+    After: func(ctx context.Context, op connector.Operation, out connector.Outcome) { log(op, out) },
+}
+d, _ := connector.NewDialer(connector.Options{..., Hooks: []connector.Hooks{audit}})
+
+c, _ := s.Candidate(ctx)                      // Junos：configure exclusive
+defer c.Close(ctx)                             // 未提交即丢弃
+c.Load(ctx, change.Commands("set system ntp server 192.0.2.1")...)
+cm, _ := c.Commit(ctx, driver.CommitOptions{Confirm: 5}) // 5 分钟内不确认就自动回滚
+// ……另开会话确认设备仍可达……
+s.ConfirmCommit(ctx)
+```
+
+平台可以在 `terminal.Grammar` 中声明模式图（`Modes`、`Edges`、`Default`），例如带口令的 `enable` 边或 `tclsh` 模式；未声明时由 `Privilege`/`Config` 派生。设计取舍见 [ADR 0003](docs/adr/0003-learning-from-python-libraries.md)。
 
 ## 依赖
 

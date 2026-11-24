@@ -13,6 +13,7 @@
   - `terminal.Options.Charset` 声明 GB18030、GBK、Big5 设备，`Response.Encoding` 报告声明的编码。
   - `Healthy` 同时要求设备侧存活；`terminal.Session.Done`、`connector.Session.Done` 在设备断开时关闭；断开后的命令不再发送，直接失败。
   - `connectortest.Later` 和 `Step.Wait` 用于模拟迟到的输出。
+  - 录像回归：`connectortest.Replay` 把 expect 录制的 cast 录像变成脚本设备，被遮蔽的密钥按通配符核对（`Step.Masked`）。真机上录下的会话可以作为离线回归测试保留。
 
 - 修复：
   - HA 备机此前可以 Save、Checkpoint、Rollback，现在与 Write、Commit 一样拒绝。

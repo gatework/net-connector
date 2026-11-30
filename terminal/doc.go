@@ -21,5 +21,5 @@
 //     output.
 //
 // Every session is recorded by the expect engine (Options.Recorder), with
-// credentials and Grammar.Redact matches masked.
+// credentials, sensitive command text and Grammar.Redact matches masked.
 package terminal

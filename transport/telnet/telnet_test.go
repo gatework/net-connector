@@ -14,7 +14,7 @@ func TestNegotiationAndData(t *testing.T) {
 	t.Parallel()
 	client, server := net.Pipe()
 	defer server.Close()
-	c := telnet.NewConn(client, transport.Window{Width: 200, Height: 50})
+	c := telnet.NewConn(client, transport.Window{Width: 511, Height: 24})
 	defer c.Close()
 
 	go func() {
@@ -28,7 +28,7 @@ func TestNegotiationAndData(t *testing.T) {
 	go func() {
 		want := []byte{
 			255, 253, 1, // DO ECHO
-			255, 251, 31, 255, 250, 31, 0, 200, 0, 50, 255, 240, // WILL NAWS + size
+			255, 251, 31, 255, 250, 31, 1, 255, 255, 0, 24, 255, 240, // WILL NAWS + size
 			255, 251, 24, // WILL TTYPE
 			255, 252, 34, // WONT LINEMODE
 			255, 250, 24, 0, 'v', 't', '1', '0', '0', 255, 240, // TTYPE IS vt100

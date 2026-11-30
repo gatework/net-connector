@@ -23,12 +23,12 @@
 3. 认证：带内用户名/密码提示各应答一次；失败、锁定、密码过期（拒绝修改）分别识别。
 4. 提示符与模式：各模式提示符正则以 `{host}` 占位；登录后固定主机名；`role`、`pending` 命名组承载 HA 与未提交标记；提权（enable）密码只发一次。
 5. 会话准备：关闭分页、加宽终端；失败即会话失败。
-6. 命令执行：分页兜底（文本不入响应）、错误回显（拒绝，保留会话）、告警与异步日志（入 Notices）、已登记问题按风险应答、未登记问题中止（发送 Ctrl-C 并重新同步提示符）、长时间静默按 `Idle` 判为停滞。
+6. 命令执行：分页兜底（文本不入响应）、错误回显（拒绝，保留会话）、告警与异步日志（入 Notices）、已登记问题按风险应答、未登记问题中止（发送 Ctrl-C 并重新同步提示符）、长时间静默按 `Idle` 判为停滞。命令发送和分页应答共用绝对截止时间。发送后超时、取消或中止未能恢复提示符时关闭会话。
 7. 长操作：`Procedure` 先查失败签名再要求成功签名，命名组进入回执。
 
 ## 会话录像
 
-每个会话由 expect 引擎录像（默认开启，`~/.local/share/gatework/expect/<日期>/<设备标签>_<时间>_<会话>.{log,cast}`），`connector.Options.Recorder` 或 `EXPECT_RECORD_*` 环境变量配置，`record.Disabled()`/`EXPECT_RECORD=off` 关闭。凭据与 `Grammar.Redact` 匹配的配置密文在录像中遮蔽；`Response` 仍为原文。测试必须显式关闭录像。
+每个会话由 expect 引擎录像（默认开启，`~/.local/share/gatework/expect/<日期>/<设备标签>_<时间>_<会话>.{log,cast}`），`connector.Options.Recorder` 或 `EXPECT_RECORD_*` 环境变量配置，`record.Disabled()`/`EXPECT_RECORD=off` 关闭。凭据、标记为 `Sensitive` 的完整命令及其原样回显、`Grammar.Redact` 匹配的配置密文在录像中遮蔽。敏感命令的响应隐藏命令并省略 `Raw`。测试必须显式关闭录像。
 
 ## 安全不变量
 

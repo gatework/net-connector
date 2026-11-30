@@ -3,6 +3,7 @@ package terminal
 import (
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"time"
@@ -126,8 +127,8 @@ type Rule struct {
 	Risk    Risk
 	// Limit is the number of answers per command; 0 means 1, negative
 	// means unlimited (pagers only).
-	Limit int
-	re    *regexp.Regexp
+	Limit   int
+	matcher expect.Pattern
 }
 
 // Host is the placeholder for the hostname in a Prompt expression.
@@ -146,12 +147,12 @@ type Prompt struct {
 	Expr string
 }
 
-func (p Prompt) compile(host string) (*regexp.Regexp, error) {
+func (p Prompt) compile(host string) (expect.Pattern, error) {
 	h := `(?P<host>` + hostClass + `)`
 	if host != "" {
 		h = `(?P<host>` + regexp.QuoteMeta(host) + `)`
 	}
-	return regexp.Compile(`(?:^|[\r\n])[\x00 \t]*(?:` + strings.ReplaceAll(p.Expr, Host, h) + `)[ \t]*$`)
+	return streamPattern(lineBoundary+`[\x00 \t]*(?:`+strings.ReplaceAll(p.Expr, Host, h)+`)[ \t]*$`, host != "")
 }
 
 // Login is the authentication dialogue.
@@ -225,10 +226,10 @@ type compiled struct {
 	errors    []Signature
 	warnings  []Signature
 	async     []*regexp.Regexp
-	questions []*regexp.Regexp
-	user      []*regexp.Regexp
-	pass      []*regexp.Regexp
-	enable    []*regexp.Regexp
+	questions []expect.Pattern
+	user      []expect.Pattern
+	pass      []expect.Pattern
+	enable    []expect.Pattern
 	redact    []*regexp.Regexp
 }
 
@@ -271,9 +272,9 @@ func (g Grammar) compile() (*compiled, error) {
 	}
 	for _, set := range []struct {
 		in  []string
-		out *[]*regexp.Regexp
+		out *[]expect.Pattern
 	}{{g.Questions, &c.questions}, {g.Login.Username, &c.user}, {g.Login.Password, &c.pass}} {
-		if *set.out, err = compileAll(set.in, tail); err != nil {
+		if *set.out, err = compileStreamPatterns(set.in); err != nil {
 			return nil, err
 		}
 	}
@@ -281,7 +282,7 @@ func (g Grammar) compile() (*compiled, error) {
 		if g.Privilege.Command == "" {
 			return nil, fmt.Errorf("terminal: privilege without command")
 		}
-		if c.enable, err = compileAll(g.Privilege.Password, tail); err != nil {
+		if c.enable, err = compileStreamPatterns(g.Privilege.Password); err != nil {
 			return nil, err
 		}
 		p := *g.Privilege
@@ -335,11 +336,11 @@ func compileRules(in []Rule) ([]Rule, error) {
 		if out[i].Name == "" {
 			return nil, fmt.Errorf("terminal: rule %q has no name", out[i].Pattern)
 		}
-		re, err := regexp.Compile(out[i].Pattern + tail)
+		re, err := streamPattern(out[i].Pattern+tail, true)
 		if err != nil {
 			return nil, fmt.Errorf("terminal: rule %s: %w", out[i].Name, err)
 		}
-		out[i].re = re
+		out[i].matcher = re
 	}
 	return out, nil
 }
@@ -358,10 +359,46 @@ func anyMatch(res []*regexp.Regexp, s string) bool {
 	return slices.ContainsFunc(res, func(re *regexp.Regexp) bool { return re.MatchString(s) })
 }
 
-func pattern(re *regexp.Regexp) expect.Pattern {
-	p, err := expect.FromRegexp(re)
-	if err != nil {
-		panic("terminal: compiled pattern rejected: " + err.Error())
+const lineBoundary = `(?:^|[\r\n])`
+
+func compileStreamPatterns(exprs []string) ([]expect.Pattern, error) {
+	out := make([]expect.Pattern, len(exprs))
+	for i, expr := range exprs {
+		p, err := streamPattern(expr+tail, true)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = p
 	}
-	return p
+	return out, nil
+}
+
+// streamPattern retains the original match span, including a leading newline.
+// For a prompt or pager with our standard line boundary, a zero-width LF
+// anchor lets expect resume its candidate search on the last unfinished line.
+// The original pattern supplies the exact start once a candidate is found.
+// Conjunctions omit captures, so hostname discovery uses the original alone.
+func streamPattern(expr string, prefilter bool) (expect.Pattern, error) {
+	exact, err := expect.Compile(expr)
+	if err != nil || !prefilter {
+		return exact, err
+	}
+	body := strings.TrimPrefix(expr, "(?i)")
+	if !strings.HasPrefix(body, lineBoundary) {
+		return exact, nil
+	}
+	// An ungrouped alternative or a multiline end anchor can end earlier
+	// than another branch. Combining their spans would change the match.
+	tree, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return expect.Pattern{}, err
+	}
+	if tree.Op != syntax.OpConcat || tree.Sub[len(tree.Sub)-1].Op != syntax.OpEndText {
+		return exact, nil
+	}
+	candidate, err := expect.Compile(strings.Replace(expr, lineBoundary, `(?:(?m:^)|\r)`, 1))
+	if err != nil {
+		return expect.Pattern{}, err
+	}
+	return expect.All(candidate, exact), nil
 }

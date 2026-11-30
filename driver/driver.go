@@ -58,6 +58,11 @@ type Committer interface {
 	CommitProcedure(body []string, o CommitOptions) (terminal.Procedure, error)
 }
 
+// CommitConfirmer confirms a pending commit after the caller verified the change.
+type CommitConfirmer interface {
+	ConfirmProcedure() terminal.Procedure
+}
+
 // Checkpointer takes and restores named configuration checkpoints.
 type Checkpointer interface {
 	CheckpointProcedure(name string) (terminal.Procedure, error)
@@ -199,7 +204,7 @@ func (v Verbs) ReadOnly(command string) bool {
 	if len(fields) == 0 || !slices.ContainsFunc(v, func(verb string) bool { return strings.EqualFold(fields[0], verb) }) {
 		return false
 	}
-	if redirect.MatchString(command) {
+	if strings.ContainsAny(command, ";&\r\n") || redirect.MatchString(command) {
 		return false
 	}
 	for f := range strings.SplitSeq(filters, "|") {
@@ -233,13 +238,14 @@ type Capability string
 
 // Capabilities, in report order.
 const (
-	CapConfig     Capability = "config"
-	CapSave       Capability = "save"
-	CapExport     Capability = "export"
-	CapCheckpoint Capability = "checkpoint"
-	CapCommit     Capability = "commit"
-	CapLogin      Capability = "login"
-	CapReadOnly   Capability = "readonly"
+	CapConfig        Capability = "config"
+	CapSave          Capability = "save"
+	CapExport        Capability = "export"
+	CapCheckpoint    Capability = "checkpoint"
+	CapCommit        Capability = "commit"
+	CapConfirmCommit Capability = "confirm_commit"
+	CapLogin         Capability = "login"
+	CapReadOnly      Capability = "readonly"
 )
 
 // Capabilities lists what d declares, in report order: the capability
@@ -256,6 +262,7 @@ func Capabilities(d Driver) []Capability {
 	_, export := As[Exporter](d)
 	_, checkpoint := As[Checkpointer](d)
 	_, commit := As[Committer](d)
+	_, confirm := As[CommitConfirmer](d)
 	_, login := As[LoginInspector](d)
 	_, readOnly := As[ReadOnly](d)
 	add(config, CapConfig)
@@ -263,6 +270,7 @@ func Capabilities(d Driver) []Capability {
 	add(export, CapExport)
 	add(checkpoint, CapCheckpoint)
 	add(commit, CapCommit)
+	add(confirm, CapConfirmCommit)
 	add(login, CapLogin)
 	add(readOnly, CapReadOnly)
 	return out

@@ -46,7 +46,7 @@ opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Sessi
 | `cisco_nxos` | `cisco.NXOS` | config、save、export、checkpoint、readonly |
 | `cisco_ios` | `cisco.IOS` | config、save、export、readonly（enable 提权） |
 | `huawei` | `huawei.VRP` | config、save、export、readonly |
-| `juniper` | `juniper.Junos` | config、commit（exclusive、check、confirmed） |
+| `juniper` | `juniper.Junos` | config、commit、confirm_commit |
 | `palo_alto` | `paloalto.PANOS` | config（set 格式，前后 `show config diff` 为空才接受）、commit、HA 角色 |
 | `hillstone` | `hillstone.StoneOS` | config、save、HA 角色 |
 | `fortinet` | `fortinet.FortiOS` | config |
@@ -54,6 +54,8 @@ opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Sessi
 | `centec` / `topsec` | `centec.CNOS` / `topsec.TOS` | config（centec 另有 save） |
 
 能力矩阵由 `driver.Capabilities` 生成并在 `vendors` 测试中固定。所有对话证据来自脚本化设备（`connectortest`），未经实机验证。
+
+Junos 在排他配置模式中读取最新提交记录，再发送候选配置。如果设备已有待确认提交，`Commit` 返回 `rejected / commit_already_pending`。最新记录无法识别时返回 `unconfirmed`。调用 `Commit` 时，`driver.CommitOptions{Confirm: 5}` 表示保留五分钟回滚窗口。返回的 `Receipt.Evidence` 为 `commit_pending`，`Values["minutes"]` 为设备回显的分钟数。调用方验证变更后，在窗口内调用 `Session.ConfirmCommit(ctx)`，并检查其错误和 `commit_ok` 回执。
 
 ## 依赖
 

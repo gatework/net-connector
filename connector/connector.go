@@ -82,7 +82,6 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (*Session, error) 
 		return nil, failure.Wrap(failure.CodeNoCreds, "connector: credentials", err)
 	}
 	g := drv.Grammar()
-	g.Preparation = append(g.Preparation, d.o.Preparation[dev.Platform]...)
 	stream, err := d.o.Transport.Dial(ctx,
 		transport.Target{Host: dev.Mgmt.String(), Port: d.o.Port},
 		transport.Auth{Username: cr.Username, Password: cr.Password, IdentityFile: cr.IdentityFile, Passphrase: cr.KeyPassphrase},
@@ -103,6 +102,11 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (*Session, error) 
 	if li, ok := driver.As[driver.LoginInspector](drv); ok {
 		if s.state, err = li.AfterLogin(t.Banner(), t.Prompt()); err != nil {
 			return nil, errors.Join(failure.Wrap(failure.CodeProtocol, "connector: login state", err), closeError(t.Close()))
+		}
+	}
+	for _, command := range d.o.Preparation[dev.Platform] {
+		if _, err := s.Show(ctx, command); err != nil {
+			return nil, errors.Join(err, s.Close())
 		}
 	}
 	d.o.Logger.DebugContext(ctx, "connector: logged in", "device", dev.Label(), "platform", dev.Platform, "mode", t.Mode().String())
@@ -166,13 +170,16 @@ func (s *Session) Close() error { return closeError(s.t.Close()) }
 
 // Run sends one command and returns the answer.
 func (s *Session) Run(ctx context.Context, cmd terminal.Command) (terminal.Response, error) {
+	if !s.state.Writable && (!ReadOnly(s.drv, cmd.Text) || cmd.Mode.Configuring() || len(cmd.Rules) > 0 || cmd.Allow != terminal.RiskRoutine) {
+		return terminal.Response{}, s.writeGuard("run")
+	}
 	return s.t.Run(ctx, cmd)
 }
 
 // Show runs a read command and returns its body. A rejected command is an
 // error coded CodeRejected.
 func (s *Session) Show(ctx context.Context, command string) (string, error) {
-	r, err := s.t.Run(ctx, terminal.Command{Text: command})
+	r, err := s.Run(ctx, terminal.Command{Text: command})
 	if err != nil {
 		return "", err
 	}
@@ -189,7 +196,7 @@ func (s *Session) Collect(ctx context.Context, commands []string) (capture.Captu
 	c := capture.Capture{Host: s.dev.Mgmt, Prompt: s.t.Prompt(), Outputs: make([]capture.Output, 0, len(commands))}
 	for _, cmd := range commands {
 		start := s.now()
-		r, err := s.t.Run(ctx, terminal.Command{Text: cmd})
+		r, err := s.Run(ctx, terminal.Command{Text: cmd})
 		o := capture.Output{Command: cmd, Raw: r.Raw, Prompt: r.Prompt, RecordedAt: s.now().UTC(), Duration: s.now().Sub(start)}
 		if err != nil {
 			o.Failure = failure.Primary(err)
@@ -211,8 +218,8 @@ func (s *Session) Collect(ctx context.Context, commands []string) (capture.Captu
 // CodeRejected with the matched reason. HA members that must not be
 // changed refuse writes before sending.
 func (s *Session) Write(ctx context.Context, cmd change.Command) error {
-	if !s.state.Writable {
-		return failure.New(failure.CodeUnsupported, "connector: write").Because("ha_" + s.state.Role)
+	if err := s.writeGuard("write"); err != nil {
+		return err
 	}
 	r, err := s.t.Run(ctx, terminal.Command{Text: cmd.Text, Sensitive: cmd.Sensitive})
 	if err != nil {
@@ -256,6 +263,9 @@ func (s *Session) Config(ctx context.Context) (string, error) {
 // Save persists the running configuration and requires the platform's
 // affirmative evidence.
 func (s *Session) Save(ctx context.Context) error {
+	if err := s.writeGuard("save"); err != nil {
+		return err
+	}
 	sv, ok := driver.As[driver.Saver](s.drv)
 	if !ok {
 		return failure.New(failure.CodeUnsupported, "connector: save")
@@ -266,28 +276,37 @@ func (s *Session) Save(ctx context.Context) error {
 
 // Commit loads body into the candidate configuration and commits it.
 func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOptions) (terminal.Receipt, error) {
+	if err := s.writeGuard("commit"); err != nil {
+		return terminal.Receipt{}, err
+	}
 	cm, ok := driver.As[driver.Committer](s.drv)
 	if !ok {
 		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: commit")
-	}
-	if !s.state.Writable {
-		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: commit").Because("ha_" + s.state.Role)
 	}
 	p, err := cm.CommitProcedure(body, o)
 	if err != nil {
 		return terminal.Receipt{}, failure.Wrap(failure.CodeInvalid, "connector: commit", err)
 	}
-	rec, err := s.t.Execute(ctx, p)
-	if err != nil && s.t.Mode().Configuring() {
-		// Leave the candidate so the session is usable; the device
-		// discards an exclusive candidate on exit.
-		err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+	return s.executeCommit(ctx, p)
+}
+
+// ConfirmCommit confirms a pending commit after the caller has verified the change.
+func (s *Session) ConfirmCommit(ctx context.Context) (terminal.Receipt, error) {
+	if err := s.writeGuard("confirm commit"); err != nil {
+		return terminal.Receipt{}, err
 	}
-	return rec, err
+	c, ok := driver.As[driver.CommitConfirmer](s.drv)
+	if !ok {
+		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: confirm commit")
+	}
+	return s.executeCommit(ctx, c.ConfirmProcedure())
 }
 
 // Export uploads the configuration from the device.
 func (s *Session) Export(ctx context.Context, e driver.Export) (terminal.Receipt, error) {
+	if err := s.writeGuard("export"); err != nil {
+		return terminal.Receipt{}, err
+	}
 	ex, ok := driver.As[driver.Exporter](s.drv)
 	if !ok {
 		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: export")
@@ -315,7 +334,27 @@ func (s *Session) Rollback(ctx context.Context, name string) error {
 	return s.checkpoint(ctx, name, driver.Checkpointer.RollbackProcedure)
 }
 
+func (s *Session) writeGuard(op string) error {
+	if s.state.Writable {
+		return nil
+	}
+	return failure.New(failure.CodeUnsupported, "connector: "+op).Because("ha_" + s.state.Role)
+}
+
+func (s *Session) executeCommit(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
+	rec, err := s.t.Execute(ctx, p)
+	if err != nil && s.t.Mode().Configuring() {
+		// Leave the candidate so the session is usable; the device
+		// discards an exclusive candidate on exit.
+		err = errors.Join(err, s.t.Enter(ctx, terminal.ModePrivileged))
+	}
+	return rec, err
+}
+
 func (s *Session) checkpoint(ctx context.Context, name string, build func(driver.Checkpointer, string) (terminal.Procedure, error)) error {
+	if err := s.writeGuard("checkpoint"); err != nil {
+		return err
+	}
 	cp, ok := driver.As[driver.Checkpointer](s.drv)
 	if !ok {
 		return failure.New(failure.CodeUnsupported, "connector: checkpoint")

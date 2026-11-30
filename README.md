@@ -59,4 +59,4 @@ Junos 在排他配置模式中读取最新提交记录，再发送候选配置�
 
 ## 依赖
 
-expect（流匹配、会话录像与脱敏）、netops（领域模型与端口）、golang.org/x/crypto/ssh、skeema/knownhosts、golang.org/x/text + saintfish/chardet（编码）、charmbracelet/x/ansi（控制序列）。测试使用 gliderlabs/ssh 与 goleak。
+expect v0.4.1（流匹配、会话录像与脱敏）、netops（领域模型与端口）、golang.org/x/crypto/ssh、skeema/knownhosts、golang.org/x/text + saintfish/chardet（编码）、charmbracelet/x/ansi（控制序列）。测试使用 gliderlabs/ssh 与 goleak。

@@ -39,8 +39,9 @@ func (v Via) String() string {
 	case ViaSFTP:
 		return "sftp"
 	case ViaSession:
+		return "session"
 	}
-	return "session"
+	return "unknown"
 }
 
 // BackupOptions configure Backup.
@@ -66,11 +67,13 @@ type BackupOptions struct {
 type Backup struct {
 	Via Via `json:"via"`
 	// Text is the configuration; empty when the uploaded file is not text
-	// (a VRP .zip), in which case Received.Path holds it.
+	// (for example a VRP .zip). TFTP keeps the file at Received.Path.
 	Text string `json:"-"`
+	// Binary holds the original bytes of a non-text SFTP backup.
+	Binary []byte `json:"-"`
 	// Device is the device's own transfer evidence (ViaTFTP).
 	Device *terminal.Receipt `json:"device,omitempty"`
-	// Received is the server's evidence (ViaTFTP).
+	// Received records the transfer evidence for TFTP and SFTP.
 	Received *transfer.Receipt `json:"received,omitempty"`
 }
 
@@ -96,6 +99,8 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	case ViaSFTP:
 		return s.pull(ctx, o)
 	case ViaTFTP:
+	default:
+		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("via")
 	}
 	if s.rcv == nil {
 		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("no_receiver")
@@ -188,5 +193,9 @@ func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
 		return Backup{Via: ViaSFTP}, err
 	}
 	rec := transfer.Receipt{File: o.Path, Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Peer: s.dev.Mgmt, At: s.now().UTC()}
-	return Backup{Via: ViaSFTP, Text: text(buf.Bytes()), Received: &rec}, nil
+	b := Backup{Via: ViaSFTP, Text: text(buf.Bytes()), Received: &rec}
+	if b.Text == "" && buf.Len() > 0 {
+		b.Binary = buf.Bytes()
+	}
+	return b, nil
 }

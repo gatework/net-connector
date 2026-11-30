@@ -209,6 +209,9 @@ func TestBackupViaTFTP(t *testing.T) {
 	dv := dev("cisco_ios")
 	dv.Name = "sw1"
 	opErr, closeErr := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
+		if _, err := s.Backup(ctx, connector.BackupOptions{Via: connector.Via(255), Save: true}); code(err) != failure.CodeInvalid {
+			t.Fatalf("unknown backup method: %v", err)
+		}
 		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
 		if err == nil && (b.Text != cfg || b.Received == nil || b.Device.Values["bytes"] != "19") {
 			t.Errorf("backup = %+v", b)
@@ -263,6 +266,14 @@ func TestBackupViaSFTP(t *testing.T) {
 		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"})
 		if err == nil && (b.Text != cfg || b.Received.Bytes != int64(len(cfg)) || len(b.Received.SHA256) != 64) {
 			t.Errorf("backup = %+v", b)
+		}
+		if err != nil {
+			return err
+		}
+		f.data = "A\x00B"
+		b, err = s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"})
+		if err == nil && (string(b.Binary) != f.data || b.Text != "") {
+			t.Error("binary SFTP backup lost its payload")
 		}
 		return err
 	})

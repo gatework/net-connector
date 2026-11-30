@@ -2,6 +2,7 @@ package connector_test
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -45,6 +46,20 @@ func dialer(t *testing.T, scripts ...[]step) *connector.Dialer {
 		t.Fatal(err)
 	}
 	return d
+}
+
+func TestNewDialerFromEnv(t *testing.T) {
+	t.Parallel()
+	opts := connector.Options{Registry: vendors.Builtin(), Transport: connectortest.NewDialer(t), Recorder: record.Disabled()}
+	env := map[string]string{"EXPECT_RECORD": "invalid", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "test"}
+	d, err := connector.NewDialerFromEnv(opts, env)
+	if err != nil || !d.CanConnect(t.Context(), dev("cisco_nxos")) {
+		t.Fatalf("explicit recorder and environment credentials: %v", err)
+	}
+	opts.Recorder = nil
+	if _, err := connector.NewDialerFromEnv(opts, env); !errors.Is(err, record.ErrConfig) {
+		t.Fatalf("invalid environment: %v", err)
+	}
 }
 
 func dev(platform string) device.Device {

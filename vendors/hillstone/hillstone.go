@@ -16,6 +16,7 @@ type StoneOS struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var (
@@ -39,6 +40,7 @@ func Grammar() terminal.Grammar {
 		terminal.Sig(terminal.ReasonInvalidInput, `(?i)^\s*(?:Unknown|Invalid) command`),
 		terminal.Sig(terminal.ReasonCommandFailed, `(?i)^\s*Error:`)))
 	g.Config = terminal.ConfigMode{Enter: "configure", Leave: "end"}
+	g.Logout = "exit"
 	g.Preparation = []string{"terminal length 0"}
 	return g
 }
@@ -46,10 +48,11 @@ func Grammar() terminal.Grammar {
 // New returns the StoneOS platform.
 func New() StoneOS {
 	return StoneOS{
-		Base:       driver.NewBase("hillstone", Grammar()),
-		ConfigRead: family.Read("show configuration running"),
-		Verbs:      driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\bhillstone\b`)},
+		Base:        driver.NewBase("hillstone", Grammar()),
+		ConfigRead:  family.Read("show configuration running").Ending(family.TrailerStoneOS),
+		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
+		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bhillstone\b`)},
+		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Hillstone Networks|\bStoneOS\b`)},
 	}
 }
 

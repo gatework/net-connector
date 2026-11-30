@@ -16,6 +16,7 @@ type VRP struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var (
@@ -29,6 +30,7 @@ var (
 func Grammar() terminal.Grammar {
 	g := family.Grammar(family.Comware(), append(family.CaretErrors(), family.ErrorLines()...))
 	g.Config = terminal.ConfigMode{Enter: "system-view", Leave: "return"}
+	g.Logout = "quit"
 	g.Preparation = []string{"screen-length 0 temporary"}
 	g.Rules = []terminal.Rule{
 		{Name: "save_continue", Pattern: `(?i)Are you sure to continue\?\s*\[Y/N\]\s*:?`, Reply: terminal.Answer("Y"), Risk: terminal.RiskDisruptive},
@@ -40,10 +42,11 @@ func Grammar() terminal.Grammar {
 // New returns the VRP platform.
 func New() VRP {
 	return VRP{
-		Base:       driver.NewBase("huawei", Grammar()),
-		ConfigRead: family.Read("display current-configuration"),
-		Verbs:      driver.Verbs{"display", "dis", "ping", "tracert"},
-		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\bhuawei\b`)},
+		Base:        driver.NewBase("huawei", Grammar()),
+		ConfigRead:  family.Read("display current-configuration").Ending(family.TrailerComware),
+		Verbs:       driver.Verbs{"display", "dis", "ping", "tracert"},
+		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bhuawei\b`)},
+		Fingerprint: driver.Fingerprint{Probe: "display version", Output: regexp.MustCompile(`Huawei Versatile Routing Platform|\bVRP \(R\) software`)},
 	}
 }
 
@@ -61,17 +64,20 @@ func (VRP) SaveProcedure() terminal.Procedure {
 	}
 }
 
-// ExportProcedure uploads a device file with "tftp <server> put".
+// ExportProcedure uploads a device file with "tftp <server> put". Without
+// Source it uploads the startup file named by "display startup".
 func (VRP) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
-	if e.Protocol != "" && e.Protocol != "tftp" {
+	if !e.TFTP() {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
+	if err := family.ValidateExport(e.Server, e.File, e.Source, e.VRF); err != nil {
+		return terminal.Procedure{}, err
+	}
+	var steps []terminal.Command
 	src := e.Source
 	if src == "" {
-		src = "vrpcfg.zip"
-	}
-	if err := family.ValidateExport(e.Server, e.File, src, e.VRF); err != nil {
-		return terminal.Procedure{}, err
+		steps = append(steps, terminal.Command{Text: "display startup", Capture: family.StartupCapture()})
+		src = "{startup}"
 	}
 	cmd := "tftp " + e.Server
 	if e.VRF != "" {
@@ -80,7 +86,7 @@ func (VRP) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	cmd += " put " + src + " " + e.File
 	return terminal.Procedure{
 		Name:    "export",
-		Steps:   []terminal.Command{{Text: cmd, Timeout: max(e.Timeout, 3*time.Minute)}},
+		Steps:   append(steps, terminal.Command{Text: cmd, Timeout: max(e.Timeout, 3*time.Minute)}),
 		Success: family.FileSent(),
 		Failure: family.FileFailed(),
 	}, nil

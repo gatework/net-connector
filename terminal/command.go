@@ -2,6 +2,8 @@ package terminal
 
 import (
 	"fmt"
+	"maps"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -26,6 +28,15 @@ type Command struct {
 	// Idle bounds the silence between two chunks of output; zero means
 	// no separate bound.
 	Idle time.Duration
+	// Fail are line signatures that reject this command, in addition to
+	// the grammar's Errors (never instead of them).
+	Fail []Signature
+	// Capture, in a Procedure step, are signatures tried in order against
+	// the step's body; the named groups of the first that matches become
+	// Receipt.Values and replace "{name}" in the text of later steps.
+	// Captured values must be single safe words (see SafeWord). No match
+	// fails the procedure as unconfirmed.
+	Capture []Signature
 }
 
 // Validate rejects text that cannot be sent as one line.
@@ -42,6 +53,9 @@ func (c Command) Validate() error {
 		if r.Name == "" {
 			return fmt.Errorf("terminal: command rule without a name")
 		}
+	}
+	if _, err := compileSigs(c.Fail); err != nil {
+		return fmt.Errorf("terminal: command: %w", err)
 	}
 	return nil
 }
@@ -106,4 +120,74 @@ func (r Response) Reason() Reason {
 		return ""
 	}
 	return r.Issues[0].Reason
+}
+
+var safeWord = regexp.MustCompile(`^[A-Za-z0-9._:/@-]+$`)
+
+// SafeWord reports whether s can be placed in a command as one word: an
+// address, file name, VRF or interface, with no spaces or shell syntax.
+func SafeWord(s string) bool { return safeWord.MatchString(s) }
+
+// captures holds the values Capture signatures produced in one procedure.
+type captures struct {
+	names  map[string]bool // every name a step may capture
+	values map[string]string
+}
+
+func newCaptures(steps []Command) (*captures, error) {
+	c := &captures{names: map[string]bool{}, values: map[string]string{}}
+	for _, st := range steps {
+		sigs, err := compileSigs(st.Capture)
+		if err != nil {
+			return nil, err
+		}
+		for _, sg := range sigs {
+			for _, n := range sg.re.SubexpNames() {
+				if n != "" {
+					c.names[n] = true
+				}
+			}
+		}
+	}
+	return c, nil
+}
+
+// expand replaces the captured placeholders in text. A placeholder of a
+// name some step captures but none captured yet is an error.
+func (c *captures) expand(text string) (string, error) {
+	for n := range c.names {
+		ph := "{" + n + "}"
+		if !strings.Contains(text, ph) {
+			continue
+		}
+		v, ok := c.values[n]
+		if !ok {
+			return "", fmt.Errorf("terminal: %s used before it is captured", ph)
+		}
+		text = strings.ReplaceAll(text, ph, v)
+	}
+	return text, nil
+}
+
+// take applies the first matching signature of sigs to body.
+func (c *captures) take(sigs []Signature, body string) bool {
+	for _, sg := range sigs {
+		m := sg.re.FindStringSubmatch(body)
+		if m == nil {
+			continue
+		}
+		got := map[string]string{}
+		for i, n := range sg.re.SubexpNames() {
+			if n == "" || m[i] == "" {
+				continue
+			}
+			if !SafeWord(m[i]) {
+				return false
+			}
+			got[n] = m[i]
+		}
+		maps.Copy(c.values, got)
+		return true
+	}
+	return false
 }

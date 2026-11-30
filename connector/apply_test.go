@@ -1,0 +1,272 @@
+package connector_test
+
+import (
+	"context"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gatework/expect/record"
+	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/connectortest"
+	"github.com/gatework/net-connector/terminal"
+	"github.com/gatework/net-connector/transfer"
+	"github.com/gatework/net-connector/transport"
+	"github.com/gatework/net-connector/vendors"
+	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/credential"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/secret"
+)
+
+var h3cLogin = []step{
+	send("<core-1>"),
+	reply("screen-length disable\n", "screen-length disable\r\n<core-1>"),
+}
+
+func TestApplyStopsAtFirstRejection(t *testing.T) {
+	t.Parallel()
+	script := append(append([]step{}, h3cLogin...),
+		reply("system-view\n", "system-view\r\nSystem View: return to User View with Ctrl+Z.\r\n[core-1]"),
+		reply("interface GigabitEthernet1/0/1\n", "interface GigabitEthernet1/0/1\r\n[core-1-GigabitEthernet1/0/1]"),
+		reply("descr x\n", "descr x\r\n      ^\r\n % Unrecognized command found at '^' position.\r\n[core-1-GigabitEthernet1/0/1]"),
+		reply("return\n", "return\r\n<core-1>"),
+	)
+	var rep connector.ApplyReport
+	err := open(t, "h3c", script, func(ctx context.Context, s *connector.Session) error {
+		var err error
+		rep, err = s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("interface GigabitEthernet1/0/1", "descr x", "description never-sent"), Save: true})
+		return err
+	})
+	if code(err) != failure.CodeRejected || failure.Reason(err) != "invalid_input" {
+		t.Fatalf("err = %v", err)
+	}
+	if len(rep.Lines) != 2 || rep.Rejected != 1 || rep.Saved || rep.Lines[1].Verdict != terminal.Rejected {
+		t.Fatalf("report = %+v", rep)
+	}
+}
+
+func TestApplyContinuesAndSaves(t *testing.T) {
+	t.Parallel()
+	script := append(append([]step{}, h3cLogin...),
+		reply("system-view\n", "system-view\r\n[core-1]"),
+		reply("sysname core-1\n", "sysname core-1\r\n[core-1]"),
+		reply("ntp-service unicast-server 192.0.2.1\n", "ntp-service unicast-server 192.0.2.1\r\n[core-1]"),
+		reply("return\n", "return\r\n<core-1>"),
+		reply("save force\n", "save force\r\nValidating file. Please wait....\r\nSaved the current configuration to mainboard device successfully.\r\n<core-1>"),
+	)
+	err := open(t, "h3c", script, func(ctx context.Context, s *connector.Session) error {
+		rep, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("sysname core-1", "ntp-service unicast-server 192.0.2.1"), OnError: connector.ContinueOnError, Save: true})
+		if err == nil && (!rep.Saved || len(rep.Lines) != 2) {
+			t.Errorf("report = %+v", rep)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplyRollsBackToCheckpoint(t *testing.T) {
+	t.Parallel()
+	script := []step{
+		send("\r\nleaf-1# "),
+		reply("terminal length 0\n", "terminal length 0\r\nleaf-1# "),
+		reply("terminal width 511\n", "terminal width 511\r\nleaf-1# "),
+		reply("checkpoint plan-7\n", "checkpoint plan-7\r\n.......Done\r\nleaf-1# "),
+		reply("configure terminal\n", "configure terminal\r\nEnter configuration commands, one per line. End with CNTL/Z.\r\nleaf-1(config)# "),
+		reply("vlan 10\n", "vlan 10\r\nleaf-1(config-vlan)# "),
+		reply("nam x\n", "nam x\r\n                   ^\r\n% Invalid command at '^' marker.\r\nleaf-1(config-vlan)# "),
+		reply("end\n", "end\r\nleaf-1# "),
+		reply("rollback running-config checkpoint plan-7 atomic\n", "rollback running-config checkpoint plan-7 atomic\r\nRollback completed successfully.\r\nleaf-1# "),
+	}
+	err := open(t, "cisco_nxos", script, func(ctx context.Context, s *connector.Session) error {
+		rep, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("vlan 10", "nam x"), OnError: connector.RollbackOnError, Checkpoint: "plan-7"})
+		if !rep.RolledBack || rep.Checkpoint != "plan-7" {
+			t.Errorf("report = %+v", rep)
+		}
+		return err
+	})
+	if code(err) != failure.CodeRejected {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestApplyRollbackNeedsCheckpoint(t *testing.T) {
+	t.Parallel()
+	err := open(t, "h3c", h3cLogin, func(ctx context.Context, s *connector.Session) error {
+		_, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("sysname x"), OnError: connector.RollbackOnError, Checkpoint: "c1"})
+		return err
+	})
+	if code(err) != failure.CodeUnsupported || failure.Reason(err) != "rollback_needs_checkpoint" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestApplyCommitsCandidate(t *testing.T) {
+	t.Parallel()
+	script := []step{
+		send("\r\n--- JUNOS 21.4R3 Kernel 64-bit\r\nadmin@mx1> "),
+		reply("set cli screen-length 0\n", "set cli screen-length 0\r\nScreen length set to 0\r\n\r\nadmin@mx1> "),
+		reply("set cli screen-width 0\n", "set cli screen-width 0\r\nScreen width set to 0\r\n\r\nadmin@mx1> "),
+		reply("configure exclusive\n", "configure exclusive\r\nEntering configuration mode\r\n\r\n[edit]\r\nadmin@mx1# "),
+		reply("run show system commit\n", junosCurrent+junosConfig),
+		reply("set system host-name mx1\n", "\r\n[edit]\r\nadmin@mx1# "),
+		reply("commit check\n", "commit check\r\nconfiguration check succeeds\r\n\r\n[edit]\r\nadmin@mx1# "),
+		reply("commit\n", "commit\r\ncommit complete\r\n\r\n[edit]\r\nadmin@mx1# "),
+		reply("exit configuration-mode\n", "exit configuration-mode\r\nExiting configuration mode\r\n\r\nadmin@mx1> "),
+	}
+	err := open(t, "juniper", script, func(ctx context.Context, s *connector.Session) error {
+		rep, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("set system host-name mx1")})
+		if err == nil && (rep.Commit == nil || rep.Commit.Evidence != "commit_ok") {
+			t.Errorf("report = %+v", rep)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A prompt without positive commit evidence is an unconfirmed outcome.
+	script[7] = reply("commit\n", "commit\r\n[edit]\r\nadmin@mx1# ")
+	err = open(t, "juniper", script, func(ctx context.Context, s *connector.Session) error {
+		rep, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("set system host-name mx1")})
+		if rep.Saved || rep.Commit == nil || len(rep.Commit.Responses) == 0 {
+			t.Errorf("unconfirmed commit report = %+v", rep)
+		}
+		return err
+	})
+	if code(err) != failure.CodeUnconfirmed {
+		t.Fatalf("commit without evidence: %v", err)
+	}
+}
+
+// receiver is a transfer.Receiver whose upload "arrives" with fixed
+// content.
+type receiver struct {
+	t    *testing.T
+	data string
+	peer netip.Addr
+}
+
+func (r *receiver) Address() string { return "192.0.2.9" }
+
+func (r *receiver) Reserve(label string, peer netip.Addr) (transfer.Reservation, error) {
+	r.peer = peer
+	return reservation{r: r, file: label + "-1.cfg"}, nil
+}
+
+type reservation struct {
+	r    *receiver
+	file string
+}
+
+func (v reservation) File() string { return v.file }
+func (v reservation) Cancel()      {}
+func (v reservation) Wait(context.Context) (transfer.Receipt, error) {
+	p := filepath.Join(v.r.t.TempDir(), v.file)
+	if err := os.WriteFile(p, []byte(v.r.data), 0o600); err != nil {
+		return transfer.Receipt{}, err
+	}
+	return transfer.Receipt{File: v.file, Path: p, Bytes: int64(len(v.r.data)), Peer: v.r.peer}, nil
+}
+
+func tftpDialer(t *testing.T, rcv transfer.Receiver, script []step) *connector.Dialer {
+	t.Helper()
+	d, err := connector.NewDialer(connector.Options{
+		Registry:    vendors.Builtin(),
+		Credentials: credential.Static{Username: "admin", Password: secret.New("s3cret"), EnablePassword: secret.New("en4ble")},
+		Transport:   connectortest.NewDialer(t, script),
+		Timeout:     2 * time.Second,
+		Recorder:    record.Disabled(),
+		Receiver:    rcv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func iosExport(bytes string) []step {
+	return []step{
+		send("\r\nsw1#"),
+		reply("terminal length 0\n", "terminal length 0\r\nsw1#"),
+		reply("terminal width 511\n", "terminal width 511\r\nsw1#"),
+		reply("copy running-config tftp:\n", "copy running-config tftp:\r\nAddress or name of remote host []? "),
+		reply("192.0.2.9\n", "\r\nDestination filename [sw1-confg]? "),
+		reply("sw1-1.cfg\n", "\r\n!!\r\n"+bytes+" bytes copied in 0.512 secs\r\nsw1#"),
+		connectortest.Hangup("exit\n"),
+	}
+}
+
+func TestBackupViaTFTP(t *testing.T) {
+	t.Parallel()
+	cfg := "hostname sw1\n!\nend\n"
+	rcv := &receiver{t: t, data: cfg}
+	d := tftpDialer(t, rcv, iosExport("19"))
+	dv := dev("cisco_ios")
+	dv.Name = "sw1"
+	opErr, closeErr := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
+		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
+		if err == nil && (b.Text != cfg || b.Received == nil || b.Device.Values["bytes"] != "19") {
+			t.Errorf("backup = %+v", b)
+		}
+		return err
+	})
+	if opErr != nil || closeErr != nil {
+		t.Fatal(opErr, closeErr)
+	}
+	if rcv.peer != dv.Mgmt {
+		t.Errorf("reserved for %v", rcv.peer)
+	}
+}
+
+func TestBackupSizeMismatch(t *testing.T) {
+	t.Parallel()
+	d := tftpDialer(t, &receiver{t: t, data: "hostname sw1\n"}, iosExport("4123"))
+	dv := dev("cisco_ios")
+	dv.Name = "sw1"
+	opErr, _ := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
+		_, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
+		return err
+	})
+	if code(opErr) != failure.CodeUnconfirmed || failure.Reason(opErr) != "size_mismatch" {
+		t.Fatalf("err = %v", opErr)
+	}
+}
+
+// fetching is a connectortest dialer whose devices also serve one file.
+type fetching struct {
+	*connectortest.Dialer
+	data string
+	path string
+}
+
+func (f *fetching) Fetch(_ context.Context, _ transport.Target, _ transport.Auth, path string, w io.Writer, _ int64) (int64, error) {
+	f.path = path
+	n, err := io.WriteString(w, f.data)
+	return int64(n), err
+}
+
+func TestBackupViaSFTP(t *testing.T) {
+	t.Parallel()
+	cfg := "#\n sysname core-1\n#\nreturn\n"
+	f := &fetching{Dialer: connectortest.NewDialer(t, append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))), data: cfg}
+	o := options(t, transport.Retrying{Dialer: f})
+	d, _ := connector.NewDialer(o)
+	opErr, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+		if _, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/a b.cfg"}); code(err) != failure.CodeInvalid {
+			t.Errorf("unsafe path: %v", err)
+		}
+		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"})
+		if err == nil && (b.Text != cfg || b.Received.Bytes != int64(len(cfg)) || len(b.Received.SHA256) != 64) {
+			t.Errorf("backup = %+v", b)
+		}
+		return err
+	})
+	if opErr != nil || closeErr != nil || f.path != "flash:/startup.cfg" {
+		t.Fatal(opErr, closeErr, f.path)
+	}
+}

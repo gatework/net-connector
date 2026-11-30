@@ -3,6 +3,7 @@ package vendors_test
 import (
 	"testing"
 
+	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/netops/device"
@@ -46,18 +47,18 @@ func TestClassify(t *testing.T) {
 func TestCapabilities(t *testing.T) {
 	t.Parallel()
 	want := map[string][]string{
-		"h3c_wireless": {"config", "save", "export", "readonly"},
-		"h3c":          {"config", "save", "export", "readonly"},
-		"cisco_nxos":   {"config", "save", "export", "checkpoint", "readonly"},
-		"cisco_ios":    {"config", "save", "export", "readonly"},
+		"h3c_wireless": {"config", "save", "export", "readonly", "detect"},
+		"h3c":          {"config", "save", "export", "readonly", "detect"},
+		"cisco_nxos":   {"config", "save", "export", "checkpoint", "readonly", "detect"},
+		"cisco_ios":    {"config", "save", "export", "readonly", "detect"},
 		"radware":      {"config", "login", "readonly"},
-		"palo_alto":    {"config", "commit", "login", "readonly"},
-		"huawei":       {"config", "save", "export", "readonly"},
-		"hillstone":    {"config", "save", "login", "readonly"},
-		"centec":       {"config", "save", "readonly"},
+		"palo_alto":    {"config", "commit", "login", "readonly", "detect"},
+		"huawei":       {"config", "save", "export", "readonly", "detect"},
+		"hillstone":    {"config", "save", "login", "readonly", "detect"},
+		"centec":       {"config", "save", "readonly", "detect"},
 		"topsec":       {"config", "readonly"},
-		"fortinet":     {"config", "readonly"},
-		"juniper":      {"config", "commit", "confirm_commit", "readonly"},
+		"fortinet":     {"config", "readonly", "detect"},
+		"juniper":      {"config", "commit", "candidate", "confirm_commit", "readonly", "detect"},
 	}
 	r := vendors.Builtin()
 	for _, key := range r.Platforms() {
@@ -78,6 +79,49 @@ func TestCapabilities(t *testing.T) {
 	}
 	if len(r.Platforms()) != len(want) {
 		t.Errorf("platforms = %v", r.Platforms())
+	}
+}
+
+// TestDetect pins which platform each version banner identifies, in
+// registry order, as connector.Dialer.Detect resolves it.
+func TestDetect(t *testing.T) {
+	t.Parallel()
+	samples := map[string]struct{ probe, out string }{
+		"h3c_wireless": {"display version", "H3C Comware Software, Version 7.1.064, Release 5435P05\nH3C WX3520H uptime is 0 weeks, 3 days"},
+		"h3c":          {"display version", "H3C Comware Software, Version 7.1.070, Release 6728P22\nH3C S6850-56HF uptime is 10 weeks"},
+		"huawei":       {"display version", "Huawei Versatile Routing Platform Software\nVRP (R) software, Version 8.180 (CE6850EI V200R005C10SPC800)"},
+		"cisco_nxos":   {"show version", "Cisco Nexus Operating System (NX-OS) Software\nTAC support: http://www.cisco.com/tac"},
+		"cisco_ios":    {"show version", "Cisco IOS XE Software, Version 17.09.04a\nCisco IOS Software [Cupertino], Catalyst L3 Switch Software"},
+		"juniper":      {"show version", "Hostname: mx1\nModel: mx204\nJunos: 21.4R3-S5.4"},
+		"palo_alto":    {"show system info", "hostname: fw-1\nmodel: PA-3260\nsw-version: 10.2.9"},
+		"hillstone":    {"show version", "Hillstone Networks StoneOS software, Version 5.5"},
+		"centec":       {"show version", "Centec Networks (Suzhou) Co., Ltd.\nCNOS Software, V100R005"},
+		"fortinet":     {"get system status", "Version: FortiGate-600E v7.2.8,build1639,240313 (GA.M)"},
+	}
+	r := vendors.Builtin()
+	for _, d := range r.Drivers() {
+		dt, ok := driver.As[driver.Detector](d)
+		if !ok {
+			continue
+		}
+		if dt.DetectProbe() == "" || !connector.ReadOnly(d, dt.DetectProbe()) && d.Platform() != "radware" {
+			t.Errorf("%s: probe %q is not a declared read", d.Platform(), dt.DetectProbe())
+		}
+		if _, ok := samples[d.Platform()]; !ok {
+			t.Errorf("%s detects without a sample", d.Platform())
+		}
+	}
+	for want, sm := range samples {
+		got := ""
+		for _, d := range r.Drivers() {
+			if dt, ok := driver.As[driver.Detector](d); ok && dt.DetectProbe() == sm.probe && dt.Detect(sm.out) {
+				got = d.Platform()
+				break
+			}
+		}
+		if got != want {
+			t.Errorf("%s sample detected as %q", want, got)
+		}
 	}
 }
 

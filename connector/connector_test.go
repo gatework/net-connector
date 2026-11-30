@@ -51,8 +51,22 @@ func dev(platform string) device.Device {
 	return device.Device{ID: "d1", Mgmt: netip.MustParseAddr("192.0.2.10"), Platform: platform}.Normalize()
 }
 
+// bye is the logout the session sends on Close; the device hangs up.
+func bye(t *testing.T, platform string) []step {
+	t.Helper()
+	d, err := vendors.Builtin().Lookup(platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := d.Grammar().Logout; l != "" {
+		return []step{connectortest.Hangup(l + "\n")}
+	}
+	return nil
+}
+
 func open(t *testing.T, platform string, script []step, fn func(context.Context, *connector.Session) error) error {
 	t.Helper()
+	script = append(script, bye(t, platform)...)
 	opErr, closeErr := dialer(t, script).Open(t.Context(), dev(platform), fn)
 	if closeErr != nil {
 		t.Errorf("close: %v", closeErr)
@@ -74,7 +88,8 @@ func TestH3C(t *testing.T) {
 		reply("description To_core-2_Gi1/0/1\n", "description To_core-2_Gi1/0/1\r\n[core-1-GigabitEthernet1/0/1]"),
 		reply("return\n", "return\r\n<core-1>"),
 		reply("save force\n", "save force\r\nValidating file. Please wait.........\r\nSaved the current configuration to mainboard device successfully.\r\n<core-1>"),
-		reply("tftp 192.0.2.9 put startup.cfg core-1.cfg\n", "tftp 192.0.2.9 put startup.cfg core-1.cfg\r\n  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\r\n100  9876    0     0  100  9876      0   9876 --:--:-- --:--:-- --:--:--  9876\r\nTFTP: 9876 bytes sent in 1 second(s).\r\nFile uploaded successfully.\r\n<core-1>"),
+		reply("display startup\n", "display startup\r\n MainBoard: \r\n Current startup saved-configuration file: flash:/startup.cfg\r\n Next main startup saved-configuration file: flash:/core-1.cfg\r\n Next backup startup saved-configuration file: NULL\r\n<core-1>"),
+		reply("tftp 192.0.2.9 put flash:/core-1.cfg core-1.cfg\n", "tftp 192.0.2.9 put flash:/core-1.cfg core-1.cfg\r\n  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\r\n100  9876    0     0  100  9876      0   9876 --:--:-- --:--:-- --:--:--  9876\r\nTFTP: 9876 bytes sent in 1 second(s).\r\nFile uploaded successfully.\r\n<core-1>"),
 	}
 	err := open(t, "h3c", script, func(ctx context.Context, s *connector.Session) error {
 		if s.Host() != "core-1" {
@@ -101,7 +116,7 @@ func TestH3C(t *testing.T) {
 			t.Errorf("save: %v", err)
 		}
 		rec, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "core-1.cfg"})
-		if err != nil || rec.Values["bytes"] != "9876" {
+		if err != nil || rec.Values["bytes"] != "9876" || rec.Values["startup"] != "flash:/core-1.cfg" {
 			t.Errorf("export: %+v %v", rec, err)
 		}
 		return nil
@@ -325,7 +340,7 @@ func TestDialChecksRoleBeforeSitePreparation(t *testing.T) {
 	d, err := connector.NewDialer(connector.Options{
 		Registry: vendors.Builtin(), Credentials: credential.Static{Username: "test", Password: secret.New("test")},
 		Transport: connectortest.NewDialer(t, []step{
-			send("SG-6000(B)# "), reply("terminal length 0\n", "\r\nSG-6000(B)# "),
+			send("SG-6000(B)# "), reply("terminal length 0\n", "\r\nSG-6000(B)# "), connectortest.Hangup("exit\n"),
 		}),
 		Preparation: map[string][]string{"hillstone": {"configure"}},
 		Timeout:     time.Second, Recorder: record.Disabled(),
@@ -353,7 +368,7 @@ func TestStandbyCheckpointAndRollback(t *testing.T) {
 	d, err := connector.NewDialer(connector.Options{
 		Registry: reg, Credentials: credential.Static{Username: "test", Password: secret.New("test")},
 		Transport: connectortest.NewDialer(t, []step{
-			send("leaf#"), reply("terminal length 0\n", "\r\nleaf#"), reply("terminal width 511\n", "\r\nleaf#"),
+			send("leaf#"), reply("terminal length 0\n", "\r\nleaf#"), reply("terminal width 511\n", "\r\nleaf#"), connectortest.Hangup("exit\n"),
 		}), Timeout: time.Second, Recorder: record.Disabled(),
 	})
 	if err != nil {
@@ -415,6 +430,7 @@ func TestCollect(t *testing.T) {
 		reply("screen-length disable\n", "screen-length disable\r\n<ac-1>"),
 		reply("display wlan client\n", "display wlan client\r\nTotal number of clients: 0\r\n<ac-1>"),
 		reply("display wlan bogus\n", "display wlan bogus\r\n            ^\r\n % Unrecognized command found at '^' position.\r\n<ac-1>"),
+		connectortest.Hangup("quit\n"),
 	}
 	d := dialer(t, script)
 	var c ops.Session
@@ -497,6 +513,45 @@ func TestPANOSConfigRefusesUncommittedCandidate(t *testing.T) {
 		return err
 	})
 	if code(err) != failure.CodeIncomplete {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// An HA backup refuses every change before sending it, and still exports.
+func TestHillstoneBackupRefusesChanges(t *testing.T) {
+	t.Parallel()
+	script := []step{
+		send("\r\nSG-6000(B)# "),
+		reply("terminal length 0\n", "terminal length 0\r\nSG-6000(B)# "),
+	}
+	err := open(t, "hillstone", script, func(ctx context.Context, s *connector.Session) error {
+		if err := s.Save(ctx); code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_backup" {
+			t.Errorf("save on backup: %v", err)
+		}
+		if err := s.Write(ctx, change.Command{Text: "hostname x"}); code(err) != failure.CodeUnsupported {
+			t.Errorf("write on backup: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A configuration without its closing line is not a backup.
+func TestTruncatedConfig(t *testing.T) {
+	t.Parallel()
+	script := []step{
+		send("\r\nsw1#"),
+		reply("terminal length 0\n", "terminal length 0\r\nsw1#"),
+		reply("terminal width 511\n", "terminal width 511\r\nsw1#"),
+		reply("show running-config\n", "show running-config\r\nBuilding configuration...\r\n\r\nCurrent configuration : 1200 bytes\r\n!\r\nhostname sw1\r\n!\r\ninterface Gi0/1\r\nsw1#"),
+	}
+	err := open(t, "cisco_ios", script, func(ctx context.Context, s *connector.Session) error {
+		_, err := s.Config(ctx)
+		return err
+	})
+	if code(err) != failure.CodeIncomplete || failure.Reason(err) != "config_truncated" {
 		t.Fatalf("err = %v", err)
 	}
 }

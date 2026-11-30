@@ -85,43 +85,12 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 	ctx, cancel := context.WithTimeout(ctx, d.o.Timeout)
 	defer cancel()
 
-	first, firstAuth := t, a
-	if d.o.Jump != "" {
-		jump, user, err := parseJump(d.o.Jump)
-		if err != nil {
-			return nil, err
-		}
-		first = jump
-		if d.o.JumpAuth != nil {
-			firstAuth = *d.o.JumpAuth
-		}
-		if user != "" {
-			firstAuth.Username = user
-		}
-	}
-
-	var offered bool
-	firstConfig, err := d.config(ctx, first.Address(22), firstAuth, &offered)
+	client, root, err := d.connect(ctx, t, a)
 	if err != nil {
 		return nil, err
 	}
-	var targetConfig *xssh.ClientConfig
-	if d.o.Jump != "" {
-		targetConfig, err = d.config(ctx, t.Address(22), a, &offered)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var tcp net.Dialer
-	root, err := tcp.DialContext(ctx, "tcp", first.Address(22))
-	if err != nil {
-		return nil, transport.Classify("ssh: connect", err)
-	}
-	// Closing the physical socket interrupts every SSH request, including
-	// channel opens on a jump host whose virtual connections lack deadlines.
 	stop := context.AfterFunc(ctx, func() { _ = root.Close() })
-	s, err := d.open(ctx, root, first.Address(22), firstConfig, t, targetConfig, w)
+	s, err := d.open(root, client, w)
 	stopped := stop()
 	if err == nil && stopped && ctx.Err() == nil {
 		return s, nil
@@ -134,27 +103,10 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 	if ctx.Err() != nil {
 		err = transport.Classify("ssh: dial", ctx.Err())
 	}
-	if offered {
-		err = transport.AfterAuthentication(err)
-	}
-	return nil, err
+	return nil, transport.AfterAuthentication(err)
 }
 
-func (d *Dialer) open(ctx context.Context, root net.Conn, address string, firstConfig *xssh.ClientConfig, target transport.Target, targetConfig *xssh.ClientConfig, window transport.Window) (*stream, error) {
-	client, err := newClient(root, address, firstConfig)
-	if err != nil {
-		return nil, err
-	}
-	if targetConfig != nil {
-		remote, err := client.DialContext(ctx, "tcp", target.Address(22))
-		if err != nil {
-			return nil, transport.Classify("ssh: connect", err)
-		}
-		client, err = newClient(remote, target.Address(22), targetConfig)
-		if err != nil {
-			return nil, err
-		}
-	}
+func (d *Dialer) open(root net.Conn, client *xssh.Client, window transport.Window) (*stream, error) {
 	sess, err := client.NewSession()
 	if err != nil {
 		return nil, failure.Wrap(failure.CodeClosed, "ssh: session", err)
@@ -351,4 +303,74 @@ func (s *stream) keepAlive(c *xssh.Client, every time.Duration) {
 			}
 		}
 	}
+}
+
+// connect opens an authenticated connection through the configured jump host.
+func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Auth) (*xssh.Client, net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.o.Timeout)
+	defer cancel()
+	first, firstAuth := t, a
+	if d.o.Jump != "" {
+		jump, user, err := parseJump(d.o.Jump)
+		if err != nil {
+			return nil, nil, err
+		}
+		first = jump
+		if d.o.JumpAuth != nil {
+			firstAuth = *d.o.JumpAuth
+		}
+		if user != "" {
+			firstAuth.Username = user
+		}
+	}
+
+	var offered bool
+	firstConfig, err := d.config(ctx, first.Address(22), firstAuth, &offered)
+	if err != nil {
+		return nil, nil, err
+	}
+	var targetConfig *xssh.ClientConfig
+	if d.o.Jump != "" {
+		targetConfig, err = d.config(ctx, t.Address(22), a, &offered)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var tcp net.Dialer
+	root, err := tcp.DialContext(ctx, "tcp", first.Address(22))
+	if err != nil {
+		return nil, nil, transport.Classify("ssh: connect", err)
+	}
+
+	stop := context.AfterFunc(ctx, func() { _ = root.Close() })
+	client, err := func() (*xssh.Client, error) {
+		client, err := newClient(root, first.Address(22), firstConfig)
+		if err != nil {
+			return nil, err
+		}
+		if targetConfig != nil {
+			remote, err := client.DialContext(ctx, "tcp", t.Address(22))
+			if err != nil {
+				return nil, transport.Classify("ssh: connect", err)
+			}
+			client, err = newClient(remote, t.Address(22), targetConfig)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return client, nil
+	}()
+	stopped := stop()
+	if err != nil || !stopped || ctx.Err() != nil {
+		_ = root.Close()
+		if ctx.Err() != nil {
+			err = transport.Classify("ssh: fetch", ctx.Err())
+		}
+		if offered {
+			err = transport.AfterAuthentication(err)
+		}
+		return nil, nil, err
+	}
+	return client, root, nil
 }

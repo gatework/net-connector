@@ -11,29 +11,31 @@ import (
 	"github.com/gatework/expect"
 )
 
-// Mode is the CLI mode a prompt indicates.
-type Mode uint8
+// Mode is the CLI mode a prompt indicates. The well-known modes below
+// cover most CLIs; a grammar may name others (Grammar.Modes, Edges).
+type Mode string
 
-// CLI modes. ModeAny on a Command means the command runs in whatever mode
-// the session is in.
+// Well-known CLI modes. ModeAny on a Command means the command runs in
+// whatever mode the session is in; ModeConfigSub asks for any
+// configuration mode, so a command stays in the view it is in.
 const (
-	ModeAny        Mode = iota
-	ModeUser            // Cisco ">", Comware "<host>"
-	ModePrivileged      // Cisco "#"
-	ModeConfig          // Cisco "(config)#", Comware "[host]", Junos "#"
-	ModeConfigSub       // interface and other sub-views
+	ModeAny        Mode = ""
+	ModeUser       Mode = "user"       // Cisco ">", Comware "<host>"
+	ModePrivileged Mode = "privileged" // Cisco "#"
+	ModeConfig     Mode = "config"     // Cisco "(config)#", Comware "[host]", Junos "#"
+	ModeConfigSub  Mode = "config_sub" // interface and other sub-views
 )
 
-var modeNames = [...]string{"any", "user", "privileged", "config", "config_sub"}
-
 func (m Mode) String() string {
-	if int(m) < len(modeNames) {
-		return modeNames[m]
+	if m == ModeAny {
+		return "any"
 	}
-	return fmt.Sprintf("mode(%d)", m)
+	return string(m)
 }
 
-// Configuring reports whether m is a configuration mode.
+// Configuring reports whether m is one of the well-known configuration
+// modes. A session's grammar may declare others; see
+// Session.ModeConfiguring.
 func (m Mode) Configuring() bool { return m == ModeConfig || m == ModeConfigSub }
 
 // Risk grades what answering a question does.
@@ -74,6 +76,9 @@ const (
 	ReasonDisruptive    Reason = "disruptive_question"
 	ReasonStalled       Reason = "stalled"
 	ReasonNoEvidence    Reason = "no_success_evidence"
+	ReasonDesynced      Reason = "desynced"
+	ReasonNoCapture     Reason = "capture_missing"
+	ReasonNoUntil       Reason = "until_not_seen"
 )
 
 // Signature is one recognizable device utterance. Pattern is a Go regular
@@ -148,11 +153,14 @@ type Prompt struct {
 }
 
 func (p Prompt) compile(host string) (expect.Pattern, error) {
+	return streamPattern(p.expression(host), host != "")
+}
+func (p Prompt) expression(host string) string {
 	h := `(?P<host>` + hostClass + `)`
 	if host != "" {
 		h = `(?P<host>` + regexp.QuoteMeta(host) + `)`
 	}
-	return streamPattern(lineBoundary+`[\x00 \t]*(?:`+strings.ReplaceAll(p.Expr, Host, h)+`)[ \t]*$`, host != "")
+	return lineBoundary + `[\x00 \t]*(?:` + strings.ReplaceAll(p.Expr, Host, h) + `)[ \t]*$`
 }
 
 // Login is the authentication dialogue.
@@ -214,6 +222,19 @@ type Grammar struct {
 	Rules []Rule
 	// Abort is sent to cancel an unanswered question; empty means Ctrl-C.
 	Abort string
+	// Logout ends the CLI session from the user or privileged mode
+	// ("quit", "exit", "logout"), so the device frees its VTY line at once
+	// instead of at its idle timeout. Empty means the stream is just
+	// closed.
+	Logout string
+	// Modes declare configuring modes and prompt exclusions; Edges are the
+	// ways between modes and Default the mode a login ends in. Without
+	// Edges, the graph is derived from Privilege and Config: escalation
+	// from Privilege.From, Config.Enter into ModeConfig, Config.Leave out
+	// of configuration, Default privileged when Privilege is set.
+	Modes   []ModeSpec
+	Edges   []Edge
+	Default Mode
 	// Redact are regular expressions whose submatches (or whole matches)
 	// are masked in session transcripts, for secrets the device prints in
 	// configuration ("password cipher (\S+)"). Results keep the raw text.
@@ -231,6 +252,7 @@ type compiled struct {
 	pass      []expect.Pattern
 	enable    []expect.Pattern
 	redact    []*regexp.Regexp
+	graph     *graph
 }
 
 // Validate checks and compiles the grammar.
@@ -291,6 +313,9 @@ func (g Grammar) compile() (*compiled, error) {
 		}
 		c.g.Privilege = &p
 	}
+	if c.graph, err = compileGraph(g); err != nil {
+		return nil, err
+	}
 	for _, rs := range []*[]Rule{&c.g.Pager, &c.g.Rules, &c.g.Login.Banner, &c.g.Login.Expired} {
 		if *rs, err = compileRules(*rs); err != nil {
 			return nil, err
@@ -343,6 +368,16 @@ func compileRules(in []Rule) ([]Rule, error) {
 		out[i].matcher = re
 	}
 	return out, nil
+}
+
+// matchAny returns the first signature of sets, in order, matching s.
+func matchAny(s string, sets ...[]Signature) (Signature, bool) {
+	for _, set := range sets {
+		if sg, ok := match(set, s); ok {
+			return sg, true
+		}
+	}
+	return Signature{}, false
 }
 
 // match returns the first signature whose pattern matches s.
@@ -401,4 +436,12 @@ func streamPattern(expr string, prefilter bool) (expect.Pattern, error) {
 		return expect.Pattern{}, err
 	}
 	return expect.All(candidate, exact), nil
+}
+
+func pattern(re *regexp.Regexp) expect.Pattern {
+	p, err := expect.FromRegexp(re)
+	if err != nil {
+		panic("terminal: compiled pattern rejected: " + err.Error())
+	}
+	return p
 }

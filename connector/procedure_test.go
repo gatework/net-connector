@@ -216,7 +216,7 @@ func TestNXOSCheckpointNeedsCompletionLine(t *testing.T) {
 func TestTFTPExportDistinguishesDiagnosticFromAdvice(t *testing.T) {
 	t.Parallel()
 	const prompt = "\r\n<core-1>"
-	const command = "tftp 192.0.2.9 put startup.cfg core-1.cfg\n"
+	const command = "tftp 192.0.2.9 put flash:/startup.cfg core-1.cfg\n"
 	for _, tt := range []struct {
 		name, output, reason string
 	}{
@@ -225,7 +225,7 @@ func TestTFTPExportDistinguishesDiagnosticFromAdvice(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			script := []step{send(prompt), reply("screen-length disable\n", prompt), reply(command, tt.output+prompt)}
+			script := []step{send(prompt), reply("screen-length disable\n", prompt), reply("display startup\n", "Next main startup saved-configuration file: flash:/startup.cfg"+prompt), reply(command, tt.output+prompt)}
 			err := open(t, "h3c", script, func(ctx context.Context, s *connector.Session) error {
 				_, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "core-1.cfg"})
 				return err

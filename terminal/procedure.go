@@ -3,6 +3,7 @@ package terminal
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -55,6 +56,9 @@ func (p Procedure) compile() (Procedure, error) {
 	p.Steps = slices.Clone(p.Steps)
 	for i, cmd := range p.Steps {
 		if err := cmd.Validate(); err != nil {
+			return fail(err)
+		}
+		if p.Steps[i].Capture, err = compileSigs(cmd.Capture); err != nil {
 			return fail(err)
 		}
 		if p.Steps[i].Rules, err = compileRules(cmd.Rules); err != nil {
@@ -112,7 +116,14 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 	hasLines := false
 	var evidence Reason
 	var values map[string]string
+	caps, err := newCaptures(p.Steps)
+	if err != nil {
+		return rec, err
+	}
 	for i, cmd := range p.Steps {
+		if cmd.Text, err = caps.expand(cmd.Text); err != nil {
+			return rec, failure.Wrap(failure.CodeInvalid, "terminal: "+p.Name, err)
+		}
 		r, err := s.runInMode(ctx, cmd)
 		if err != nil {
 			return rec, err
@@ -121,13 +132,7 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 		// Preserve the public cross-step contract, including empty body lines.
 		// Procedures with only step evidence never build or rescan a transcript.
 		if len(p.Success)+len(p.Failure) > 0 {
-			for _, line := range r.Body {
-				if hasLines {
-					all.WriteByte('\n')
-				}
-				all.WriteString(line)
-				hasLines = true
-			}
+			appendLines(&all, &hasLines, r.Body)
 			if sig, ok := match(p.Failure, all.String()); ok {
 				return rec, failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(sig.Reason))
 			}
@@ -135,6 +140,9 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 		step := p.Evidence[i]
 		if err := p.checkResponse(step, r); err != nil {
 			return rec, err
+		}
+		if len(cmd.Capture) > 0 && !caps.take(cmd.Capture, r.Text()) {
+			return rec, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoCapture))
 		}
 		if len(step.Success) > 0 {
 			evidence, values = findEvidence(step.Success, r.Text())
@@ -149,7 +157,8 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 			return rec, p.unconfirmed()
 		}
 	}
-	rec.Evidence, rec.Values = evidence, values
+	rec.Evidence, rec.Values = evidence, maps.Clone(caps.values)
+	maps.Copy(rec.Values, values)
 	return rec, nil
 }
 
@@ -187,4 +196,15 @@ func findEvidence(signatures []Signature, text string) (Reason, map[string]strin
 		return sig.Reason, values
 	}
 	return "", nil
+}
+
+// appendLines preserves empty lines across consecutive procedure responses.
+func appendLines(out *strings.Builder, hasLines *bool, lines []string) {
+	for _, line := range lines {
+		if *hasLines {
+			out.WriteByte('\n')
+		}
+		out.WriteString(line)
+		*hasLines = true
+	}
 }

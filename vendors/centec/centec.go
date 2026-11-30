@@ -16,6 +16,7 @@ type CNOS struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var (
@@ -29,6 +30,7 @@ func Grammar() terminal.Grammar {
 		terminal.Sig(terminal.ReasonInvalidInput, `(?i)^\s*%\s*(?:Syntax error|Unknown|Error)\b`)))
 	g.Privilege = family.Enable()
 	g.Config = terminal.ConfigMode{Enter: "configure terminal", Leave: "end"}
+	g.Logout = "exit"
 	g.Preparation = []string{"terminal length 0"}
 	return g
 }
@@ -36,10 +38,11 @@ func Grammar() terminal.Grammar {
 // New returns the CNOS platform.
 func New() CNOS {
 	return CNOS{
-		Base:       driver.NewBase("centec", Grammar()),
-		ConfigRead: family.Read("show running-config"),
-		Verbs:      driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\bcentec\b`)},
+		Base:        driver.NewBase("centec", Grammar()),
+		ConfigRead:  family.Read("show running-config"),
+		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
+		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bcentec\b`)},
+		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Centec Networks|\bCNOS\b`)},
 	}
 }
 

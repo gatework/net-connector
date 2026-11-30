@@ -1,0 +1,15 @@
+name: rotate-ntp
+vars:
+  server: 192.0.2.1
+steps:
+  - name: read
+    send: display ntp-service sessions
+    capture: ['(?m)^\s*\[\d+\]\s*(?P<old>\d+\.\d+\.\d+\.\d+)']
+  - send: undo ntp-service unicast-server {{.old}}
+    mode: config
+  - send: ntp-service unicast-server {{ .server }}
+    mode: config
+  - send: save force
+    mode: user
+    expect: ['(?m)successfully\.?$']
+    timeout: 5m

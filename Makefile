@@ -12,3 +12,4 @@ FUZZTIME ?= 30s
 fuzz:
 	$(GO) test -run '^$$' -fuzz FuzzResponse -fuzztime $(FUZZTIME) ./terminal
 	$(GO) test -run '^$$' -fuzz FuzzReadOnly -fuzztime $(FUZZTIME) ./driver
+	$(GO) test -run '^$$' -fuzz FuzzParse -fuzztime $(FUZZTIME) ./script

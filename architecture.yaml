@@ -8,6 +8,9 @@ declared:
   - ./transport/ssh
   - ./transport/telnet
   - ./terminal
+  - ./script
+  - ./transfer
+  - ./transfer/tftp
   - ./driver
   - ./vendors
   - ./vendors/centec
@@ -39,6 +42,14 @@ rules:
   - name: transport moves bytes only
     packages: [./transport, ./transport/...]
     deny: [./terminal, ./driver, ./vendors, ./vendors/..., ./connector, github.com/gatework/expect/...]
+
+  - name: transfer is the upload contract and its receive-only servers
+    packages: [./transfer, ./transfer/...]
+    deny: [./terminal, ./driver, ./vendors, ./vendors/..., ./connector, ./script, github.com/gatework/expect/...]
+
+  - name: script loads terminal scripts only
+    packages: [./script]
+    only_local: [./terminal]
 
   - name: terminal knows grammars, not platforms
     packages: [./terminal]

@@ -17,6 +17,7 @@ type Switch struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 // Wireless is a Comware wireless controller. It shares the Comware dialect
@@ -34,6 +35,7 @@ var (
 func Grammar() terminal.Grammar {
 	g := family.Grammar(family.Comware(), append(family.CaretErrors(), family.ErrorLines()...))
 	g.Config = terminal.ConfigMode{Enter: "system-view", Leave: "return"}
+	g.Logout = "quit"
 	g.Preparation = []string{"screen-length disable"}
 	g.Rules = []terminal.Rule{
 		{Name: "default_cfg_name", Pattern: `(?i)Please input the file name\(\*\.cfg\)\[[^\]]+\]\s*:?`, Reply: terminal.Enter()},
@@ -52,7 +54,7 @@ var identity = driver.Matcher{Any: []driver.Matcher{
 }}
 
 // New returns the Comware switch platform.
-func New() Switch { return newSwitch("h3c", identity) }
+func New() Switch { return newSwitch("h3c", identity, comware) }
 
 // NewWireless returns the Comware wireless controller platform.
 func NewWireless() Wireless {
@@ -61,11 +63,22 @@ func NewWireless() Wireless {
 		{Vendor: regexp.MustCompile(`\bh3c\b`), Model: regexp.MustCompile(`^(?:h3c\s+)?(?:wx|ac)\s*\d`)},
 		{OS: regexp.MustCompile(`^comware$`), Model: regexp.MustCompile(`^h3c\s+(?:wx|ac)\s*\d`)},
 	}}
-	return Wireless{newSwitch("h3c_wireless", m)}
+	return Wireless{newSwitch("h3c_wireless", m, wireless)}
 }
 
-func newSwitch(key string, m driver.Matcher) Switch {
-	return Switch{Base: driver.NewBase(key, Grammar()), ConfigRead: family.Read("display current-configuration"), Verbs: driver.Verbs{"display", "dis", "ping", "tracert"}, Matcher: m}
+// Comware "display version" names the model on its uptime line:
+// "H3C WX3520H uptime is ..." for a wireless controller.
+var (
+	comware  = regexp.MustCompile(`(?i)\bH3C Comware\b|Comware Software`)
+	wireless = regexp.MustCompile(`(?mi)^\s*H3C\s+(?:WX|WAC|EWP-WX|AC)\S*\s+uptime\b`)
+)
+
+func newSwitch(key string, m driver.Matcher, fp *regexp.Regexp) Switch {
+	return Switch{
+		Base: driver.NewBase(key, Grammar()), ConfigRead: family.Read("display current-configuration").Ending(family.TrailerComware),
+		Verbs: driver.Verbs{"display", "dis", "ping", "tracert"}, Matcher: m,
+		Fingerprint: driver.Fingerprint{Probe: "display version", Output: fp},
+	}
 }
 
 // SaveProcedure saves without prompting ("save force") and requires the
@@ -80,18 +93,23 @@ func (Switch) SaveProcedure() terminal.Procedure {
 	}
 }
 
-// ExportProcedure uploads a device file (normally the startup
-// configuration, see StartupFile) with "tftp <server> put <source> <file>".
+// ExportProcedure uploads a device file with "tftp <server> put <source>
+// <file>". Comware uploads files, not the running configuration: without
+// Source it first reads the startup file from "display startup", so the
+// upload is the saved configuration (Receipt.Values["startup"]). Save
+// first to export what is running.
 func (Switch) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
-	if e.Protocol != "" && e.Protocol != "tftp" {
+	if !e.TFTP() {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
+	if err := family.ValidateExport(e.Server, e.File, e.Source, e.VRF); err != nil {
+		return terminal.Procedure{}, err
+	}
+	var steps []terminal.Command
 	src := e.Source
 	if src == "" {
-		src = "startup.cfg"
-	}
-	if err := family.ValidateExport(e.Server, e.File, src, e.VRF); err != nil {
-		return terminal.Procedure{}, err
+		steps = append(steps, terminal.Command{Text: "display startup", Capture: family.StartupCapture()})
+		src = "{startup}"
 	}
 	cmd := "tftp " + e.Server + " put " + src + " " + e.File
 	if e.VRF != "" {
@@ -99,22 +117,8 @@ func (Switch) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	}
 	return terminal.Procedure{
 		Name:    "export",
-		Steps:   []terminal.Command{{Text: cmd, Timeout: max(e.Timeout, 3*time.Minute)}},
+		Steps:   append(steps, terminal.Command{Text: cmd, Timeout: max(e.Timeout, 3*time.Minute)}),
 		Success: family.FileSent(),
 		Failure: family.FileFailed(),
 	}, nil
-}
-
-var startupNext = regexp.MustCompile(`(?mi)^\s*Next main startup saved-configuration file:\s*(\S+)`)
-var startupCurrent = regexp.MustCompile(`(?mi)^\s*Current startup saved-configuration file:\s*(\S+)`)
-
-// StartupFile returns the startup configuration file named by the output
-// of "display startup", preferring the next startup file.
-func StartupFile(displayStartup string) (string, bool) {
-	for _, re := range []*regexp.Regexp{startupNext, startupCurrent} {
-		if m := re.FindStringSubmatch(displayStartup); m != nil && m[1] != "NULL" {
-			return m[1], true
-		}
-	}
-	return "", false
 }

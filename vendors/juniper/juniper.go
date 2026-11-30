@@ -19,12 +19,14 @@ type Junos struct {
 	family.ConfigRead
 	driver.Verbs
 	driver.Matcher
+	driver.Fingerprint
 }
 
 var (
-	_ driver.Committer       = Junos{}
-	_ driver.CommitConfirmer = Junos{}
-	_ driver.ConfigReader    = Junos{}
+	_ driver.Committer    = Junos{}
+	_ driver.Confirmer    = Junos{}
+	_ driver.Candidate    = Junos{}
+	_ driver.ConfigReader = Junos{}
 )
 
 // Grammar is the Junos dialect: "user@host>" operational and
@@ -40,6 +42,7 @@ func Grammar() terminal.Grammar {
 		terminal.Sig(terminal.ReasonCommandFailed, `(?i)^\s*error:`),
 	})
 	g.Config = terminal.ConfigMode{Enter: "configure exclusive", Leave: "exit configuration-mode"}
+	g.Logout = "exit"
 	g.Preparation = []string{"set cli screen-length 0", "set cli screen-width 0"}
 	g.Rules = []terminal.Rule{
 		// Leaving an exclusive candidate discards it; that is the intended
@@ -53,10 +56,11 @@ func Grammar() terminal.Grammar {
 // New returns the Junos platform.
 func New() Junos {
 	return Junos{
-		Base:       driver.NewBase("juniper", Grammar()),
-		ConfigRead: family.Read("show configuration | display set | no-more"),
-		Verbs:      driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\bjuniper\b`), OS: regexp.MustCompile(`^junos$`)},
+		Base:        driver.NewBase("juniper", Grammar()),
+		ConfigRead:  family.Read("show configuration | display set | no-more"),
+		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
+		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bjuniper\b`), OS: regexp.MustCompile(`^junos$`)},
+		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`(?m)^Junos:\s|\bJUNOS .*(?:Software|Kernel)`)},
 	}
 }
 
@@ -76,7 +80,14 @@ var (
 // CommitProcedure loads and checks an exclusive candidate. A positive Confirm
 // starts the device's rollback timer; only ConfirmProcedure confirms it.
 func (Junos) CommitProcedure(body []string, o driver.CommitOptions) (terminal.Procedure, error) {
-	if len(body) == 0 || o.Confirm < 0 || o.Confirm > 60 {
+	if len(body) == 0 {
+		return terminal.Procedure{}, fmt.Errorf("%w: empty body", driver.ErrUnsupported)
+	}
+	return buildCommit(body, o, true)
+}
+
+func buildCommit(body []string, o driver.CommitOptions, open bool) (terminal.Procedure, error) {
+	if o.Confirm < 0 || o.Confirm > 60 {
 		return terminal.Procedure{}, fmt.Errorf("%w: commit body or confirm minutes", driver.ErrUnsupported)
 	}
 	command := "commit"
@@ -91,25 +102,25 @@ func (Junos) CommitProcedure(body []string, o driver.CommitOptions) (terminal.Pr
 		}
 		command += " comment " + strconv.Quote(o.Comment)
 	}
-	steps := []terminal.Command{
-		{Text: "configure exclusive", Mode: terminal.ModePrivileged},
-		{Text: "run show system commit", Mode: terminal.ModeConfig},
+	name := "candidate_commit"
+	var steps []terminal.Command
+	evidence := make(map[int]terminal.StepEvidence)
+	if open {
+		name = "commit"
+		evidence[0] = terminal.StepEvidence{Failure: []terminal.Signature{locked}}
+		steps = append(steps, terminal.Command{Text: "configure exclusive", Mode: terminal.ModePrivileged})
 	}
+	evidence[len(steps)] = terminal.StepEvidence{Success: []terminal.Signature{terminal.Sig("no_commit_pending", currentEntry+`[ \t]*$`)}, Failure: []terminal.Signature{terminal.Sig("commit_already_pending", pendingEntry)}}
+	steps = append(steps, terminal.Command{Text: "run show system commit", Mode: terminal.ModeConfig})
 	for _, line := range body {
 		steps = append(steps, terminal.Command{Text: line, Mode: terminal.ModeConfig})
 	}
 	check := len(steps)
 	steps = append(steps, terminal.Command{Text: "commit check", Timeout: commitTimeout},
 		terminal.Command{Text: command, Timeout: commitTimeout}, terminal.Command{Text: "exit configuration-mode"})
-	return terminal.Procedure{Name: "commit", Steps: steps, Evidence: map[int]terminal.StepEvidence{
-		0: {Failure: []terminal.Signature{locked}},
-		1: {
-			Success: []terminal.Signature{terminal.Sig("no_commit_pending", currentEntry+`[ \t]*$`)},
-			Failure: []terminal.Signature{terminal.Sig("commit_already_pending", pendingEntry)},
-		},
-		check:     {Success: []terminal.Signature{checked}, Failure: []terminal.Signature{commitFailed}},
-		check + 1: {Success: []terminal.Signature{success}, Failure: []terminal.Signature{commitFailed}},
-	}}, nil
+	evidence[check] = terminal.StepEvidence{Success: []terminal.Signature{checked}, Failure: []terminal.Signature{commitFailed}}
+	evidence[check+1] = terminal.StepEvidence{Success: []terminal.Signature{success}, Failure: []terminal.Signature{commitFailed}}
+	return terminal.Procedure{Name: name, Steps: steps, Evidence: evidence}, nil
 }
 
 // ConfirmProcedure takes the exclusive configuration lock and verifies the
@@ -129,5 +140,41 @@ func (Junos) ConfirmProcedure() terminal.Procedure {
 			1: {Success: []terminal.Signature{terminal.Sig("commit_pending", pendingEntry)}},
 			2: {Success: []terminal.Signature{terminal.Sig("commit_ok", checked.Pattern)}, Failure: []terminal.Signature{commitFailed}},
 		},
+	}
+}
+
+// OpenCandidate enters an exclusive candidate; Junos discards it when the
+// session leaves configuration mode.
+func (Junos) OpenCandidate() terminal.Procedure {
+	return terminal.Procedure{
+		Name:    "candidate_open",
+		Steps:   []terminal.Command{{Text: "configure exclusive", Mode: terminal.ModePrivileged}},
+		Success: []terminal.Signature{terminal.Sig("candidate_open", `(?im)^\s*Entering configuration mode\s*$`)},
+		Failure: []terminal.Signature{locked},
+	}
+}
+
+// LoadCandidate merges lines, one configuration command each.
+func (Junos) LoadCandidate(lines []string) []terminal.Command {
+	out := make([]terminal.Command, len(lines))
+	for i, l := range lines {
+		out[i] = terminal.Command{Text: l, Mode: terminal.ModeConfig}
+	}
+	return out
+}
+
+// CommitCandidate checks and commits the open candidate and leaves it.
+func (Junos) CommitCandidate(o driver.CommitOptions) (terminal.Procedure, error) {
+	return buildCommit(nil, o, false)
+}
+
+// DiscardCandidate leaves configuration mode; the grammar's
+// discard_uncommitted rule answers the question and Junos drops the
+// exclusive candidate.
+func (Junos) DiscardCandidate() terminal.Procedure {
+	return terminal.Procedure{
+		Name:    "candidate_discard",
+		Steps:   []terminal.Command{{Text: "exit configuration-mode", Mode: terminal.ModeConfig}},
+		Success: []terminal.Signature{terminal.Sig("candidate_discarded", `(?im)^\s*Exiting configuration mode\s*$`)},
 	}
 }

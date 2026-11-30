@@ -1,5 +1,9 @@
 # 变更记录
 
+## v0.12.1（2026-11-30）
+
+- 更新 NetOps 至 v0.5.4，包含快照读取与缓存清理修复。
+
 ## v0.12.0（2026-11-30）
 
 破坏性版本：商用化修复与能力补齐（[ADR 0002](docs/adr/0002-commercial-capabilities.md)），以及借鉴主流 Python 网络库的钩子、候选配置与模式图（[ADR 0003](docs/adr/0003-learning-from-python-libraries.md)）。破坏性改动见下方"破坏性"条目。

@@ -48,10 +48,12 @@ func New() Alteon {
 	}
 }
 
+var readMenu = regexp.MustCompile(`^/(?:info|stats)(?:/[A-Za-z0-9_.-]+)*/?$`)
+
 // ReadOnly accepts the /info and /stats menus and /cfg/dump.
 func (Alteon) ReadOnly(command string) bool {
 	c := strings.TrimSpace(command)
-	return c == "/cfg/dump" || strings.HasPrefix(c, "/info") || strings.HasPrefix(c, "/stats")
+	return c == "/cfg/dump" || readMenu.MatchString(c)
 }
 
 var haState = regexp.MustCompile(`(?im)^\s*HA\s+State:\s*(\S+)`)

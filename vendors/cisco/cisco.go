@@ -153,8 +153,8 @@ func (NXOS) CheckpointProcedure(name string) (terminal.Procedure, error) {
 	return terminal.Procedure{
 		Name:    "checkpoint",
 		Steps:   []terminal.Command{family.Command("checkpoint "+name, 5*time.Minute)},
-		Success: []terminal.Signature{terminal.Sig("checkpoint_ok", `(?im)(?:^|\.)\s*Done\.?\s*$|\bsuccess(?:ful(?:ly)?)?\b`)},
-		Failure: []terminal.Signature{terminal.Sig("checkpoint_failed", `(?im)^\s*(?:ERROR:|Error:|Checkpoint (?:creation )?failed|.*\balready exists\b)`)},
+		Success: []terminal.Signature{terminal.Sig("checkpoint_ok", `(?im)^[ \t]*\.*[ \t]*Done\.?[ \t]*$`)},
+		Failure: []terminal.Signature{terminal.Sig("checkpoint_failed", `(?im)^[ \t]*(?:error:|checkpoint (?:creation )?failed\b|checkpoint(?: file)?(?: [\w.-]+)? already exists\b)`)},
 	}, nil
 }
 

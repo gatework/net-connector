@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	xssh "golang.org/x/crypto/ssh"
@@ -34,7 +35,7 @@ type Options struct {
 	// algorithms that old network devices still require. Enable it per
 	// device group, not globally.
 	Legacy bool
-	// Timeout bounds TCP connect and SSH handshake; zero means 30s.
+	// Timeout bounds dialing through shell startup, including a jump host; zero means 30s.
 	Timeout time.Duration
 	// KeepAlive sends keepalive requests at this interval; zero means 30s,
 	// negative disables.
@@ -81,123 +82,139 @@ func New(o Options) (*Dialer, error) {
 // Dial connects, authenticates, requests a PTY of size w and starts a
 // shell.
 func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth, w transport.Window) (io.ReadWriteCloser, error) {
-	var closers []io.Closer
-	fail := func(err error) (io.ReadWriteCloser, error) {
-		for _, c := range slices.Backward(closers) {
-			_ = c.Close()
+	ctx, cancel := context.WithTimeout(ctx, d.o.Timeout)
+	defer cancel()
+
+	first, firstAuth := t, a
+	if d.o.Jump != "" {
+		jump, user, err := parseJump(d.o.Jump)
+		if err != nil {
+			return nil, err
 		}
+		first = jump
+		if d.o.JumpAuth != nil {
+			firstAuth = *d.o.JumpAuth
+		}
+		if user != "" {
+			firstAuth.Username = user
+		}
+	}
+
+	var offered bool
+	firstConfig, err := d.config(ctx, first.Address(22), firstAuth, &offered)
+	if err != nil {
 		return nil, err
 	}
-	dial := func(ctx context.Context, addr string) (net.Conn, error) {
-		var nd net.Dialer
-		return nd.DialContext(ctx, "tcp", addr)
-	}
+	var targetConfig *xssh.ClientConfig
 	if d.o.Jump != "" {
-		jt, ju, err := parseJump(d.o.Jump)
+		targetConfig, err = d.config(ctx, t.Address(22), a, &offered)
 		if err != nil {
 			return nil, err
 		}
-		ja := a
-		if d.o.JumpAuth != nil {
-			ja = *d.o.JumpAuth
+	}
+
+	var tcp net.Dialer
+	root, err := tcp.DialContext(ctx, "tcp", first.Address(22))
+	if err != nil {
+		return nil, transport.Classify("ssh: connect", err)
+	}
+	// Closing the physical socket interrupts every SSH request, including
+	// channel opens on a jump host whose virtual connections lack deadlines.
+	stop := context.AfterFunc(ctx, func() { _ = root.Close() })
+	s, err := d.open(ctx, root, first.Address(22), firstConfig, t, targetConfig, w)
+	stopped := stop()
+	if err == nil && stopped && ctx.Err() == nil {
+		return s, nil
+	}
+	if s != nil {
+		_ = s.Close()
+	} else {
+		_ = root.Close()
+	}
+	if ctx.Err() != nil {
+		err = transport.Classify("ssh: dial", ctx.Err())
+	}
+	if offered {
+		err = transport.AfterAuthentication(err)
+	}
+	return nil, err
+}
+
+func (d *Dialer) open(ctx context.Context, root net.Conn, address string, firstConfig *xssh.ClientConfig, target transport.Target, targetConfig *xssh.ClientConfig, window transport.Window) (*stream, error) {
+	client, err := newClient(root, address, firstConfig)
+	if err != nil {
+		return nil, err
+	}
+	if targetConfig != nil {
+		remote, err := client.DialContext(ctx, "tcp", target.Address(22))
+		if err != nil {
+			return nil, transport.Classify("ssh: connect", err)
 		}
-		if ju != "" {
-			ja.Username = ju
-		}
-		jc, err := d.client(ctx, jt.Address(22), ja, dial)
+		client, err = newClient(remote, target.Address(22), targetConfig)
 		if err != nil {
 			return nil, err
 		}
-		closers = append(closers, jc)
-		dial = func(ctx context.Context, addr string) (net.Conn, error) { return jc.DialContext(ctx, "tcp", addr) }
 	}
-	c, err := d.client(ctx, t.Address(22), a, dial)
+	sess, err := client.NewSession()
 	if err != nil {
-		return fail(err)
+		return nil, failure.Wrap(failure.CodeClosed, "ssh: session", err)
 	}
-	closers = append(closers, c)
-	sess, err := c.NewSession()
-	if err != nil {
-		return fail(failure.Wrap(failure.CodeClosed, "ssh: session", err))
-	}
-	closers = append(closers, sess)
 	in, err := sess.StdinPipe()
 	if err != nil {
-		return fail(failure.Wrap(failure.CodeInternal, "ssh: stdin", err))
+		return nil, failure.Wrap(failure.CodeInternal, "ssh: stdin", err)
 	}
 	r, pw := io.Pipe()
 	sess.Stdout, sess.Stderr = pw, pw
-	term := w.Type
+	term := window.Type
 	if term == "" {
 		term = "vt100"
 	}
 	modes := xssh.TerminalModes{xssh.ECHO: 1, xssh.TTY_OP_ISPEED: 38400, xssh.TTY_OP_OSPEED: 38400}
-	if err := sess.RequestPty(term, max(w.Height, 24), max(w.Width, 80), modes); err != nil {
-		return fail(failure.Wrap(failure.CodeProtocol, "ssh: pty", err))
+	if err := sess.RequestPty(term, max(window.Height, 24), max(window.Width, 80), modes); err != nil {
+		return nil, failure.Wrap(failure.CodeProtocol, "ssh: pty", err)
 	}
 	if err := sess.Shell(); err != nil {
-		return fail(failure.Wrap(failure.CodeProtocol, "ssh: shell", err))
+		return nil, failure.Wrap(failure.CodeProtocol, "ssh: shell", err)
 	}
-	s := &stream{in: in, out: r, pw: pw, closers: closers, done: make(chan struct{})}
-	go s.wait(sess)
+	s := &stream{in: in, out: r, pw: pw, root: root, done: make(chan struct{})}
+	s.work.Go(func() { s.wait(sess) })
 	if d.o.KeepAlive > 0 {
-		go s.keepAlive(c, d.o.KeepAlive)
+		s.work.Go(func() { s.keepAlive(client, d.o.KeepAlive) })
 	}
 	return s, nil
 }
 
-func (d *Dialer) client(ctx context.Context, addr string, a transport.Auth, dial func(context.Context, string) (net.Conn, error)) (*xssh.Client, error) {
-	ctx, cancel := context.WithTimeout(ctx, d.o.Timeout)
-	defer cancel()
-	cfg, err := d.config(addr, a)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := dial(ctx, addr)
-	if err != nil {
-		return nil, transport.Classify("ssh: connect", err)
-	}
-	// The handshake has no context; bound it with the connection deadline
-	// and abort it on cancellation.
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+func newClient(conn net.Conn, addr string, cfg *xssh.ClientConfig) (*xssh.Client, error) {
 	cc, chans, reqs, err := xssh.NewClientConn(conn, addr, cfg)
 	if err != nil {
-		_ = conn.Close()
-		return nil, d.classify(ctx, err)
+		return nil, classifyHandshake(err)
 	}
-	_ = conn.SetDeadline(time.Time{})
 	return xssh.NewClient(cc, chans, reqs), nil
 }
 
-func (d *Dialer) config(addr string, a transport.Auth) (*xssh.ClientConfig, error) {
-	methods, err := authMethods(a)
+func (d *Dialer) config(ctx context.Context, addr string, a transport.Auth, offered *bool) (*xssh.ClientConfig, error) {
+	methods, err := authMethods(a, offered)
 	if err != nil {
 		return nil, err
 	}
 	cfg := &xssh.ClientConfig{
-		User:              a.Username,
-		Auth:              methods,
-		HostKeyCallback:   d.trust.callback,
-		HostKeyAlgorithms: d.trust.algorithms(addr),
-		Timeout:           d.o.Timeout,
+		User: a.Username,
+		Auth: methods,
+		HostKeyCallback: func(hostname string, remote net.Addr, key xssh.PublicKey) error {
+			return d.trust.verify(ctx, hostname, remote, key)
+		},
+		HostKeyAlgorithms: d.trust.algorithms(addr, d.o.Legacy),
 	}
 	if d.o.Legacy {
 		sup, ins := xssh.SupportedAlgorithms(), xssh.InsecureAlgorithms()
 		cfg.KeyExchanges = slices.Concat(sup.KeyExchanges, ins.KeyExchanges)
 		cfg.Ciphers = slices.Concat(sup.Ciphers, ins.Ciphers)
 		cfg.MACs = slices.Concat(sup.MACs, ins.MACs)
-		if len(cfg.HostKeyAlgorithms) == 0 {
-			cfg.HostKeyAlgorithms = slices.Concat(sup.HostKeys, ins.HostKeys)
-		}
 	}
 	return cfg, nil
 }
 
-func authMethods(a transport.Auth) ([]xssh.AuthMethod, error) {
+func authMethods(a transport.Auth, offered *bool) ([]xssh.AuthMethod, error) {
 	var methods []xssh.AuthMethod
 	if a.IdentityFile != "" {
 		key, err := os.ReadFile(a.IdentityFile)
@@ -213,23 +230,35 @@ func authMethods(a transport.Auth) ([]xssh.AuthMethod, error) {
 		if err != nil {
 			return nil, failure.Wrap(failure.CodeNoCreds, "ssh: identity", err)
 		}
-		methods = append(methods, xssh.PublicKeys(signer))
+		methods = append(methods, xssh.PublicKeysCallback(func() ([]xssh.Signer, error) {
+			*offered = true
+			return []xssh.Signer{signer}, nil
+		}))
 	}
 	if !a.Password.Empty() {
-		pw := a.Password.Reveal()
-		methods = append(methods, xssh.Password(pw),
-			// Many devices authenticate passwords through keyboard-interactive.
-			// Answer only hidden prompts, and only once per question set.
-			xssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
-				answers := make([]string, len(questions))
-				for i := range questions {
-					if echos[i] {
-						return nil, errors.New("ssh: unexpected visible prompt")
-					}
-					answers[i] = pw
-				}
-				return answers, nil
-			}))
+		// x/crypto calls authentication methods sequentially. Both methods
+		// draw from the same one-use password, fresh for each SSH peer.
+		var sent bool
+		password := func() (string, error) {
+			if sent {
+				return "", failure.New(failure.CodeAuth, "ssh: authenticate")
+			}
+			sent, *offered = true, true
+			return a.Password.Reveal(), nil
+		}
+		methods = append(methods, xssh.PasswordCallback(password), xssh.KeyboardInteractive(func(_, _ string, questions []string, echoes []bool) ([]string, error) {
+			if len(questions) == 0 {
+				return []string{}, nil // A server may send an informational message.
+			}
+			if len(questions) != 1 || len(echoes) != 1 || echoes[0] {
+				return nil, failure.New(failure.CodeAuth, "ssh: authenticate")
+			}
+			secret, err := password()
+			if err != nil {
+				return nil, err
+			}
+			return []string{secret}, nil
+		}))
 	}
 	if len(methods) == 0 {
 		return nil, failure.New(failure.CodeNoCreds, "ssh: no credentials")
@@ -237,21 +266,20 @@ func authMethods(a transport.Auth) ([]xssh.AuthMethod, error) {
 	return methods, nil
 }
 
-func (d *Dialer) classify(ctx context.Context, err error) error {
-	var hk *hostKeyError
-	switch {
-	case errors.As(err, &hk):
-		return failure.Wrap(failure.CodeHostKey, "ssh: host key", err).Because(hk.reason)
-	case strings.Contains(err.Error(), "unable to authenticate"):
-		return failure.Wrap(failure.CodeAuth, "ssh: authenticate", err)
-	case ctx.Err() == context.DeadlineExceeded:
-		return failure.Wrap(failure.CodeTimeout, "ssh: handshake", err)
-	case ctx.Err() == context.Canceled:
-		return failure.Wrap(failure.CodeCancelled, "ssh: handshake", err)
-	case strings.Contains(err.Error(), "no common algorithm"):
+func classifyHandshake(err error) error {
+	if coded, ok := errors.AsType[*failure.Error](err); ok {
+		return coded
+	}
+	if _, ok := errors.AsType[*xssh.AlgorithmNegotiationError](err); ok {
 		return failure.Wrap(failure.CodeProtocol, "ssh: handshake", err).Because("no_common_algorithm")
 	}
-	return transport.Classify("ssh: handshake", err)
+	if strings.Contains(err.Error(), "unable to authenticate") {
+		return failure.Wrap(failure.CodeAuth, "ssh: authenticate", err)
+	}
+	if _, ok := errors.AsType[net.Error](err); ok || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return transport.Classify("ssh: handshake", err)
+	}
+	return failure.Wrap(failure.CodeProtocol, "ssh: handshake", err)
 }
 
 func parseJump(s string) (transport.Target, string, error) {
@@ -275,30 +303,32 @@ func parseJump(s string) (transport.Target, string, error) {
 // stream joins the session's stdin and output into one ReadWriteCloser.
 // Close interrupts a blocked Read.
 type stream struct {
-	in      io.WriteCloser
-	out     *io.PipeReader
-	pw      *io.PipeWriter
-	closers []io.Closer
-	done    chan struct{}
+	in       io.WriteCloser
+	out      *io.PipeReader
+	pw       *io.PipeWriter
+	root     io.Closer
+	once     sync.Once
+	work     sync.WaitGroup
+	closeErr error
+	done     chan struct{}
 }
 
 func (s *stream) Read(p []byte) (int, error)  { return s.out.Read(p) }
 func (s *stream) Write(p []byte) (int, error) { return s.in.Write(p) }
 
 func (s *stream) Close() error {
-	select {
-	case <-s.done:
-	default:
+	s.once.Do(func() {
 		close(s.done)
-	}
-	var errs []error
-	for _, c := range slices.Backward(s.closers) {
-		if err := c.Close(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
+		// Release both the SSH transport and any blocked stdout/stderr
+		// copy before joining the goroutines started by this stream.
+		err := s.root.Close()
+		_ = s.out.Close()
+		s.work.Wait()
+		if !errors.Is(err, net.ErrClosed) {
+			s.closeErr = err
 		}
-	}
-	_ = s.out.Close()
-	return errors.Join(errs...)
+	})
+	return s.closeErr
 }
 
 // wait ends the output when the shell exits.

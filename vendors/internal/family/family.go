@@ -72,8 +72,8 @@ func CaretErrors() []terminal.Signature {
 // Hillstone) and semantic "does not exist" errors.
 func ErrorLines() []terminal.Signature {
 	return []terminal.Signature{
-		terminal.Sig(terminal.ReasonNotFound, `(?i)^\s*(?:%\s*)?(?:Error:\s*)?.*(?:does not exist|not exist|not found|no such)`),
-		terminal.Sig(terminal.ReasonBusy, `(?i)^\s*(?:Error:\s*)?.*(?:system is busy|is busy|try again later)`),
+		terminal.Sig(terminal.ReasonNotFound, `(?i)^\s*(?:(?:%\s*|Error:\s*).*\b(?:does not exist|not exist|not found|no such)|(?:The (?:specified |requested )?(?:file|interface|VLAN|object)\b.*\b(?:does not exist|not found)|No such (?:file|interface|VLAN|object)\b))`),
+		terminal.Sig(terminal.ReasonBusy, `(?i)^\s*(?:(?:%\s*|Error:\s*).*\b(?:is busy|try again later)|(?:The )?system is busy\b|Try again later\b)`),
 		terminal.Sig(terminal.ReasonCommandFailed, `(?i)^\s*Error:`),
 	}
 }
@@ -192,22 +192,26 @@ func FileSent() []terminal.Signature {
 	}
 }
 
+// procedureDiagnostic matches a diagnostic at its line start or as the reason
+// on an explicit device error line (for example, "%Error opening ...").
+const procedureDiagnostic = `(?im)^[ \t]*(?:(?:%[ \t]*)?(?:error\b|failed:)[^\r\n]*?|%[ \t]*|TFTP:[ \t]*)?`
+
 // FileFailed is the generic evidence of a failed upload.
 func FileFailed() []terminal.Signature {
 	return []terminal.Signature{
-		terminal.Sig("transfer_timeout", `(?i)(?:timed? ?out|timeout was reached|no response from)`),
-		terminal.Sig("transfer_refused", `(?i)(?:connection refused|can'?t connect|failed to connect|unreachable)`),
-		terminal.Sig("file_missing", `(?i)(?:no such file|file (?:does )?not exist)`),
-		terminal.Sig("transfer_failed", `(?i)(?:%\s*Error|Error:|failed to (?:put|upload|send)|transfer failed)`),
+		terminal.Sig("transfer_timeout", procedureDiagnostic+`(?:timed? ?out|timeout was reached|no response from)\b`),
+		terminal.Sig("transfer_refused", procedureDiagnostic+`(?:connection refused|can'?t connect|failed to connect|unreachable)\b`),
+		terminal.Sig("file_missing", procedureDiagnostic+`(?:no such file|file (?:does )?not exist)\b`),
+		terminal.Sig("transfer_failed", `(?im)^[ \t]*(?:%[ \t]*Error\b|Error:|failed to (?:put|upload|send)\b|transfer failed\b)`),
 	}
 }
 
 // SaveFailed is the generic evidence of a failed save.
 func SaveFailed() []terminal.Signature {
 	return []terminal.Signature{
-		terminal.Sig("flash_full", `(?i)(?:insufficient|not enough) (?:flash|space|memory)|no space left`),
-		terminal.Sig("filesystem_busy", `(?i)file ?system is busy|is being (?:saved|written)`),
-		terminal.Sig("save_failed", `(?i)(?:save|saving|write) (?:configuration )?(?:failed|error)|failed to save`),
+		terminal.Sig("flash_full", procedureDiagnostic+`(?:(?:insufficient|not enough) (?:flash|space|memory)|no space left)\b`),
+		terminal.Sig("filesystem_busy", procedureDiagnostic+`(?:file ?system is busy|(?:the )?(?:file|configuration) is being (?:saved|written))\b`),
+		terminal.Sig("save_failed", procedureDiagnostic+`(?:(?:save|saving|write) (?:configuration )?(?:failed|error)|failed to save)\b`),
 	}
 }
 

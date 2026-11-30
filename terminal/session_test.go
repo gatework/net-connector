@@ -2,10 +2,13 @@ package terminal_test
 
 import (
 	"context"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/goleak"
@@ -139,6 +142,213 @@ func TestTranscriptRedactsFromFirstRead(t *testing.T) {
 		if strings.Contains(log, sensitive) {
 			t.Fatal("transcript contains an unmasked secret")
 		}
+	}
+}
+
+func TestSensitiveCommandRecording(t *testing.T) {
+	t.Parallel()
+	const marker = "fixture-ticket-7295"
+	const text = "description " + marker
+	dir := t.TempDir()
+	rec, err := record.New(record.Config{
+		Enabled: true, Dir: dir, Formats: []record.Format{record.FormatLog, record.FormatCast}, Required: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, _ := connectortest.Start(t, steps(
+		connectortest.Reply(text+"\n", "description fixture-ti"),
+		connectortest.Send("cket-7295\r\naccepted\r\nsw1#"),
+	)...)
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Recorder: rec, Label: "sw1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Run(t.Context(), terminal.Command{Text: text, Sensitive: true})
+	if err != nil || r.Command != secret.Mask || r.Raw != "" || r.Text() != "accepted" {
+		t.Fatal("sensitive response lost its verdict or exposed its echo", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"log", "cast"} {
+		files, err := filepath.Glob(filepath.Join(dir, "*", "*."+ext))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("missing %s transcript: %v", ext, err)
+		}
+		data, err := os.ReadFile(files[0])
+		if err != nil || strings.Contains(string(data), marker) || !strings.Contains(string(data), "accepted") {
+			t.Errorf("%s transcript did not protect the sensitive exchange: %v", ext, err)
+		}
+	}
+}
+
+func TestInterruptedEnableRetiresSession(t *testing.T) {
+	for _, want := range []failure.Code{failure.CodeTimeout, failure.CodeCancelled} {
+		t.Run(string(want), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, peer := session(t, steps(
+					connectortest.Reply("disable\n", "\r\nsw1>"),
+					connectortest.Reply("enable\n", "Password: "),
+					connectortest.Reply("en4ble\n", ""),
+				)...)
+				if err := s.Login(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.Run(t.Context(), terminal.Command{Text: "disable"}); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if want == failure.CodeCancelled {
+					timer := time.AfterFunc(time.Millisecond, cancel)
+					defer timer.Stop()
+				}
+				_, err := s.Run(ctx, terminal.Command{Text: "show version", Mode: terminal.ModePrivileged, Timeout: time.Second})
+				if code(err) != want || !strings.HasSuffix(peer.Received(), "disable\nenable\nen4ble\n") {
+					t.Fatalf("interrupted enable: %v", err)
+				}
+				before := peer.Received()
+				_, err = s.Run(t.Context(), terminal.Command{Text: "show clock"})
+				if code(err) != failure.CodeClosed || peer.Received() != before {
+					t.Errorf("command after interrupted enable: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestCommandTimeoutIncludesAllPages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, peer := net.Pipe()
+		done := make(chan struct{})
+		defer func() { peer.Close(); <-done }()
+		go func() {
+			defer close(done)
+			_, _ = io.WriteString(peer, "sw1#")
+			if _, err := io.ReadFull(peer, make([]byte, len("show ports\n"))); err != nil {
+				return
+			}
+			for range 3 {
+				time.Sleep(400 * time.Millisecond)
+				if _, err := io.WriteString(peer, "\r\nport\r\n--More--"); err != nil {
+					return
+				}
+				if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(peer, "\r\nsw1#")
+		}()
+		g := grammar()
+		g.Preparation = nil
+		s, err := terminal.New(c, g, creds(), terminal.Options{Recorder: record.Disabled()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Login(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = s.Run(t.Context(), terminal.Command{Text: "show ports", Timeout: time.Second})
+		if code(err) != failure.CodeTimeout || time.Since(start) != time.Second {
+			t.Fatalf("elapsed %v, err %v", time.Since(start), err)
+		}
+	})
+}
+
+// deadlineWriter models a socket whose write deadline fires before the context timer.
+type deadlineWriter struct{ net.Conn }
+
+func (deadlineWriter) Write([]byte) (int, error) { return 0, os.ErrDeadlineExceeded }
+
+func TestWriteDeadlineRetiresSession(t *testing.T) {
+	t.Parallel()
+	client, peer := net.Pipe()
+	defer peer.Close()
+	g := grammar()
+	g.Preparation = nil
+	s, err := terminal.New(deadlineWriter{client}, g, creds(), terminal.Options{Recorder: record.Disabled()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := io.WriteString(peer, "sw1#"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []failure.Code{failure.CodeTimeout, failure.CodeClosed} {
+		_, err := s.Run(t.Context(), terminal.Command{Text: "show clock"})
+		if code(err) != want {
+			t.Fatalf("command error = %v, want %v", err, want)
+		}
+	}
+}
+
+func TestBlockedAbortRetiresSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer peer.Close()
+		g := grammar()
+		g.Preparation = nil
+		s, err := terminal.New(client, g, creds(), terminal.Options{Recorder: record.Disabled()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		go func() {
+			_, _ = io.WriteString(peer, "sw1#")
+			if _, err := io.ReadFull(peer, make([]byte, len("show clock\n"))); err == nil {
+				_, _ = io.WriteString(peer, "Continue? [confirm]")
+			}
+		}()
+		if err := s.Login(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = s.Run(t.Context(), terminal.Command{Text: "show clock", Timeout: time.Minute})
+		if code(err) != failure.CodeInteraction || time.Since(start) != 5*time.Second {
+			t.Fatalf("blocked abort took %v, err %v", time.Since(start), err)
+		}
+	})
+}
+
+func TestUnconfirmedPromptRetiresSession(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string
+		want  failure.Code
+	}{
+		{"silent", "", failure.CodeTimeout},
+		{"abort unanswered", "Proceed? [confirm]", failure.CodeInteraction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				script := steps(connectortest.Reply("show details\n", tc.reply))
+				if tc.reply != "" {
+					script = append(script, connectortest.Reply("\x03", ""))
+				}
+				s, _ := session(t, script...)
+				if err := s.Login(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				_, err := s.Run(t.Context(), terminal.Command{Text: "show details", Timeout: time.Second})
+				if code(err) != tc.want {
+					t.Fatalf("first command = %v", err)
+				}
+				_, err = s.Run(t.Context(), terminal.Command{Text: "show clock"})
+				if code(err) != failure.CodeClosed {
+					t.Errorf("command after loss of prompt = %v", err)
+				}
+			})
+		})
 	}
 }
 

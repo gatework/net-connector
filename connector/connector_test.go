@@ -12,7 +12,9 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/vendors"
+	"github.com/gatework/net-connector/vendors/cisco"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
@@ -190,6 +192,7 @@ func TestJunosCommit(t *testing.T) {
 		reply("set cli screen-length 0\n", "set cli screen-length 0\r\nScreen length set to 0\r\n\r\nadmin@mx1> "),
 		reply("set cli screen-width 0\n", "set cli screen-width 0\r\nScreen width set to 0\r\n\r\nadmin@mx1> "),
 		reply("configure exclusive\n", "configure exclusive\r\nwarning: uncommitted changes will be discarded on exit\r\nEntering configuration mode\r\n\r\n[edit]\r\nadmin@mx1# "),
+		reply("run show system commit\n", junosCurrent+junosConfig),
 		reply("set interfaces ge-0/0/1 description uplink\n", "set interfaces ge-0/0/1 description uplink\r\n\r\n[edit]\r\nadmin@mx1# "),
 		reply("commit check\n", "commit check\r\nconfiguration check succeeds\r\n\r\n[edit]\r\nadmin@mx1# "),
 		reply("commit\n", "commit\r\ncommit complete\r\n\r\n[edit]\r\nadmin@mx1# "),
@@ -214,6 +217,7 @@ func TestJunosCommitCheckFailureLeavesCandidate(t *testing.T) {
 		reply("set cli screen-length 0\n", "\r\nadmin@mx1> "),
 		reply("set cli screen-width 0\n", "\r\nadmin@mx1> "),
 		reply("configure exclusive\n", "configure exclusive\r\nEntering configuration mode\r\n\r\n[edit]\r\nadmin@mx1# "),
+		reply("run show system commit\n", junosCurrent+junosConfig),
 		reply("set protocols ospf area 0 interface ge-0/0/9\n", "\r\n[edit]\r\nadmin@mx1# "),
 		reply("commit check\n", "commit check\r\n[edit protocols ospf]\r\n  'area 0.0.0.0'\r\n    interface ge-0/0/9: interface not found\r\nerror: configuration check-out failed\r\n\r\n[edit]\r\nadmin@mx1# "),
 		reply("exit configuration-mode\n", "exit configuration-mode\r\nThe configuration has been changed but not committed\r\nExit with uncommitted changes? [yes,no] (yes) "),
@@ -265,6 +269,105 @@ func TestHillstoneSave(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHillstoneBackupAdmitsOnlyReads(t *testing.T) {
+	t.Parallel()
+	script := []step{
+		send("SG-6000(B)# "),
+		reply("terminal length 0\n", "\r\nSG-6000(B)# "),
+		reply("show clock\n", "show clock\r\n08:00 UTC\r\nSG-6000(B)# "),
+	}
+	err := open(t, "hillstone", script, func(ctx context.Context, s *connector.Session) error {
+		if got, err := s.Show(ctx, "show clock"); err != nil || got != "08:00 UTC" {
+			t.Fatalf("backup read = %q, %v", got, err)
+		}
+		requireBackup := func(err error) {
+			t.Helper()
+			if code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_backup" {
+				t.Fatalf("backup operation = %v", err)
+			}
+		}
+		requireBackup(s.Save(ctx))
+		_, err := s.Export(ctx, driver.Export{})
+		requireBackup(err)
+		_, err = s.Commit(ctx, []string{"test"}, driver.CommitOptions{})
+		requireBackup(err)
+		_, err = s.ConfirmCommit(ctx)
+		requireBackup(err)
+		for _, cmd := range []terminal.Command{
+			{Text: "configure"},
+			{Text: "show clock", Mode: terminal.ModeConfig},
+			{Text: "show clock", Rules: []terminal.Rule{{Name: "reply", Pattern: "Continue", Reply: terminal.Enter()}}},
+			{Text: "show clock", Allow: terminal.RiskDisruptive},
+			{Text: "show clock ; show version"},
+		} {
+			_, err := s.Run(ctx, cmd)
+			requireBackup(err)
+		}
+		_, err = s.Show(ctx, "configure")
+		requireBackup(err)
+		c, err := s.Collect(ctx, []string{"configure"})
+		requireBackup(err)
+		if len(c.Outputs) != 1 || c.Outputs[0].Failure != failure.CodeUnsupported {
+			t.Fatalf("backup capture = %+v", c)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDialChecksRoleBeforeSitePreparation(t *testing.T) {
+	t.Parallel()
+	d, err := connector.NewDialer(connector.Options{
+		Registry: vendors.Builtin(), Credentials: credential.Static{Username: "test", Password: secret.New("test")},
+		Transport: connectortest.NewDialer(t, []step{
+			send("SG-6000(B)# "), reply("terminal length 0\n", "\r\nSG-6000(B)# "),
+		}),
+		Preparation: map[string][]string{"hillstone": {"configure"}},
+		Timeout:     time.Second, Recorder: record.Disabled(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Dial(t.Context(), dev("hillstone")); code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_backup" {
+		t.Fatalf("site preparation on backup = %v", err)
+	}
+}
+
+type standbyNXOS struct{ cisco.NXOS }
+
+func (standbyNXOS) AfterLogin(_, _ string) (driver.LoginState, error) {
+	return driver.LoginState{Role: "standby"}, nil
+}
+
+func TestStandbyCheckpointAndRollback(t *testing.T) {
+	t.Parallel()
+	reg, err := driver.NewRegistry(standbyNXOS{cisco.NewNXOS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := connector.NewDialer(connector.Options{
+		Registry: reg, Credentials: credential.Static{Username: "test", Password: secret.New("test")},
+		Transport: connectortest.NewDialer(t, []step{
+			send("leaf#"), reply("terminal length 0\n", "\r\nleaf#"), reply("terminal width 511\n", "\r\nleaf#"),
+		}), Timeout: time.Second, Recorder: record.Disabled(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := d.Dial(t.Context(), dev("cisco_nxos"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, f := range []func(context.Context, string) error{s.Checkpoint, s.Rollback} {
+		if err := f(t.Context(), "pre-change"); code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_standby" {
+			t.Fatalf("standby checkpoint operation = %v", err)
+		}
 	}
 }
 

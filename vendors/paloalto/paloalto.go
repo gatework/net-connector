@@ -89,11 +89,16 @@ func (PANOS) CommitProcedure(body []string, o driver.CommitOptions) (terminal.Pr
 		}
 		commit += ` description "` + o.Comment + `"`
 	}
+	commitStep := len(steps)
 	steps = append(steps, terminal.Command{Text: commit, Timeout: 10 * time.Minute}, terminal.Command{Text: "exit"})
 	return terminal.Procedure{
-		Name:    "commit",
-		Steps:   steps,
-		Success: []terminal.Signature{terminal.Sig("commit_ok", `(?im)^\s*Configuration committed successfully\s*$`)},
-		Failure: []terminal.Signature{terminal.Sig("commit_failed", `(?i)commit failed|Commit job \d+ .*fail|Validation Error`)},
+		Name:  "commit",
+		Steps: steps,
+		Evidence: map[int]terminal.StepEvidence{
+			commitStep: {
+				Success: []terminal.Signature{terminal.Sig("commit_ok", `(?im)^[ \t]*Configuration committed successfully[ \t]*$`)},
+				Failure: []terminal.Signature{terminal.Sig("commit_failed", `(?im)^[ \t]*(?:commit failed|Commit job \d+ [^\r\n]*fail|Validation Error)\b`)},
+			},
+		},
 	}, nil
 }

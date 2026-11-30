@@ -8,6 +8,7 @@ package telnet
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -183,10 +184,11 @@ func (c *Conn) negotiate(verb, opt byte) error {
 }
 
 func (c *Conn) naws() error {
-	msg := []byte{iac, sb, optNAWS, 0, 0, 0, 0, iac, se}
-	binary.BigEndian.PutUint16(msg[3:], uint16(min(max(c.w.Width, 80), 0xfffe)))
-	binary.BigEndian.PutUint16(msg[5:], uint16(min(max(c.w.Height, 24), 0xfffe)))
-	return c.send(msg)
+	var size [4]byte
+	binary.BigEndian.PutUint16(size[:2], uint16(min(max(c.w.Width, 80), 0xfffe)))
+	binary.BigEndian.PutUint16(size[2:], uint16(min(max(c.w.Height, 24), 0xfffe)))
+	frame := append([]byte{iac, sb, optNAWS}, bytes.ReplaceAll(size[:], []byte{iac}, []byte{iac, iac})...)
+	return c.send(append(frame, iac, se))
 }
 
 // subnegotiation reads through IAC SE and answers TTYPE SEND.

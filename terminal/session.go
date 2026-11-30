@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -60,8 +61,8 @@ type Session struct {
 }
 
 type modePrompt struct {
-	mode Mode
-	re   *regexp.Regexp
+	mode    Mode
+	matcher expect.Pattern
 }
 
 // New takes ownership of stream on success. It validates the grammar and
@@ -266,7 +267,8 @@ func (s *Session) Run(ctx context.Context, cmd Command) (Response, error) {
 	if err := cmd.Validate(); err != nil {
 		return Response{}, failure.Wrap(failure.CodeInvalid, "terminal: command", err)
 	}
-	if _, err := compileRules(cmd.Rules); err != nil {
+	rules, err := compileRules(cmd.Rules)
+	if err != nil {
 		return Response{}, failure.Wrap(failure.CodeInvalid, "terminal: command", err)
 	}
 	release, err := s.acquire()
@@ -274,10 +276,8 @@ func (s *Session) Run(ctx context.Context, cmd Command) (Response, error) {
 		return Response{}, err
 	}
 	defer release()
-	if err := s.enter(ctx, cmd.Mode); err != nil {
-		return Response{}, err
-	}
-	return s.run(ctx, cmd)
+	cmd.Rules = rules
+	return s.runInMode(ctx, cmd)
 }
 
 func cmp(a, b time.Duration) time.Duration {
@@ -292,61 +292,21 @@ func echoes(line, cmd string) bool {
 	return line != "" && (strings.HasSuffix(line, cmd) || strings.HasPrefix(cmd, line))
 }
 
-// Execute runs a procedure and requires affirmative evidence. A rejected
-// step stops it.
-func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
-	if err := p.Validate(); err != nil {
-		return Receipt{}, failure.Wrap(failure.CodeInvalid, "terminal: procedure", err)
-	}
-	p = p.clone()
-	success, _ := compileSigs(p.Success)
-	fail, _ := compileSigs(p.Failure)
-	release, err := s.acquire()
-	if err != nil {
-		return Receipt{}, err
-	}
-	defer release()
-	rec := Receipt{Procedure: p.Name}
-	var body []string
-	for _, step := range p.Steps {
-		if err := s.enter(ctx, step.Mode); err != nil {
-			return rec, err
-		}
-		r, err := s.run(ctx, step)
-		if err != nil {
-			return rec, err
-		}
-		rec.Responses = append(rec.Responses, r)
-		body = append(body, r.Body...)
-		if sg, ok := match(fail, strings.Join(body, "\n")); ok {
-			return rec, failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(sg.Reason))
-		}
-		if !r.OK() {
-			return rec, failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(r.Reason()))
-		}
-	}
-	text := strings.Join(body, "\n")
-	for _, sg := range success {
-		m := sg.re.FindStringSubmatch(text)
-		if m == nil {
-			continue
-		}
-		rec.Evidence = sg.Reason
-		for i, name := range sg.re.SubexpNames() {
-			if name != "" && m[i] != "" {
-				if rec.Values == nil {
-					rec.Values = map[string]string{}
-				}
-				rec.Values[name] = m[i]
-			}
-		}
-		return rec, nil
-	}
-	return rec, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoEvidence))
-}
-
 // String identifies the session without device data.
 func (s *Session) String() string { return fmt.Sprintf("terminal.Session(%s)", s.mode) }
+
+// runInMode shares the deadline between mode transitions and the command.
+func (s *Session) runInMode(ctx context.Context, cmd Command) (Response, error) {
+	if cmd.Mode != ModeAny && cmd.Mode != s.mode {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cmp(cmd.Timeout, s.o.Timeout))
+		defer cancel()
+	}
+	if err := s.enter(ctx, cmd.Mode); err != nil {
+		return Response{}, err
+	}
+	return s.run(ctx, cmd)
+}
 
 func (s *Session) acquire() (func(), error) {
 	if !s.busy.CompareAndSwap(false, true) {
@@ -363,7 +323,7 @@ func (s *Session) pin(host string) error {
 		if err != nil {
 			return failure.Wrap(failure.CodeInvalid, "terminal: prompt", err)
 		}
-		ps[i] = modePrompt{mode: p.Mode, re: re}
+		ps[i] = modePrompt{mode: p.Mode, matcher: re}
 	}
 	s.prompts, s.host = ps, host
 	return nil
@@ -450,14 +410,14 @@ func (d *loginDialogue) cases() []expect.Case {
 	var cases []expect.Case
 	user := d.credential(&d.sentUser, func() string { return s.creds.Username })
 	for _, re := range s.c.user {
-		cases = append(cases, expect.Case{Pattern: pattern(re), Handler: user})
+		cases = append(cases, expect.Case{Pattern: re, Handler: user})
 	}
 	pw := d.credential(&d.sentPw, s.creds.Password.Reveal)
 	for _, re := range s.c.pass {
-		cases = append(cases, expect.Case{Pattern: pattern(re), Handler: pw})
+		cases = append(cases, expect.Case{Pattern: re, Handler: pw})
 	}
 	for _, rl := range slices.Concat(s.c.g.Login.Banner, s.c.g.Login.Expired) {
-		cases = append(cases, expect.Case{Pattern: pattern(rl.re), Handler: d.rule(rl)})
+		cases = append(cases, expect.Case{Pattern: rl.matcher, Handler: d.rule(rl)})
 	}
 	return append(cases, expect.Case{Pattern: expect.EOF(), Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
 		if d.sent() {
@@ -490,7 +450,7 @@ func (s *Session) reply(ctx context.Context, r Reply) error {
 func (s *Session) promptCases() []expect.Case {
 	cases := make([]expect.Case, len(s.prompts))
 	for i, p := range s.prompts {
-		cases[i] = expect.Case{Pattern: pattern(p.re), Omit: true}
+		cases[i] = expect.Case{Pattern: p.matcher, Omit: true}
 	}
 	return cases
 }
@@ -511,11 +471,13 @@ func (s *Session) arrive(r expect.Result) error {
 }
 
 func (s *Session) escalate(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, s.o.Timeout)
+	defer cancel()
 	p := s.c.g.Privilege
 	sent := false
 	cases := s.promptCases()
 	for _, re := range s.c.enable {
-		cases = append(cases, expect.Case{Pattern: pattern(re), Omit: true, Handler: func(ctx context.Context, x *expect.Session, _ expect.Result) (expect.Action, error) {
+		cases = append(cases, expect.Case{Pattern: re, Omit: true, Handler: func(ctx context.Context, x *expect.Session, _ expect.Result) (expect.Action, error) {
 			if sent || s.creds.Enable.Empty() {
 				return stop(failure.CodeAuth, ReasonEnableFailed)
 			}
@@ -527,8 +489,9 @@ func (s *Session) escalate(ctx context.Context) error {
 	if _, err := s.x.SendLine(ctx, p.Command); err != nil {
 		return s.fail("terminal: enable", err)
 	}
-	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(s.o.Timeout), expect.WithOutput())
+	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(expect.NoTimeout), expect.WithOutput())
 	if err != nil {
+		_ = s.Close()
 		return s.fail("terminal: enable", err)
 	}
 	if err := s.arrive(r); err != nil {
@@ -586,18 +549,21 @@ func (s *Session) transition(ctx context.Context, text string, want Mode) error 
 }
 
 func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
-	rules, err := compileRules(cmd.Rules)
-	if err != nil {
-		return Response{}, failure.Wrap(failure.CodeInvalid, "terminal: command", err)
-	}
 	start := s.o.Now()
 	x := &exchange{s: s, cmd: cmd, counts: map[string]int{}}
 	cases := s.promptCases()
 	n := len(cases)
-	cases = append(cases, x.cases(slices.Concat(rules, s.c.g.Rules))...)
-	opts := []expect.MatchOption{expect.WithTimeout(cmp(cmd.Timeout, s.o.Timeout)), expect.WithOutputLimit(s.o.MaxOutput)}
+	cases = append(cases, x.cases(slices.Concat(cmd.Rules, s.c.g.Rules))...)
+	ctx, cancel := context.WithTimeout(ctx, cmp(cmd.Timeout, s.o.Timeout))
+	defer cancel()
+	opts := []expect.MatchOption{expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput)}
 	if cmd.Idle > 0 {
 		opts = append(opts, expect.WithIdleTimeout(cmd.Idle))
+	}
+	if cmd.Sensitive {
+		if err := s.x.Redact(cmd.Text); err != nil {
+			return Response{}, s.fail("terminal: redact", err)
+		}
 	}
 	if _, err := s.x.SendLine(ctx, cmd.Text); err != nil {
 		return Response{}, s.fail("terminal: send", err)
@@ -620,16 +586,22 @@ func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
 // abort cancels a pending question or output and waits briefly for the
 // prompt so the session stays usable.
 func (s *Session) abort(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	key := s.c.g.Abort
 	if key == "" {
 		key = "\x03"
 	}
 	if _, err := s.x.Send(ctx, key); err != nil {
+		_ = s.Close()
 		return
 	}
-	if r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(5*time.Second)); err == nil {
-		_ = s.arrive(r)
+	if r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(expect.NoTimeout)); err == nil {
+		if s.arrive(r) == nil {
+			return
+		}
 	}
+	_ = s.Close()
 }
 
 // response renders and classifies the output of cmd.
@@ -678,7 +650,7 @@ func (s *Session) fail(op string, err error) error {
 	switch {
 	case errors.Is(err, context.Canceled):
 		code = failure.CodeCancelled
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, expect.ErrTimeout), errors.Is(err, expect.ErrIdleTimeout):
+	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded), errors.Is(err, expect.ErrTimeout), errors.Is(err, expect.ErrIdleTimeout):
 		code = failure.CodeTimeout
 	case errors.Is(err, expect.ErrBufferLimit):
 		code = failure.CodeLimit
@@ -707,6 +679,8 @@ func (s *Session) failed(ctx context.Context, err error) error {
 	}
 	if code := failure.Primary(err); code == failure.CodeInteraction || code == failure.CodeLimit {
 		s.abort(ctx)
+	} else {
+		_ = s.Close()
 	}
 	return s.fail("terminal: command", err)
 }
@@ -745,13 +719,13 @@ func (x *exchange) rule(rl Rule) expect.Handler {
 func (x *exchange) cases(rules []Rule) []expect.Case {
 	var cases []expect.Case
 	for _, rl := range x.s.c.g.Pager {
-		cases = append(cases, expect.Case{Pattern: pattern(rl.re), Omit: true, Handler: x.pager(rl)})
+		cases = append(cases, expect.Case{Pattern: rl.matcher, Omit: true, Handler: x.pager(rl)})
 	}
 	for _, rl := range rules {
-		cases = append(cases, expect.Case{Pattern: pattern(rl.re), Handler: x.rule(rl)})
+		cases = append(cases, expect.Case{Pattern: rl.matcher, Handler: x.rule(rl)})
 	}
 	for _, re := range x.s.c.questions {
-		cases = append(cases, expect.Case{Pattern: pattern(re), Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		cases = append(cases, expect.Case{Pattern: re, Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
 			return stop(failure.CodeInteraction, ReasonUnanswered)
 		}})
 	}

@@ -2,18 +2,22 @@ package ssh_test
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	gssh "github.com/gliderlabs/ssh"
+	"github.com/skeema/knownhosts"
 	"go.uber.org/goleak"
 	xssh "golang.org/x/crypto/ssh"
 
@@ -46,7 +50,7 @@ func signer(t *testing.T) gssh.Signer {
 	return s
 }
 
-func start(t *testing.T, key gssh.Signer) *server {
+func start(t *testing.T, key gssh.Signer, configure ...func(*gssh.Server)) *server {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -84,6 +88,9 @@ func start(t *testing.T, key gssh.Signer) *server {
 				_, _ = io.WriteString(sess, "sw1#")
 			}
 		},
+	}
+	for _, apply := range configure {
+		apply(srv)
 	}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
@@ -180,21 +187,171 @@ func TestReplaceNeedsExplicitFile(t *testing.T) {
 
 func TestWrongPasswordIsAuthAndNotRetried(t *testing.T) {
 	t.Parallel()
-	srv := start(t, signer(t))
+	var interactive atomic.Int32
+	srv := start(t, signer(t), func(s *gssh.Server) {
+		s.KeyboardInteractiveHandler = func(_ gssh.Context, challenge xssh.KeyboardInteractiveChallenge) bool {
+			answers, _ := challenge("", "", []string{"Password:"}, []bool{false})
+			interactive.Add(int32(len(answers)))
+			return false
+		}
+	})
 	kh := filepath.Join(t.TempDir(), "known_hosts")
 	d, err := ssh.New(ssh.Options{KnownHosts: kh, HostKeys: ssh.AcceptNew})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := transport.Retrying{Dialer: d, Retries: 3, Backoff: time.Millisecond}
+	var calls atomic.Int32
+	r := transport.Retrying{Dialer: counting{d, &calls}, Retries: 3, Backoff: time.Millisecond}
 	_, err = r.Dial(t.Context(), target(srv.addr), transport.Auth{Username: "admin", Password: secret.New("wrong")}, transport.Window{})
 	if failure.Primary(err) != failure.CodeAuth {
 		t.Fatalf("err = %v", err)
 	}
-	// One connection: password then keyboard-interactive, never a second dial.
-	if n := srv.logins.Load(); n > 2 {
-		t.Errorf("password tried %d times", n)
+	if n := srv.logins.Load() + interactive.Load(); n != 1 || calls.Load() != 1 {
+		t.Errorf("password submissions = %d, dials = %d; want one each", n, calls.Load())
 	}
+}
+
+func TestKeyboardInteractive(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		rounds [][]bool
+		want   int32
+		ok     bool
+	}{
+		{"single hidden prompt", [][]bool{nil, {false}}, 1, true},
+		{"repeated hidden prompt", [][]bool{{false}, {false}}, 1, false},
+		{"several hidden fields", [][]bool{{false, false}}, 0, false},
+		{"visible prompt", [][]bool{{true}}, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var submitted atomic.Int32
+			srv := start(t, signer(t), func(s *gssh.Server) {
+				s.PasswordHandler = nil
+				s.KeyboardInteractiveHandler = func(_ gssh.Context, challenge xssh.KeyboardInteractiveChallenge) bool {
+					for _, echo := range tt.rounds {
+						questions := make([]string, len(echo))
+						for i := range questions {
+							questions[i] = "Password:"
+						}
+						answers, err := challenge("", "", questions, echo)
+						if err != nil {
+							return false
+						}
+						submitted.Add(int32(len(answers)))
+					}
+					return true
+				}
+			})
+			s, err := dial(t, ssh.Options{HostKeys: ssh.AcceptNew, KnownHosts: filepath.Join(t.TempDir(), "kh")}, srv.addr, auth)
+			if s != nil {
+				_ = s.Close()
+			}
+			if (err == nil) != tt.ok || !tt.ok && failure.Primary(err) != failure.CodeAuth || submitted.Load() != tt.want {
+				t.Errorf("submissions = %d, error = %v", submitted.Load(), err)
+			}
+		})
+	}
+}
+
+func TestTimeoutAfterCredentialStopsRetries(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+	var submissions atomic.Int32
+	srv := start(t, signer(t), func(s *gssh.Server) {
+		s.PasswordHandler = func(gssh.Context, string) bool {
+			submissions.Add(1)
+			<-release
+			return false
+		}
+	})
+	d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew, Timeout: 400 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	r := transport.Retrying{Dialer: counting{d, &calls}, Retries: 1, Backoff: time.Millisecond}
+	_, err = r.Dial(t.Context(), target(srv.addr), auth, transport.Window{})
+	if failure.Primary(err) != failure.CodeTimeout || calls.Load() != 1 || submissions.Load() != 1 {
+		t.Errorf("error = %v, dials = %d, submissions = %d", err, calls.Load(), submissions.Load())
+	}
+}
+
+func TestCancelWhileOpeningShell(t *testing.T) {
+	t.Parallel()
+	for _, jump := range []bool{false, true} {
+		name := "direct"
+		if jump {
+			name = "jump"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			srv := start(t, signer(t), func(s *gssh.Server) {
+				s.PtyCallback = func(gssh.Context, gssh.Pty) bool {
+					close(entered)
+					<-release
+					return true
+				}
+			})
+			opts := ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew}
+			if jump {
+				opts.Jump = start(t, signer(t)).addr
+			}
+			d, err := ssh.New(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				s, err := d.Dial(ctx, target(srv.addr), auth, transport.Window{})
+				if s != nil {
+					_ = s.Close()
+				}
+				result <- err
+			}()
+			select {
+			case <-entered:
+			case err := <-result:
+				t.Fatalf("dial stopped before PTY request: %v", err)
+			case <-time.After(4 * time.Second):
+				t.Fatal("PTY request did not arrive")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				if failure.Primary(err) != failure.CodeCancelled {
+					t.Errorf("cancelled dial = %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Error("cancelled dial still waiting for PTY")
+			}
+		})
+	}
+}
+
+func TestConcurrentClose(t *testing.T) {
+	t.Parallel()
+	srv := start(t, signer(t))
+	s, err := dial(t, ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew}, srv.addr, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("close = %v", err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestUnreachableIsRetried(t *testing.T) {
@@ -234,5 +391,47 @@ func TestJumpHost(t *testing.T) {
 	readUntil(t, s, "sw1#")
 	if jump.forward.Load() != 1 {
 		t.Errorf("jump forwarded %d connections", jump.forward.Load())
+	}
+}
+
+func TestReplaceAfterHostKeyAlgorithmChanges(t *testing.T) {
+	t.Parallel()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := xssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := start(t, next)
+	kh := filepath.Join(t.TempDir(), "known_hosts")
+	line := knownhosts.Line([]string{srv.addr}, signer(t).PublicKey()) + "\n"
+	if err := os.WriteFile(kh, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := dial(t, ssh.Options{KnownHosts: kh, HostKeys: ssh.Replace}, srv.addr, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	s, err = dial(t, ssh.Options{KnownHosts: kh}, srv.addr, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+}
+
+func TestMissingCredentialsBeforeNetwork(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	_, err = dial(t, ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh")}, addr, transport.Auth{})
+	if failure.Primary(err) != failure.CodeNoCreds {
+		t.Fatalf("invalid credentials: %v", err)
 	}
 }

@@ -79,15 +79,33 @@ func (r Retrying) Dial(ctx context.Context, t Target, a Auth, w Window) (io.Read
 		}
 		select {
 		case <-ctx.Done():
-			return nil, failure.Wrap(failure.CodeCancelled, "transport: dial", ctx.Err())
+			return nil, Classify("transport: dial", ctx.Err())
 		case <-time.After(wait * time.Duration(attempt+1)):
 		}
 	}
 }
 
+type authenticatedDialError struct{ cause error }
+
+func (e authenticatedDialError) Error() string { return e.cause.Error() }
+func (e authenticatedDialError) Unwrap() error { return e.cause }
+
+// AfterAuthentication marks a dial error as unsafe to retry once a
+// credential has been offered on this connection or its jump host.
+// The original failure code, reason and cause remain accessible.
+func AfterAuthentication(err error) error {
+	if err == nil {
+		return nil
+	}
+	return authenticatedDialError{cause: err}
+}
+
 // Retryable reports whether err is a connection failure that happened
 // before any credential was sent.
 func Retryable(err error) bool {
+	if _, used := errors.AsType[authenticatedDialError](err); used {
+		return false
+	}
 	code := failure.Primary(err)
 	return code == failure.CodeUnreachable || code == failure.CodeTimeout
 }

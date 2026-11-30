@@ -2,7 +2,6 @@ package terminal
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -107,48 +106,4 @@ func (r Response) Reason() Reason {
 		return ""
 	}
 	return r.Issues[0].Reason
-}
-
-// Procedure is a long-running operation whose success needs affirmative
-// evidence: save, commit, checkpoint, file transfer.
-type Procedure struct {
-	Name  string
-	Steps []Command
-	// Success signatures are matched against the whole output of all
-	// steps; one must match. Named groups become Receipt.Values.
-	Success []Signature
-	// Failure signatures, checked first, fail the procedure.
-	Failure []Signature
-}
-
-// Validate checks the procedure.
-func (p Procedure) Validate() error {
-	if p.Name == "" || len(p.Steps) == 0 || len(p.Success) == 0 {
-		return fmt.Errorf("terminal: procedure %q needs steps and success evidence", p.Name)
-	}
-	for _, s := range p.Steps {
-		if err := s.Validate(); err != nil {
-			return fmt.Errorf("terminal: procedure %s: %w", p.Name, err)
-		}
-	}
-	if _, err := compileSigs(p.Success); err != nil {
-		return err
-	}
-	_, err := compileSigs(p.Failure)
-	return err
-}
-
-// Receipt is the evidence a Procedure succeeded.
-type Receipt struct {
-	Procedure string            `json:"procedure"`
-	Evidence  Reason            `json:"evidence"`
-	Values    map[string]string `json:"values,omitempty"`
-	Responses []Response        `json:"responses"`
-}
-
-func (p Procedure) clone() Procedure {
-	p.Steps = slices.Clone(p.Steps)
-	p.Success = slices.Clone(p.Success)
-	p.Failure = slices.Clone(p.Failure)
-	return p
 }

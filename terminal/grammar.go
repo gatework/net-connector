@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gatework/expect"
+	"github.com/gatework/netops/secret"
 )
 
 // Mode is the CLI mode a prompt indicates. The well-known modes below
@@ -106,6 +107,8 @@ const (
 
 // Reply is how a Rule answers.
 type Reply struct {
+	// Value is a scoped secret, such as a remote transfer credential.
+	Value secret.Secret `json:"-"`
 	// Text is sent followed by the line ending, unless Raw.
 	Text string
 	// Secret, when set, sends that credential instead of Text.

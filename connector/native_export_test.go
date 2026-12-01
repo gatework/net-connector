@@ -1,0 +1,143 @@
+package connector_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/transfer"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/secret"
+)
+
+func TestJunosRemoteExportPasswordIsScopedAndMasked(t *testing.T) {
+	password := "transfer-secret"
+	script := []step{send("admin@j1>"), reply("set cli screen-length 0\n", "\r\nadmin@j1>"), reply("set cli screen-width 0\n", "\r\nadmin@j1>"), reply("show configuration | save scp://backup@192.0.2.9/j1.cfg\n", "Password:"), reply(password+"\n", "\r\n"+password+"\r\nWrote 12 lines of output to 'scp://backup@192.0.2.9/j1.cfg'\r\nadmin@j1>")}
+	err := open(t, "juniper", script, func(ctx context.Context, s *connector.Session) error {
+		rec, e := s.Export(ctx, driver.Export{Protocol: "scp", Server: "192.0.2.9", File: "j1.cfg", Username: "backup", Password: secret.New(password)})
+		body, _ := json.Marshal(rec)
+		if strings.Contains(string(body), password) {
+			t.Fatal("receipt leaked password")
+		}
+		for _, r := range rec.Responses {
+			if strings.Contains(r.Text(), password) {
+				t.Fatal("body leaked password")
+			}
+		}
+		return e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func TestFortiExportRequiresPositiveEvidence(t *testing.T) {
+	for _, success := range []bool{true, false} {
+		t.Run(map[bool]string{true: "confirmed", false: "prompt_only"}[success], func(t *testing.T) {
+			body := ""
+			if success {
+				body = "Send config file to tftp server OK\r\n"
+			}
+			script := []step{send("f1 #"), reply("execute backup full-config tftp f1.cfg 192.0.2.9\n", "\r\n"+body+"f1 #")}
+			err := open(t, "fortinet", script, func(ctx context.Context, s *connector.Session) error {
+				_, e := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "f1.cfg"})
+				return e
+			})
+			if success && err != nil || !success && failure.Primary(err) != failure.CodeUnconfirmed {
+				t.Fatalf("%v", err)
+			}
+		})
+	}
+}
+
+func TestAdditionalNativeExports(t *testing.T) {
+	for _, tt := range []struct{ platform, prompt, prepare, file, command, success string }{
+		{"centec", "s1#", "terminal length 0", "test.cfg", "copy running-config tftp://192.0.2.9/test.cfg", "Sent 120 bytes in 1 second."},
+		{"hillstone", "s1#", "terminal length 0", "test.cfg", "export configuration startup to tftp server 192.0.2.9 vrouter mgt-vr test.cfg", "Export ok, target file name test.cfg"},
+		{"palo_alto", "admin@s1>", "set cli pager off", "running-config.xml", "tftp export configuration to 192.0.2.9 from running-config.xml", "Sent 120 bytes in 1 secs"},
+		{"radware", ">> Main#", "", "test.cfg", "/cfg/ptcfg 192.0.2.9 -tftp", "Current config successfully transferred to 192.0.2.9:test.cfg"},
+	} {
+		t.Run(tt.platform, func(t *testing.T) {
+			for _, confirmed := range []bool{true, false} {
+				t.Run(map[bool]string{true: "confirmed", false: "prompt_only"}[confirmed], func(t *testing.T) {
+					script := []step{send(tt.prompt)}
+					if tt.prepare != "" {
+						script = append(script, reply(tt.prepare+"\n", "\r\n"+tt.prompt))
+					}
+					output := ""
+					if confirmed {
+						output = tt.success + "\r\n"
+					}
+					script = append(script, reply(tt.command+"\n", "\r\n"+output+tt.prompt))
+					err := open(t, tt.platform, script, func(ctx context.Context, s *connector.Session) error {
+						_, e := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: tt.file})
+						return e
+					})
+					if confirmed && err != nil || !confirmed && code(err) != failure.CodeUnconfirmed {
+						t.Fatalf("%v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// fixedReceiver returns a ticket for the basename requested by the driver.
+type fixedReceiver struct {
+	*receiver
+	err error
+}
+
+func (r fixedReceiver) ReserveFile(name string, peer netip.Addr) (transfer.Reservation, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	r.peer = peer
+	return reservation{r: r.receiver, file: name}, nil
+}
+
+func TestBackupViaFixedFilename(t *testing.T) {
+	t.Parallel()
+	const name = "running-config.xml"
+	target := dev("palo_alto")
+	login := []step{send("admin@s1>"), reply("set cli pager off\n", "\r\nadmin@s1>")}
+	for _, tc := range []struct {
+		name      string
+		receiver  transfer.Receiver
+		anySource bool
+		want      failure.Code
+	}{
+		{"confirmed", fixedReceiver{receiver: &receiver{t: t, data: "<cfg/>"}}, false, failure.CodeUnset},
+		{"dynamic receiver", &receiver{t: t}, false, failure.CodeUnsupported},
+		{"unknown peer", fixedReceiver{receiver: &receiver{t: t}}, true, failure.CodeInvalid},
+		{"duplicate reservation", fixedReceiver{err: failure.New(failure.CodeBusy, "reserve").Because("reservation_in_use")}, false, failure.CodeBusy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := append([]step{}, login...)
+			if tc.want == failure.CodeUnset {
+				script = append(script, reply("tftp export configuration to 192.0.2.9 from running-config.xml\n", "\r\nSent 6 bytes in 1 secs\r\nadmin@s1>"))
+			}
+			d := tftpDialer(t, tc.receiver, append(script, bye(t, "palo_alto")...))
+			opErr, closeErr := d.Open(t.Context(), target, func(ctx context.Context, s *connector.Session) error {
+				if _, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "other.xml"}); failure.Primary(err) != failure.CodeInvalid {
+					t.Fatalf("incompatible fixed destination: %v", err)
+				}
+				b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP, AnySource: tc.anySource, Save: tc.want != failure.CodeUnset})
+				if err == nil && (b.Text != "<cfg/>" || b.Device == nil || b.Received == nil || b.Received.Peer != target.Mgmt || b.Received.File != name) {
+					t.Fatalf("fixed backup: %+v", b)
+				}
+				return err
+			})
+			if failure.Primary(opErr) != tc.want || closeErr != nil {
+				t.Fatalf("backup: %v, close: %v", opErr, closeErr)
+			}
+			if tc.name == "dynamic receiver" && failure.Reason(opErr) != "fixed_filename" {
+				t.Fatalf("receiver capability check occurred after save: %v", opErr)
+			}
+		})
+	}
+}

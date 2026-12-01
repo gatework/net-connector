@@ -108,28 +108,25 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	if _, ok := driver.As[driver.Exporter](s.drv); !ok {
 		return Backup{}, failure.New(failure.CodeUnsupported, "connector: backup")
 	}
+	peer := s.dev.Mgmt.Unmap()
+	if o.AnySource {
+		peer = netip.Addr{}
+	}
+	res, err := s.reserveUpload(peer)
+	if err != nil {
+		return Backup{}, err
+	}
+	defer res.Cancel()
+	p, err := s.exportProcedure(driver.Export{Server: s.rcv.Address(), File: res.File(), VRF: o.VRF})
+	if err != nil {
+		return Backup{}, err
+	}
 	if o.Save {
 		if err := s.Save(ctx); err != nil {
 			return Backup{}, err
 		}
 	}
-	peer := s.dev.Mgmt
-	if o.AnySource {
-		peer = netip.Addr{}
-	}
-	label := s.dev.Name
-	if label == "" {
-		label = s.t.Host()
-	}
-	if label == "" {
-		label = s.dev.ID
-	}
-	res, err := s.rcv.Reserve(label, peer)
-	if err != nil {
-		return Backup{}, err
-	}
-	defer res.Cancel()
-	rec, err := s.Export(ctx, driver.Export{Server: s.rcv.Address(), File: res.File(), VRF: o.VRF})
+	rec, err := s.runExport(ctx, p)
 	b := Backup{Via: ViaTFTP, Device: &rec}
 	if err != nil {
 		return b, err
@@ -145,6 +142,9 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 		return b, failure.Wrap(failure.CodeUnconfirmed, "connector: backup", err).Because("not_received")
 	}
 	b.Received = &got
+	if got.File != res.File() || peer.IsValid() && got.Peer.Unmap() != peer {
+		return b, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("receipt_mismatch")
+	}
 	if v, ok := rec.Values["bytes"]; ok {
 		if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n != got.Bytes {
 			return b, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
@@ -156,6 +156,38 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	}
 	b.Text = text(data)
 	return b, nil
+}
+
+func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, error) {
+	info, _ := driver.ExportDetails(s.drv)
+	if info.FixedFile != "" {
+		if !peer.IsValid() || peer.IsUnspecified() || peer.IsMulticast() {
+			return nil, failure.New(failure.CodeInvalid, "connector: backup").Because("fixed_peer_required")
+		}
+		receiver, ok := s.rcv.(transfer.FixedReceiver)
+		if !ok {
+			return nil, failure.New(failure.CodeUnsupported, "connector: backup").Because("fixed_filename")
+		}
+		r, err := receiver.ReserveFile(info.FixedFile, peer)
+		if err != nil {
+			return nil, err
+		}
+		if r == nil || r.File() != info.FixedFile {
+			if r != nil {
+				r.Cancel()
+			}
+			return nil, failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
+		}
+		return r, nil
+	}
+	label := s.dev.Name
+	if label == "" {
+		label = s.t.Host()
+	}
+	if label == "" {
+		label = s.dev.ID
+	}
+	return s.rcv.Reserve(label, peer)
 }
 
 // text returns data as a configuration, or "" when it is not text.

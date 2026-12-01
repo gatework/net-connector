@@ -436,20 +436,11 @@ func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOpti
 
 // Export uploads the configuration from the device. HA and identity guards apply before any transfer.
 func (s *Session) Export(ctx context.Context, e driver.Export) (terminal.Receipt, error) {
-	if err := s.guardWrite("connector: export"); err != nil {
+	p, err := s.exportProcedure(e)
+	if err != nil {
 		return terminal.Receipt{}, err
 	}
-	ex, ok := driver.As[driver.Exporter](s.drv)
-	if !ok {
-		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: export")
-	}
-	p, err := ex.ExportProcedure(e)
-	if err != nil {
-		return terminal.Receipt{}, failure.Wrap(failure.CodeInvalid, "connector: export", err)
-	}
-	return s.opReceipt(ctx, OpExport, texts(p.Steps...), false, func(ctx context.Context) (terminal.Receipt, error) {
-		return s.t.Execute(ctx, p)
-	})
+	return s.runExport(ctx, p)
 }
 
 // CanCheckpoint reports whether the platform declares checkpoints.
@@ -466,6 +457,27 @@ func (s *Session) Checkpoint(ctx context.Context, name string) error {
 // Rollback restores the checkpoint name.
 func (s *Session) Rollback(ctx context.Context, name string) error {
 	return s.checkpoint(ctx, OpRollback, name, driver.Checkpointer.RollbackProcedure)
+}
+
+func (s *Session) exportProcedure(e driver.Export) (terminal.Procedure, error) {
+	if err := s.guardWrite("connector: export"); err != nil {
+		return terminal.Procedure{}, err
+	}
+	ex, ok := driver.As[driver.Exporter](s.drv)
+	if !ok {
+		return terminal.Procedure{}, failure.New(failure.CodeUnsupported, "connector: export")
+	}
+	p, err := ex.ExportProcedure(e)
+	if err != nil {
+		return terminal.Procedure{}, failure.Wrap(failure.CodeInvalid, "connector: export", err)
+	}
+	return p, nil
+}
+
+func (s *Session) runExport(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
+	return s.opReceipt(ctx, OpExport, texts(p.Steps...), false, func(ctx context.Context) (terminal.Receipt, error) {
+		return s.t.Execute(ctx, p)
+	})
 }
 
 func (s *Session) collect(ctx context.Context, commands []string, c *capture.Capture) error {

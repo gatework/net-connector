@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/gatework/expect"
@@ -251,8 +252,10 @@ type Session struct {
 	rcv   transfer.Receiver
 	// identity, when set, refuses changes: the device is not the one the
 	// inventory names.
-	identity error
-	release  func()
+	identity  error
+	release   func()
+	closeOnce sync.Once
+	closeErr  error
 	// pending is when a "commit confirmed" this session made rolls back.
 	pending time.Time
 	// fetch pulls a device file over the session's transport, when it
@@ -289,8 +292,13 @@ func (s *Session) Close() error { return s.CloseContext(context.Background()) }
 // CloseContext leaves configuration mode, logs out so the device frees its
 // line, and closes the stream. The logout is bounded by logoutTimeout even
 // when ctx is already done. A failed logout is logged, not returned: only
-// the stream's close error is.
+// the stream's close error is. Repeated calls return the first close result.
 func (s *Session) CloseContext(ctx context.Context) error {
+	s.closeOnce.Do(func() { s.closeErr = s.close(ctx) })
+	return s.closeErr
+}
+
+func (s *Session) close(ctx context.Context) error {
 	if s.release != nil {
 		defer s.release()
 	}

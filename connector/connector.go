@@ -440,7 +440,7 @@ func (s *Session) Export(ctx context.Context, e driver.Export) (terminal.Receipt
 	if err != nil {
 		return terminal.Receipt{}, err
 	}
-	return s.runExport(ctx, p)
+	return s.runExport(ctx, p, e.File)
 }
 
 // CanCheckpoint reports whether the platform declares checkpoints.
@@ -474,9 +474,13 @@ func (s *Session) exportProcedure(e driver.Export) (terminal.Procedure, error) {
 	return p, nil
 }
 
-func (s *Session) runExport(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
+func (s *Session) runExport(ctx context.Context, p terminal.Procedure, file string) (terminal.Receipt, error) {
 	return s.opReceipt(ctx, OpExport, texts(p.Steps...), false, func(ctx context.Context) (terminal.Receipt, error) {
-		return s.t.Execute(ctx, p)
+		rec, err := s.t.Execute(ctx, p)
+		if reported := rec.Values["file"]; err == nil && file != "" && reported != "" && reported != file {
+			return rec, failure.New(failure.CodeUnconfirmed, "connector: export").Because("destination_mismatch")
+		}
+		return rec, err
 	})
 }
 

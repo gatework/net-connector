@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
+	"math"
 	"net/netip"
-	"os"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/disk"
 )
 
 // Via is how a backup reaches the operator.
@@ -126,7 +129,7 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 			return Backup{}, err
 		}
 	}
-	rec, err := s.runExport(ctx, p)
+	rec, err := s.runExport(ctx, p, res.File())
 	b := Backup{Via: ViaTFTP, Device: &rec}
 	if err != nil {
 		return b, err
@@ -145,17 +148,33 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	if got.File != res.File() || peer.IsValid() && got.Peer.Unmap() != peer {
 		return b, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("receipt_mismatch")
 	}
-	if v, ok := rec.Values["bytes"]; ok {
-		if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n != got.Bytes {
-			return b, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
+	b.Text, err = readUpload(ctx, got, rec.Values)
+	return b, err
+}
+
+// readUpload checks the bytes delivered to the caller against both receipts.
+// Older receivers may omit the digest, in which case their length still applies.
+func readUpload(ctx context.Context, got transfer.Receipt, deviceValues map[string]string) (string, error) {
+	if got.Bytes < 0 {
+		return "", failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
+	}
+	if v, ok := deviceValues["bytes"]; ok {
+		if n, err := strconv.ParseInt(v, 10, 64); err != nil || n != got.Bytes {
+			return "", failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
 		}
 	}
-	data, err := os.ReadFile(got.Path)
-	if err != nil {
-		return b, failure.Wrap(failure.CodeStorage, "connector: backup", err)
+	// ReadFile probes one byte beyond the limit to detect a growing spool file.
+	data, sum, err := disk.ReadFile(ctx, got.Path, min(got.Bytes, math.MaxInt64-1))
+	if errors.Is(err, disk.ErrUnsafe) || err == nil && int64(len(data)) != got.Bytes {
+		return "", failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
 	}
-	b.Text = text(data)
-	return b, nil
+	if err != nil {
+		return "", failure.Wrap(failure.CodeStorage, "connector: backup", err)
+	}
+	if got.SHA256 != "" && !strings.EqualFold(got.SHA256, sum) {
+		return "", failure.New(failure.CodeUnconfirmed, "connector: backup").Because("digest_mismatch")
+	}
+	return text(data), nil
 }
 
 func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, error) {

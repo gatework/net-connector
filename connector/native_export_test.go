@@ -9,6 +9,7 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/secret"
@@ -61,23 +62,28 @@ func TestAdditionalNativeExports(t *testing.T) {
 		{"radware", ">> Main#", "", "test.cfg", "/cfg/ptcfg 192.0.2.9 -tftp", "Current config successfully transferred to 192.0.2.9:test.cfg"},
 	} {
 		t.Run(tt.platform, func(t *testing.T) {
-			for _, confirmed := range []bool{true, false} {
-				t.Run(map[bool]string{true: "confirmed", false: "prompt_only"}[confirmed], func(t *testing.T) {
+			type response struct{ name, output, reason string }
+			cases := []response{{"confirmed", tt.success, ""}, {"prompt_only", "", string(terminal.ReasonNoEvidence)}}
+			if wrong := strings.Replace(tt.success, tt.file, "other.cfg", 1); wrong != tt.success {
+				cases = append(cases, response{"wrong filename", wrong, "destination_mismatch"})
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
 					script := []step{send(tt.prompt)}
 					if tt.prepare != "" {
 						script = append(script, reply(tt.prepare+"\n", "\r\n"+tt.prompt))
 					}
 					output := ""
-					if confirmed {
-						output = tt.success + "\r\n"
+					if tc.output != "" {
+						output = tc.output + "\r\n"
 					}
 					script = append(script, reply(tt.command+"\n", "\r\n"+output+tt.prompt))
 					err := open(t, tt.platform, script, func(ctx context.Context, s *connector.Session) error {
 						_, e := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: tt.file})
 						return e
 					})
-					if confirmed && err != nil || !confirmed && code(err) != failure.CodeUnconfirmed {
-						t.Fatalf("%v", err)
+					if tc.reason == "" && err != nil || tc.reason != "" && (code(err) != failure.CodeUnconfirmed || failure.Reason(err) != tc.reason) {
+						t.Fatalf("export: %v, want %q", err, tc.reason)
 					}
 				})
 			}

@@ -33,6 +33,8 @@ type Classifier interface {
 }
 
 // ConfigReader reads the running configuration.
+// A multi-step reader can implement ConfigBodyStep(index int) bool to identify
+// the responses whose evidence depends on the whole guarded read.
 type ConfigReader interface {
 	// ConfigSteps returns the commands that read the configuration, in
 	// order. Most platforms need one; PAN-OS needs a guarded sequence.

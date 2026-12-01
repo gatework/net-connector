@@ -390,6 +390,15 @@ func (s *Session) ConfigCapture(ctx context.Context) (string, capture.Capture, e
 		text, err = s.config(ctx, cr, steps, &out)
 		return err
 	})
+	if err != nil {
+		body, scoped := cr.(interface{ ConfigBodyStep(index int) bool })
+		for i := range out.Outputs {
+			o := &out.Outputs[i]
+			if o.OK() && (!scoped || body.ConfigBodyStep(i)) {
+				o.Failure = failure.CodeIncomplete
+			}
+		}
+	}
 	return text, out, err
 }
 
@@ -520,10 +529,6 @@ func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []te
 	}
 	text, err := cr.CleanConfig(rs)
 	if err != nil {
-		// A single-response configuration is inseparable from its driver check.
-		if len(out.Outputs) == 1 && len(steps) == 1 {
-			out.Outputs[0].Failure = failure.CodeIncomplete
-		}
 		e := failure.Wrap(failure.CodeIncomplete, "connector: config", err)
 		if errors.Is(err, driver.ErrIncomplete) {
 			e = e.Because("config_truncated")

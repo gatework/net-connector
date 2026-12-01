@@ -8,6 +8,8 @@ import (
 	"github.com/gatework/net-connector/terminal"
 )
 
+const configBodyStep = 3
+
 // configSteps read the running configuration in set format. "show" in
 // configuration mode prints the candidate, so it is only the running
 // configuration when "show config diff" is empty before and after it.
@@ -26,9 +28,12 @@ func (PANOS) ConfigSteps() []terminal.Command {
 	for i, c := range configSteps {
 		out[i] = terminal.Command{Text: c}
 	}
-	out[3].Timeout = configTimeout
+	out[configBodyStep].Timeout = configTimeout
 	return out
 }
+
+// ConfigBodyStep identifies the candidate response guarded by the two diffs.
+func (PANOS) ConfigBodyStep(i int) bool { return i == configBodyStep }
 
 // ErrUncommitted reports a candidate configuration with uncommitted
 // changes: what "show" printed is not the running configuration.
@@ -45,7 +50,7 @@ func (PANOS) CleanConfig(rs []terminal.Response) (string, error) {
 			return "", ErrUncommitted
 		}
 	}
-	body := rs[3].Body
+	body := rs[configBodyStep].Body
 	for len(body) > 0 {
 		last := strings.TrimSpace(body[len(body)-1])
 		if last != "" && last != "[edit]" {

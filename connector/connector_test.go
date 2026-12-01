@@ -524,7 +524,12 @@ func TestPANOSConfigRead(t *testing.T) {
 func TestPANOSConfigRefusesUncommittedCandidate(t *testing.T) {
 	t.Parallel()
 	err := open(t, "palo_alto", panConfig("+ set rulebase security rules temp action allow", ""), func(ctx context.Context, s *connector.Session) error {
-		_, err := s.Config(ctx)
+		_, raw, err := s.ConfigCapture(ctx)
+		body, ok := raw.Output("show")
+		guard, checked := raw.Output("show config diff")
+		if !ok || body.Failure != failure.CodeIncomplete || !checked || !guard.OK() {
+			t.Fatal("candidate status must invalidate the body and preserve the guard reply")
+		}
 		return err
 	})
 	if code(err) != failure.CodeIncomplete {

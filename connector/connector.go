@@ -298,24 +298,6 @@ func (s *Session) CloseContext(ctx context.Context) error {
 	return s.closeErr
 }
 
-func (s *Session) close(ctx context.Context) error {
-	if s.release != nil {
-		defer s.release()
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
-	defer cancel()
-	s.tr.hooks.close(ctx, s)
-	op := Operation{Kind: OpLogout, Device: s.dev.Clone(), Platform: s.drv.Platform()}
-	start := s.now()
-	s.tr.op = OpLogout
-	err := s.t.Logout(ctx)
-	if err != nil {
-		s.log.DebugContext(ctx, "connector: logout", "device", s.dev.Label(), "code", string(failure.Primary(err)), "reason", failure.Reason(err))
-	}
-	s.tr.hooks.after(ctx, op, outcome(err, nil, s.now().Sub(start)))
-	return closeError(s.t.Close())
-}
-
 // Healthy reports whether the session is still synchronized with the
 // device; an unhealthy session refuses every operation and should be
 // closed.
@@ -465,6 +447,24 @@ func (s *Session) Checkpoint(ctx context.Context, name string) error {
 // Rollback restores the checkpoint name.
 func (s *Session) Rollback(ctx context.Context, name string) error {
 	return s.checkpoint(ctx, OpRollback, name, driver.Checkpointer.RollbackProcedure)
+}
+
+func (s *Session) close(ctx context.Context) error {
+	if s.release != nil {
+		defer s.release()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
+	defer cancel()
+	s.tr.hooks.close(ctx, s)
+	op := Operation{Kind: OpLogout, Device: s.dev.Clone(), Platform: s.drv.Platform()}
+	start := s.now()
+	s.tr.op = OpLogout
+	err := s.t.Logout(ctx)
+	if err != nil {
+		s.log.DebugContext(ctx, "connector: logout", "device", s.dev.Label(), "code", string(failure.Primary(err)), "reason", failure.Reason(err))
+	}
+	s.tr.hooks.after(ctx, op, outcome(err, nil, s.now().Sub(start)))
+	return closeError(s.t.Close())
 }
 
 func (s *Session) exportProcedure(e driver.Export) (terminal.Procedure, error) {

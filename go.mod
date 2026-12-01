@@ -12,6 +12,7 @@ require (
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/mattn/go-runewidth v0.0.31 // indirect
 	github.com/sirikothe/gotextfsm v1.2.0 // indirect
+	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
@@ -21,7 +22,7 @@ require (
 require (
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/gatework/expect v0.5.0
-	github.com/gatework/netops v0.12.1
+	github.com/gatework/netops v0.13.0-rc.4
 	github.com/gliderlabs/ssh v0.3.8
 	github.com/google/renameio/v2 v2.0.2
 	github.com/pin/tftp/v3 v3.2.0

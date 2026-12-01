@@ -529,6 +529,9 @@ func (s *Session) reply(ctx context.Context, r Reply) error {
 	case SecretEnable:
 		text = s.creds.Enable.Reveal()
 	case NoSecret:
+		if !r.Value.Empty() {
+			text = r.Value.Reveal()
+		}
 	}
 	if r.Raw {
 		_, err := s.x.Send(ctx, text)
@@ -607,6 +610,13 @@ func (s *Session) exchange(ctx context.Context, cmd Command) (Response, error) {
 	if cmd.Idle > 0 {
 		opts = append(opts, expect.WithIdleTimeout(cmd.Idle))
 	}
+	for _, rule := range rules {
+		if !rule.Reply.Value.Empty() {
+			if err := s.x.Redact(rule.Reply.Value.Reveal()); err != nil {
+				return Response{}, s.fail("terminal: redact", err)
+			}
+		}
+	}
 	if cmd.Sensitive {
 		if err := s.x.Redact(cmd.Text); err != nil {
 			return Response{}, s.fail("terminal: redact", err)
@@ -627,7 +637,13 @@ func (s *Session) exchange(ctx context.Context, cmd Command) (Response, error) {
 		s.broken = true
 		return Response{}, err
 	}
-	resp := s.response(cmd, r.Output, r.Match)
+	raw := r.Output
+	for _, rule := range rules {
+		if !rule.Reply.Value.Empty() {
+			raw = strings.ReplaceAll(raw, rule.Reply.Value.Reveal(), secret.Mask)
+		}
+	}
+	resp := s.response(cmd, raw, r.Match)
 	resp.Answered, resp.Duration = x.answered, s.o.Now().Sub(start)
 	return resp, nil
 }

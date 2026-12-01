@@ -470,7 +470,7 @@ func (s *Session) Rollback(ctx context.Context, name string) error {
 
 func (s *Session) collect(ctx context.Context, commands []string, c *capture.Capture) error {
 	for _, cmd := range commands {
-		start := s.now()
+		start, before := s.now(), s.Prompt()
 		var r terminal.Response
 		var err error
 		if !ReadOnly(s.drv, cmd) {
@@ -479,7 +479,7 @@ func (s *Session) collect(ctx context.Context, commands []string, c *capture.Cap
 		if err == nil {
 			r, err = s.t.Run(ctx, terminal.Command{Text: cmd})
 		}
-		o := capture.Output{Command: cmd, Raw: r.Raw, Prompt: r.Prompt, RecordedAt: s.now().UTC(), Duration: s.now().Sub(start)}
+		o := observedOutput(cmd, before, r, start, s.now())
 		if err != nil {
 			o.Failure = failure.Primary(err)
 			c.Outputs = append(c.Outputs, o)
@@ -499,13 +499,12 @@ func (s *Session) collect(ctx context.Context, commands []string, c *capture.Cap
 func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []terminal.Command, out *capture.Capture) (string, error) {
 	rs := make([]terminal.Response, 0, len(steps))
 	for _, step := range steps {
-		started := s.now()
+		started, before := s.now(), s.Prompt()
 		r, err := s.t.Run(ctx, step)
 		if err == nil && !r.OK() {
 			err = rejected("connector: config", r)
 		}
-		at := s.now().UTC()
-		o := capture.Output{Command: step.Text, Raw: r.Raw, Prompt: r.Prompt, RecordedAt: at, Duration: at.Sub(started)}
+		o := observedOutput(step.Text, before, r, started, s.now())
 		if err != nil {
 			o.Failure = failure.Primary(err)
 		}
@@ -521,6 +520,10 @@ func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []te
 	}
 	text, err := cr.CleanConfig(rs)
 	if err != nil {
+		// A single-response configuration is inseparable from its driver check.
+		if len(out.Outputs) == 1 && len(steps) == 1 {
+			out.Outputs[0].Failure = failure.CodeIncomplete
+		}
 		e := failure.Wrap(failure.CodeIncomplete, "connector: config", err)
 		if errors.Is(err, driver.ErrIncomplete) {
 			e = e.Because("config_truncated")
@@ -528,6 +531,14 @@ func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []te
 		return "", e
 	}
 	return text, nil
+}
+
+func observedOutput(command, before string, response terminal.Response, started, finished time.Time) capture.Output {
+	return capture.Output{
+		Command: command, Raw: response.Raw, Prompt: response.Prompt,
+		RecordedAt: finished.UTC(), Duration: finished.Sub(started),
+		RecordedPrompts: &capture.Prompts{Before: before, After: response.Prompt},
+	}
 }
 
 // guardWrite refuses a change before anything is sent: on an HA member

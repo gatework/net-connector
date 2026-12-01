@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gatework/expect"
+	"github.com/gatework/netops/failure"
 )
 
 // Mode is the CLI mode a prompt indicates. The well-known modes below
@@ -259,6 +260,31 @@ type compiled struct {
 func (g Grammar) Validate() error {
 	_, err := g.compile()
 	return err
+}
+
+// RecordedResponse classifies an already decoded command body using the same
+// rejection, warning and asynchronous message rules as a live response. A
+// remaining pager marker means the capture cannot establish completeness.
+func (g Grammar) RecordedResponse(cmd Command, body []string) (Response, error) {
+	if err := cmd.Validate(); err != nil {
+		return Response{}, err
+	}
+	c, err := g.compile()
+	if err != nil {
+		return Response{}, err
+	}
+	for _, pager := range g.Pager {
+		// A decoded marker occupies its own line. Configuration descriptions
+		// and banners can contain the same words.
+		re, err := regexp.Compile(`^[ \t]*(?:` + pager.Pattern + `)` + tail)
+		if err != nil {
+			return Response{}, err
+		}
+		if slices.ContainsFunc(body, re.MatchString) {
+			return Response{}, failure.New(failure.CodeIncomplete, "terminal: recorded pager")
+		}
+	}
+	return c.classifyBody(cmd, Response{Command: cmd.Text}, body), nil
 }
 
 func (g Grammar) compile() (*compiled, error) {

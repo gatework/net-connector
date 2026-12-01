@@ -563,7 +563,11 @@ func TestTruncatedConfig(t *testing.T) {
 		reply("show running-config\n", "show running-config\r\nBuilding configuration...\r\n\r\nCurrent configuration : 1200 bytes\r\n!\r\nhostname sw1\r\n!\r\ninterface Gi0/1\r\nsw1#"),
 	}
 	err := open(t, "cisco_ios", script, func(ctx context.Context, s *connector.Session) error {
-		_, err := s.Config(ctx)
+		_, raw, err := s.ConfigCapture(ctx)
+		if len(raw.Outputs) != 1 || raw.Outputs[0].Failure != failure.CodeIncomplete || raw.Outputs[0].Raw == "" ||
+			raw.Outputs[0].RecordedPrompts == nil || raw.Outputs[0].RecordedPrompts.After == "" {
+			t.Fatal("truncated configuration must retain its transcript and failure")
+		}
 		return err
 	})
 	if code(err) != failure.CodeIncomplete || failure.Reason(err) != "config_truncated" {

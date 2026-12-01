@@ -22,16 +22,16 @@ func TestDialerRetriesWithCurrentContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.dialer(open); !errors.Is(err, context.Canceled) {
+	if _, err := c.connection.dialer(open); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled read: %v", err)
 	}
-	if _, err := c.dialer(t.Context()); !errors.Is(err, os.ErrNotExist) {
+	if _, err := c.connection.dialer(t.Context()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing credentials: %v", err)
 	}
 	if err := os.WriteFile(profile.EnvFile, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.dialer(t.Context()); err != nil {
+	if _, err := c.connection.dialer(t.Context()); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 }

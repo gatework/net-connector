@@ -2,6 +2,7 @@ package terminal_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -171,6 +172,14 @@ func TestSensitiveCommandRecording(t *testing.T) {
 	r, err := s.Run(t.Context(), terminal.Command{Text: text, Sensitive: true})
 	if err != nil || r.Command != secret.Mask || r.Raw != "" || r.Text() != "accepted" {
 		t.Fatal("sensitive response lost its verdict or exposed its echo", err)
+	}
+	fixed, err := grammar().RecordedResponse(terminal.Command{Text: text, Sensitive: true}, r.Body)
+	if err != nil || fixed.Command != r.Command || fixed.Text() != r.Text() || fixed.Verdict != r.Verdict {
+		t.Fatal("recorded sensitive response differs from live", err)
+	}
+	encoded, err := json.Marshal(fixed)
+	if err != nil || strings.Contains(string(encoded), marker) {
+		t.Fatal("serialized response exposed its sensitive command", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)

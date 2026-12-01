@@ -660,7 +660,6 @@ func (s *Session) resync(ctx context.Context, err error) error {
 
 // response renders and classifies the output of cmd.
 func (s *Session) response(cmd Command, raw, prompt string) Response {
-	fail, _ := compileSigs(cmd.Fail) // validated by Command.Validate
 	text, enc := decode([]byte(raw))
 	lines := render(text)
 	full := strings.Join(lines, "\n")
@@ -672,18 +671,23 @@ func (s *Session) response(cmd Command, raw, prompt string) Response {
 		lines = lines[1:]
 	}
 	resp := Response{Command: cmd.Text, Raw: full, Prompt: s.prompt, Mode: s.mode, Encoding: enc}
+	return s.c.classifyBody(cmd, resp, lines)
+}
+
+func (c *compiled) classifyBody(cmd Command, resp Response, lines []string) Response {
 	if cmd.Sensitive {
 		resp.Command, resp.Raw = secret.Mask, ""
 	}
+	fail, _ := compileSigs(cmd.Fail) // validated by Command.Validate
 	for _, l := range lines {
-		if anyMatch(s.c.async, l) {
+		if anyMatch(c.async, l) {
 			resp.Notices = append(resp.Notices, Issue{Reason: ReasonAsync, Line: len(resp.Body) + 1})
 			continue
 		}
 		resp.Body = append(resp.Body, l)
-		if sg, ok := matchAny(l, s.c.errors, fail); ok {
+		if sg, ok := matchAny(l, c.errors, fail); ok {
 			resp.Issues = append(resp.Issues, Issue{Reason: sg.Reason, Line: len(resp.Body)})
-		} else if sg, ok := match(s.c.warnings, l); ok {
+		} else if sg, ok := match(c.warnings, l); ok {
 			resp.Notices = append(resp.Notices, Issue{Reason: sg.Reason, Line: len(resp.Body)})
 		}
 	}

@@ -25,6 +25,7 @@ declared:
   - ./vendors/topsec
   - ./vendors/internal/family
   - ./connector
+  - ./bootstrap
   - ./connectortest
 
 rules:

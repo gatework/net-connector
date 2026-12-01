@@ -371,18 +371,26 @@ func (s *Session) Write(ctx context.Context, cmd change.Command) error {
 
 // Config reads and cleans the running configuration.
 func (s *Session) Config(ctx context.Context) (string, error) {
+	text, _, err := s.ConfigCapture(ctx)
+	return text, err
+}
+
+// ConfigCapture returns the driver-verified configuration and the underlying
+// command responses in execution order, including partial reads on failure.
+func (s *Session) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
 	cr, ok := driver.As[driver.ConfigReader](s.drv)
 	if !ok {
-		return "", failure.New(failure.CodeUnsupported, "connector: config")
+		return "", capture.Capture{}, failure.New(failure.CodeUnsupported, "connector: config")
 	}
 	steps := cr.ConfigSteps()
+	out := capture.Capture{Host: s.dev.Mgmt, Prompt: s.Prompt()}
 	var text string
 	err := s.op(ctx, OpConfig, texts(steps...), false, func(ctx context.Context) error {
 		var err error
-		text, err = s.config(ctx, cr, steps)
+		text, err = s.config(ctx, cr, steps, &out)
 		return err
 	})
-	return text, err
+	return text, out, err
 }
 
 // Save persists the running configuration and requires the platform's
@@ -488,13 +496,20 @@ func (s *Session) collect(ctx context.Context, commands []string, c *capture.Cap
 	return nil
 }
 
-func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []terminal.Command) (string, error) {
+func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []terminal.Command, out *capture.Capture) (string, error) {
 	rs := make([]terminal.Response, 0, len(steps))
 	for _, step := range steps {
+		started := s.now()
 		r, err := s.t.Run(ctx, step)
 		if err == nil && !r.OK() {
 			err = rejected("connector: config", r)
 		}
+		at := s.now().UTC()
+		o := capture.Output{Command: step.Text, Raw: r.Raw, Prompt: r.Prompt, RecordedAt: at, Duration: at.Sub(started)}
+		if err != nil {
+			o.Failure = failure.Primary(err)
+		}
+		out.Outputs = append(out.Outputs, o)
 		if err != nil {
 			if s.t.Configuring() {
 				// Never leave a read inside configuration mode.

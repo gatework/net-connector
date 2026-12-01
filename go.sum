@@ -11,8 +11,8 @@ github.com/clipperhouse/uax29/v2 v2.7.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJ
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/gatework/expect v0.5.0 h1:I7HyomQhXwG9Dk+Yzq9swFWxdGLFM8VVUQB9PU10Xeo=
 github.com/gatework/expect v0.5.0/go.mod h1:bmoo81yNGuZ5ttlywLx5xUad51hdCRG9RO9Jc1Q7LDU=
-github.com/gatework/netops v0.14.0 h1:P69suLCVz9YB9aks+AJMluVnDME7aaZdUK3UBf28qq4=
-github.com/gatework/netops v0.14.0/go.mod h1:0O8/89ySNgjV2wr31YFnxSHwqjZzy1RX5pjMxXunvZw=
+github.com/gatework/netops v0.15.1-0.20261201134447-80725ff5475c h1:fUyxNwNiAXFV3WJgDv4aX1grTslyzG2Y39YSlLqcQWg=
+github.com/gatework/netops v0.15.1-0.20261201134447-80725ff5475c/go.mod h1:0O8/89ySNgjV2wr31YFnxSHwqjZzy1RX5pjMxXunvZw=
 github.com/gliderlabs/ssh v0.3.8 h1:a4YXD1V7xMF9g5nTkdfnja3Sxy1PVDCj1Zg4Wb8vY6c=
 github.com/gliderlabs/ssh v0.3.8/go.mod h1:xYoytBv1sV0aL3CavoDuJIQNURXkkfPA/wxQ1pL1fAU=
 github.com/gobwas/glob v1.1.0 h1:CS8tIr7+5fu50N+tKsQy3osOU5jmhjHv0/ildcKAn2Q=

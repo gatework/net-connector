@@ -3,6 +3,7 @@ package terminal_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/gatework/expect"
 	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
@@ -293,11 +295,21 @@ func TestWriteDeadlineRetiresSession(t *testing.T) {
 	if err := s.Login(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []failure.Code{failure.CodeTimeout, failure.CodeClosed} {
-		_, err := s.Run(t.Context(), terminal.Command{Text: "show clock"})
-		if code(err) != want {
-			t.Fatalf("command error = %v, want %v", err, want)
-		}
+	cmd := terminal.Command{Text: "show clock"}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r, err := s.Run(ctx, cmd)
+	if !errors.Is(err, context.Canceled) || !r.Started.IsZero() || !s.Healthy() {
+		t.Fatalf("pre-write cancellation: %+v, %v", r, err)
+	}
+	r, err = s.Run(t.Context(), cmd)
+	we, ok := errors.AsType[*expect.WriteError](err)
+	if code(err) != failure.CodeTimeout || !errors.Is(err, os.ErrDeadlineExceeded) || !ok || we.Written != 0 ||
+		r.Verdict != terminal.Unanswered || r.Written != 0 || r.Sent || r.Started.IsZero() {
+		t.Fatalf("admitted write: %+v, %v", r, err)
+	}
+	if _, err := s.Run(t.Context(), cmd); code(err) != failure.CodeClosed {
+		t.Fatalf("retired session: %v", err)
 	}
 }
 
@@ -622,7 +634,7 @@ func TestRunOutputLimit(t *testing.T) {
 	if err := s.Login(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Run(t.Context(), terminal.Command{Text: "show run"}); code(err) != failure.CodeLimit {
+	if _, err := s.Run(t.Context(), terminal.Command{Text: "show run"}); code(err) != failure.CodeLimit || !errors.Is(err, expect.ErrOutputLimit) {
 		t.Fatalf("got %v, want CodeLimit", err)
 	}
 	r, err := s.Run(t.Context(), terminal.Command{Text: "show clock"})

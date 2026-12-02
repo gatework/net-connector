@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/netops/failure"
 )
@@ -37,6 +38,12 @@ type Receipt struct {
 	Evidence  Reason            `json:"evidence"`
 	Values    map[string]string `json:"values,omitempty"`
 	Responses []Response        `json:"responses"`
+	// SentAt and AcknowledgedAt bound the local observation of Evidence.
+	// For a cross-step signature the interval starts with the first step.
+	SentAt         time.Time `json:"sent_at,omitzero"`
+	AcknowledgedAt time.Time `json:"acknowledged_at,omitzero"`
+	// Deadline is the conservative rollback deadline for a confirmed commit.
+	Deadline time.Time `json:"deadline,omitzero"`
 }
 
 // Validate checks every step and signature before a procedure sends anything.
@@ -100,9 +107,10 @@ func (e StepEvidence) compile() (StepEvidence, error) {
 }
 
 // Execute runs the steps in order and returns a receipt only on affirmative evidence.
-// The responses completed before a failure remain available to the caller.
-func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
-	p, err := p.compile()
+// A later cleanup failure preserves the affirmative receipt. An unanswered
+// command is included only if its own write entered the transport.
+func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err error) {
+	p, err = p.compile()
 	if err != nil {
 		return Receipt{}, failure.Wrap(failure.CodeInvalid, "terminal: procedure", err)
 	}
@@ -111,7 +119,7 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 		return Receipt{}, err
 	}
 	defer release()
-	rec := Receipt{Procedure: p.Name}
+	rec.Procedure = p.Name
 	var all strings.Builder
 	hasLines := false
 	var evidence Reason
@@ -120,15 +128,24 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 	if err != nil {
 		return rec, err
 	}
+	lastRequired := p.lastRequiredStep()
+	defer func() {
+		if rec.Evidence != "" {
+			rec.Values = maps.Clone(caps.values)
+			maps.Copy(rec.Values, values)
+		}
+	}()
 	for i, cmd := range p.Steps {
 		if cmd.Text, err = caps.expand(cmd.Text); err != nil {
 			return rec, failure.Wrap(failure.CodeInvalid, "terminal: "+p.Name, err)
 		}
 		r, err := s.runInMode(ctx, cmd)
+		if err == nil || r.Verdict == Unanswered {
+			rec.Responses = append(rec.Responses, r)
+		}
 		if err != nil {
 			return rec, err
 		}
-		rec.Responses = append(rec.Responses, r)
 		// Preserve the public cross-step contract, including empty body lines.
 		// Procedures with only step evidence never build or rescan a transcript.
 		if len(p.Success)+len(p.Failure) > 0 {
@@ -137,18 +154,13 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 				return rec, failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(sig.Reason))
 			}
 		}
-		step := p.Evidence[i]
-		if err := p.checkResponse(step, r); err != nil {
+		reason, captured, err := p.checkStep(i, r, caps)
+		if err != nil {
 			return rec, err
 		}
-		if len(cmd.Capture) > 0 && !caps.take(cmd.Capture, r.Text()) {
-			return rec, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoCapture))
-		}
-		if len(step.Success) > 0 {
-			evidence, values = findEvidence(step.Success, r.Text())
-			if evidence == "" {
-				return rec, p.unconfirmed()
-			}
+		if i == lastRequired {
+			rec.Evidence, rec.SentAt, rec.AcknowledgedAt = reason, r.Started, r.Started.Add(r.Duration)
+			values = captured
 		}
 	}
 	if len(p.Success) > 0 {
@@ -156,10 +168,42 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
 		if evidence == "" {
 			return rec, p.unconfirmed()
 		}
+		last := rec.Responses[len(rec.Responses)-1]
+		rec.Evidence, rec.SentAt, rec.AcknowledgedAt = evidence, rec.Responses[0].Started, last.Started.Add(last.Duration)
 	}
-	rec.Evidence, rec.Values = evidence, maps.Clone(caps.values)
-	maps.Copy(rec.Values, values)
 	return rec, nil
+}
+
+// Cross-step success requires the complete transcript. Otherwise the
+// last step with a required success signature establishes the proof.
+func (p Procedure) lastRequiredStep() int {
+	last := -1
+	if len(p.Success) == 0 {
+		for i, step := range p.Evidence {
+			if len(step.Success) > 0 {
+				last = max(last, i)
+			}
+		}
+	}
+	return last
+}
+
+func (p Procedure) checkStep(i int, r Response, caps *captures) (Reason, map[string]string, error) {
+	step := p.Evidence[i]
+	if err := p.checkResponse(step, r); err != nil {
+		return "", nil, err
+	}
+	if sigs := p.Steps[i].Capture; len(sigs) > 0 && !caps.take(sigs, r.Text()) {
+		return "", nil, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoCapture))
+	}
+	if len(step.Success) == 0 {
+		return "", nil, nil
+	}
+	reason, values := findEvidence(step.Success, r.Text())
+	if reason == "" {
+		return "", nil, p.unconfirmed()
+	}
+	return reason, values, nil
 }
 
 func (p Procedure) checkResponse(step StepEvidence, r Response) error {

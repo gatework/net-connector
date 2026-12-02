@@ -57,6 +57,7 @@ type Options struct {
 // Event describes one finished command for metrics and audit. It carries
 // no device output; a sensitive command is masked.
 type Event struct {
+	WriteReceipt
 	Command  string        `json:"command"`
 	Mode     Mode          `json:"mode"`
 	Verdict  Verdict       `json:"verdict"`
@@ -571,16 +572,16 @@ func (s *Session) run(ctx context.Context, cmd Command) (Response, error) {
 			return Response{}, err
 		}
 	}
-	start := s.o.Now()
 	r, err := s.exchange(ctx, cmd)
-	if s.o.Observe != nil {
-		ev := Event{Command: maskIf(cmd), Mode: s.mode, Verdict: r.Verdict, Reason: r.Reason(), Answered: r.Answered, Bytes: len(r.Raw), Duration: s.o.Now().Sub(start)}
-		if err != nil {
-			ev.Failure = failure.Primary(err)
-		}
-		s.o.Observe(ev)
-	}
+	s.observeCommand(r, err)
 	return r, err
+}
+
+func (s *Session) observeCommand(r Response, err error) {
+	if s.o.Observe != nil && r.Command != "" {
+		s.o.Observe(Event{WriteReceipt: r.WriteReceipt, Command: r.Command, Mode: s.mode, Verdict: r.Verdict,
+			Reason: r.Reason(), Answered: r.Answered, Bytes: len(r.Raw), Duration: r.Duration, Failure: failure.Primary(err)})
+	}
 }
 
 // maskIf returns the command text, masked when sensitive.
@@ -596,7 +597,6 @@ func (s *Session) exchange(ctx context.Context, cmd Command) (Response, error) {
 	if err != nil {
 		return Response{}, failure.Wrap(failure.CodeInvalid, "terminal: command", err)
 	}
-	start := s.o.Now()
 	x := &exchange{s: s, cmd: cmd, counts: map[string]int{}}
 	cases := s.promptCases()
 	n := len(cases)
@@ -607,29 +607,55 @@ func (s *Session) exchange(ctx context.Context, cmd Command) (Response, error) {
 	if cmd.Idle > 0 {
 		opts = append(opts, expect.WithIdleTimeout(cmd.Idle))
 	}
-	if cmd.Sensitive {
-		if err := s.x.Redact(cmd.Text); err != nil {
-			return Response{}, s.fail("terminal: redact", err)
-		}
-	}
-	if _, err := s.x.SendLine(ctx, cmd.Text); err != nil {
-		return Response{}, s.fail("terminal: send", err)
-	}
-	r, err := s.x.Expect(ctx, cases, opts...)
+	r, pending, err := s.sendAndWait(ctx, cmd, cases, opts...)
 	if err != nil {
-		return Response{}, s.failed(ctx, err)
+		return pending, err
 	}
 	if r.CaseIndex >= n {
 		s.broken = true
-		return Response{}, failure.New(failure.CodeProtocol, "terminal: command")
+		return pending, pending.unanswered(failure.New(failure.CodeProtocol, "terminal: command"))
 	}
 	if err := s.arrive(r); err != nil {
 		s.broken = true
-		return Response{}, err
+		return pending, pending.unanswered(err)
 	}
 	resp := s.response(cmd, r.Output, r.Match)
-	resp.Answered, resp.Duration = x.answered, s.o.Now().Sub(start)
+	resp.WriteReceipt = pending.WriteReceipt
+	resp.Answered, resp.Duration = x.answered, pending.Duration
 	return resp, nil
+}
+
+// The terminal owns the receive lease for the operation. Keep the initial
+// write separate from writes made by response handlers during the wait.
+func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.Case, opts ...expect.MatchOption) (expect.Result, Response, error) {
+	if cmd.Sensitive {
+		if err := s.x.Redact(cmd.Text); err != nil {
+			return expect.Result{}, Response{}, s.fail("terminal: redact", err)
+		}
+	}
+	start := s.o.Now()
+	n, err := s.x.SendLine(ctx, cmd.Text)
+	pending := Response{Command: maskIf(cmd), Verdict: Unanswered, WriteReceipt: WriteReceipt{Started: start.UTC(), Written: n, Sent: err == nil}}
+	if err != nil {
+		if _, admitted := errors.AsType[*expect.WriteError](err); !admitted {
+			if ctx.Err() != nil && s.x.Err() == nil {
+				return expect.Result{}, Response{}, classify("terminal: send", err)
+			}
+			return expect.Result{}, Response{}, s.fail("terminal: send", err)
+		}
+		pending.Duration = s.o.Now().Sub(start)
+		return expect.Result{}, pending, pending.unanswered(s.fail("terminal: send", err))
+	}
+	r, err := s.x.Expect(ctx, cases, opts...)
+	pending.Duration = s.o.Now().Sub(start)
+	if err != nil {
+		err = pending.unanswered(s.failed(ctx, err))
+	}
+	return r, pending, err
+}
+
+func (r Response) unanswered(err error) error {
+	return &CommandError{WriteReceipt: r.WriteReceipt, Cause: err}
 }
 
 // abort cancels a pending question or output and waits briefly for the
@@ -740,7 +766,7 @@ func (s *Session) failed(ctx context.Context, err error) error {
 		return s.resync(ctx, failure.Wrap(failure.CodeInteraction, "terminal: command", err).Because(string(ReasonStalled)))
 	}
 	if errors.Is(err, expect.ErrOutputLimit) {
-		return s.resync(ctx, failure.New(failure.CodeLimit, "terminal: response"))
+		return s.resync(ctx, failure.Wrap(failure.CodeLimit, "terminal: response", err))
 	}
 	if code := failure.Primary(err); code == failure.CodeInteraction || code == failure.CodeLimit {
 		return s.resync(ctx, classify("terminal: command", err))
@@ -792,7 +818,9 @@ func (x *exchange) cases(rules []Rule) []expect.Case {
 			return stop(failure.CodeInteraction, ReasonUnanswered)
 		}})
 	}
-	return append(cases, expect.Case{Pattern: expect.EOF(), Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
-		return stop(failure.CodeClosed, "")
-	}})
+	return append(cases, expect.Case{Pattern: expect.EOF(), Handler: peerEOF})
+}
+
+func peerEOF(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+	return expect.Return, io.EOF
 }

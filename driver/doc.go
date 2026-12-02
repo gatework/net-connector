@@ -9,7 +9,7 @@
 //	ConfigReader    reads the running configuration
 //	Saver           persists the running configuration
 //	Committer       commits a candidate configuration (Junos, PAN-OS)
-//	CommitConfirmer confirms a pending commit after verification (Junos)
+//	Confirmer       confirms a pending commit after verification (Junos)
 //	Checkpointer    takes and restores configuration checkpoints
 //	Exporter        uploads the configuration to a TFTP/SCP server
 //	LoginInspector  reads state such as an HA role from the login banner

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +131,73 @@ func TestPerDevice(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type closeFaultDialer struct {
+	transport.Dialer
+	cause error
+}
+
+func (d closeFaultDialer) Dial(ctx context.Context, target transport.Target, auth transport.Auth, window transport.Window) (io.ReadWriteCloser, error) {
+	stream, err := d.Dialer.Dial(ctx, target, auth, window)
+	if err != nil {
+		return nil, err
+	}
+	return closeFaultStream{stream, d.cause}, nil
+}
+
+type closeFaultStream struct {
+	io.ReadWriteCloser
+	cause error
+}
+
+func (s closeFaultStream) Close() error { return errors.Join(s.ReadWriteCloser.Close(), s.cause) }
+
+func TestOpenCallbackCloseReleasesOnlyItsSlot(t *testing.T) {
+	t.Parallel()
+	script := append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))
+	closeFault := errors.New("stream close failed")
+	o := options(t, closeFaultDialer{connectortest.NewDialer(t, script, script), closeFault})
+	var closes atomic.Int32
+	o.Hooks = []connector.Hooks{{OnClose: func(context.Context, *connector.Session) { closes.Add(1) }}}
+	o.PerDevice = 1
+	d, err := connector.NewDialer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first, second *connector.Session
+	var innerClose error
+	dv := dev("h3c")
+	opFault := errors.New("operation failed")
+	opErr, closeErr := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
+		first = s
+		innerClose = s.CloseContext(ctx)
+		second, err = d.Dial(ctx, dv)
+		if err != nil {
+			return err
+		}
+		return opFault
+	})
+	if !errors.Is(opErr, opFault) || !errors.Is(closeErr, closeFault) || !errors.Is(closeErr, innerClose) || closes.Load() != 1 {
+		t.Fatalf("operation=%v inner=%v outer=%v close hooks=%d", opErr, innerClose, closeErr, closes.Load())
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if err := first.Close(); !errors.Is(err, innerClose) {
+				t.Errorf("repeat close = %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.Dial(ctx, dv); code(err) != failure.CodeBusy || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second session lost its slot: %v", err)
+	}
+	if err := second.Close(); !errors.Is(err, closeFault) || closes.Load() != 2 {
+		t.Fatalf("second close=%v hooks=%d", err, closes.Load())
 	}
 }
 

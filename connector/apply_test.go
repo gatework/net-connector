@@ -2,16 +2,22 @@ package connector_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gatework/expect"
 	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
+	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
@@ -103,6 +109,117 @@ func TestApplyRollbackNeedsCheckpoint(t *testing.T) {
 	})
 	if code(err) != failure.CodeUnsupported || failure.Reason(err) != "rollback_needs_checkpoint" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestApplyRefusesUnsupportedProtectionBeforeWrite(t *testing.T) {
+	t.Parallel()
+	const panPrompt = "\r\nadmin@fw(active)> "
+	panLogin := []step{send(panPrompt), reply("set cli pager off\n", panPrompt)}
+	for _, tt := range []struct {
+		name, platform, reason string
+		login                  []step
+		set                    connector.ConfigSet
+	}{
+		{"H3C confirmed commit", "h3c", "commit_options", h3cLogin, connector.ConfigSet{Commit: driver.CommitOptions{Confirm: 5}}},
+		{"PAN-OS confirmed commit", "palo_alto", "confirmed_commit", panLogin, connector.ConfigSet{Commit: driver.CommitOptions{Confirm: 5}}},
+		{"PAN-OS checkpoint", "palo_alto", "candidate_checkpoint", panLogin, connector.ConfigSet{Checkpoint: "before"}},
+		{"PAN-OS rollback", "palo_alto", "rollback_needs_checkpoint", panLogin, connector.ConfigSet{Checkpoint: "before", OnError: connector.RollbackOnError}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// The peer accepts only preparation and logout.
+			err := open(t, tt.platform, slices.Clone(tt.login), func(ctx context.Context, s *connector.Session) error {
+				set := tt.set
+				set.Lines = change.Commands("set example")
+				rep, err := s.Apply(ctx, set)
+				if len(rep.Lines) != 0 || rep.Saved || rep.Commit != nil || !s.Healthy() {
+					t.Fatalf("refused apply = %+v", rep)
+				}
+				return err
+			})
+			if code(err) != failure.CodeUnsupported || failure.Reason(err) != tt.reason {
+				t.Fatalf("refusal = %v", err)
+			}
+		})
+	}
+}
+
+func TestApplyUnansweredLine(t *testing.T) {
+	t.Parallel()
+	const sensitive = "description private-value"
+	for _, tt := range []struct {
+		name string
+		last step
+		code failure.Code
+	}{
+		{"partial disconnect", connectortest.Hangup(sensitive[:4]), failure.CodeClosed},
+		{"complete disconnect", connectortest.Hangup(sensitive + "\n"), failure.CodeClosed},
+		{"complete timeout", reply(sensitive+"\n", ""), failure.CodeTimeout},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			script := append(slices.Clone(h3cLogin),
+				reply("system-view\n", "[core-1]"), reply("vlan 8\n", "[core-1]"), tt.last)
+			opErr, closeErr := dialer(t, script).Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+				if tt.code == failure.CodeTimeout {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 400*time.Millisecond)
+					defer cancel()
+				}
+				rep, err := s.Apply(ctx, connector.ConfigSet{Lines: []change.Command{
+					{Text: "vlan 8"}, {Text: sensitive, Sensitive: true}, {Text: "never sent"},
+				}, Save: true})
+				if len(rep.Lines) != 2 || rep.Rejected != 0 || rep.Saved {
+					t.Fatalf("apply = %+v", rep)
+				}
+				first, last := rep.Lines[0], rep.Lines[1]
+				if first.Line != 1 || first.Verdict != terminal.Accepted || !first.Sent || first.Written != len("vlan 8\n") {
+					t.Errorf("acknowledged line = %+v", first)
+				}
+				if last.Line != 2 || last.Verdict != terminal.Unanswered || last.Command != secret.Mask || last.Failure != tt.code ||
+					last.Written != len(tt.last.Want) || last.Sent != (last.Written == len(sensitive+"\n")) {
+					t.Fatalf("unanswered line = %+v", last)
+				}
+				ce, ok := errors.AsType[*terminal.CommandError](err)
+				if !ok || ce.WriteReceipt != last.WriteReceipt {
+					t.Fatalf("error receipt = %v", err)
+				}
+				we, writeFailed := errors.AsType[*expect.WriteError](err)
+				if writeFailed == last.Sent || (writeFailed && we.Written != last.Written) {
+					t.Errorf("write error = %v", we)
+				}
+				if tt.code == failure.CodeTimeout && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("lost deadline: %v", err)
+				}
+				if tt.code == failure.CodeClosed && last.Sent && !errors.Is(err, io.EOF) {
+					t.Errorf("lost disconnect: %v", err)
+				}
+				data, marshalErr := json.Marshal(rep)
+				if marshalErr != nil || strings.Contains(string(data)+err.Error(), "private-value") {
+					t.Fatal("could not produce a redacted receipt")
+				}
+				return err
+			})
+			if code(opErr) != tt.code || closeErr != nil {
+				t.Fatalf("operation %v; close %v", opErr, closeErr)
+			}
+		})
+	}
+}
+
+func TestApplyModeFailureDoesNotCountBodyLine(t *testing.T) {
+	t.Parallel()
+	script := append(slices.Clone(h3cLogin), connectortest.Hangup("system-view\n"))
+	opErr, closeErr := dialer(t, script).Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+		rep, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("vlan 8")})
+		if len(rep.Lines) != 0 || rep.Saved {
+			t.Errorf("unattempted body = %+v", rep)
+		}
+		return err
+	})
+	if code(opErr) != failure.CodeClosed || closeErr != nil {
+		t.Fatal(opErr, closeErr)
 	}
 }
 

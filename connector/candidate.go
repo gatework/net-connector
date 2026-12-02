@@ -82,10 +82,10 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) ([]LineRe
 		for i, cmd := range cmds {
 			cmd.Sensitive = lines[i].Sensitive
 			r, err := c.s.t.Run(ctx, cmd)
+			out = appendLine(out, i, display[i], r, err)
 			if err != nil {
 				return err
 			}
-			out = append(out, LineResult{Command: display[i], Verdict: r.Verdict, Reason: r.Reason()})
 			if !r.OK() {
 				return rejectedBecause(r.Reason())
 			}
@@ -99,9 +99,13 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) ([]LineRe
 // Commit checks and commits the candidate and ends it. With o.Confirm the
 // device rolls back after that many minutes unless Session.ConfirmCommit
 // confirms; verify the device (for example over a new session) first.
-// A failed commit leaves the device's candidate discarded.
+// If cleanup fails after the commit was acknowledged, the result retains
+// the device evidence and any rollback deadline.
 func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (Commit, error) {
 	if err := c.open("connector: candidate commit"); err != nil {
+		return Commit{}, err
+	}
+	if err := c.s.checkCommitOptions(o); err != nil {
 		return Commit{}, err
 	}
 	p, err := c.drv.CommitCandidate(o)
@@ -110,14 +114,11 @@ func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (Commit,
 	}
 	c.done = true
 	rec, err := c.s.opReceipt(ctx, OpCandidateCommit, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
-		return c.s.t.Execute(ctx, p)
+		return c.s.executeCommit(ctx, p, o)
 	})
+	out := Commit{Receipt: rec, Deadline: rec.Deadline}
 	if err != nil {
-		return Commit{Receipt: rec}, c.s.leave(ctx, err)
-	}
-	out := Commit{Receipt: rec}
-	if o.Confirm > 0 {
-		out.Deadline = c.s.pend(rec, o.Confirm)
+		return out, c.s.leave(ctx, err)
 	}
 	return out, nil
 }
@@ -158,10 +159,12 @@ func (s *Session) ConfirmCommit(ctx context.Context) (terminal.Receipt, error) {
 	rec, err := s.opReceipt(ctx, OpConfirm, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
 		return s.t.Execute(ctx, p)
 	})
+	if err == nil || rec.Evidence == "commit_ok" {
+		s.pending = time.Time{}
+	}
 	if err != nil {
 		return rec, s.leave(ctx, err)
 	}
-	s.pending = time.Time{}
 	return rec, nil
 }
 
@@ -169,14 +172,30 @@ func (s *Session) ConfirmCommit(ctx context.Context) (terminal.Receipt, error) {
 // confirmed.
 func (s *Session) PendingCommit() (time.Time, bool) { return s.pending, !s.pending.IsZero() }
 
-// pend records a commit that waits for confirmation and returns its
-// deadline, from the minutes the device reported.
-func (s *Session) pend(rec terminal.Receipt, minutes int) time.Time {
-	if v, err := strconv.Atoi(rec.Values["minutes"]); err == nil && v > 0 {
-		minutes = v
+func (s *Session) checkCommitOptions(o driver.CommitOptions) error {
+	if o.Confirm < 0 {
+		return failure.New(failure.CodeInvalid, "connector: commit").Because("confirm_minutes")
 	}
-	s.pending = s.now().Add(time.Duration(minutes) * time.Minute)
-	return s.pending
+	if _, ok := driver.As[driver.Confirmer](s.drv); o.Confirm > 0 && !ok {
+		return failure.New(failure.CodeUnsupported, "connector: commit").Because("confirmed_commit")
+	}
+	return nil
+}
+
+func (s *Session) executeCommit(ctx context.Context, p terminal.Procedure, o driver.CommitOptions) (terminal.Receipt, error) {
+	rec, err := s.t.Execute(ctx, p)
+	if o.Confirm > 0 && err == nil && rec.Evidence != "commit_pending" {
+		return rec, failure.New(failure.CodeUnconfirmed, "connector: commit").Because("confirmed_commit")
+	}
+	if o.Confirm > 0 && rec.Evidence == "commit_pending" {
+		minutes, parseErr := strconv.Atoi(rec.Values["minutes"])
+		if parseErr != nil || minutes <= 0 || minutes > int((1<<63-1)/time.Minute) {
+			return rec, errors.Join(err, failure.New(failure.CodeUnconfirmed, "connector: commit").Because("confirm_minutes"))
+		}
+		rec.Deadline = rec.SentAt.Add(time.Duration(minutes) * time.Minute)
+		s.pending = rec.Deadline
+	}
+	return rec, err
 }
 
 // leave returns to a non-configuration mode after a failed candidate

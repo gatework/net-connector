@@ -3,13 +3,16 @@ package connector_test
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 )
 
@@ -97,6 +100,101 @@ func TestCandidateLoadCommit(t *testing.T) {
 		if !contains(j.get(), want) {
 			t.Errorf("missing %s in %v", want, j.get())
 		}
+	}
+}
+
+func TestJunosCommitEvidenceAtDisconnect(t *testing.T) {
+	t.Parallel()
+	const line = "set system host-name mx1"
+	for _, tt := range []struct {
+		name     string
+		staged   bool
+		accepted bool
+	}{
+		{"apply disconnected during exit", false, true},
+		{"candidate disconnected during exit", true, true},
+		{"commit check alone", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			load := reply(line+"\n", junosConfig)
+			checkPending := reply("run show system commit\n", junosCurrent+junosConfig)
+			script := junos(configureExclusive)
+			if tt.staged {
+				script = append(script, load, checkPending)
+			} else {
+				script = append(script, checkPending, load)
+			}
+			script = append(script, commitCheck)
+			if tt.accepted {
+				ack := reply(commitConfirmed5.Want, strings.ReplaceAll(commitConfirmed5.Send, "5 minutes", "3 minutes"))
+				script = append(script, ack, connectortest.Hangup("exit configuration-mode\n"))
+			} else {
+				script = append(script, connectortest.Hangup(commitConfirmed5.Want))
+			}
+			sentAt := time.Date(2026, 12, 2, 1, 2, 3, 0, time.UTC)
+			now := sentAt.Add(-time.Hour)
+			o := options(t, connectortest.NewDialer(t, script))
+			o.Now = func() time.Time { return now }
+			o.Hooks = []connector.Hooks{{BeforeCommand: func(_ context.Context, _ device.Device, cmd connector.CommandInfo) error {
+				switch cmd.Text {
+				case "commit confirmed 5":
+					now = sentAt
+				case "exit configuration-mode":
+					now = sentAt.Add(2 * time.Minute)
+				}
+				return nil
+			}}}
+			d, err := connector.NewDialer(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opErr, closeErr := d.Open(t.Context(), dev("juniper"), func(ctx context.Context, s *connector.Session) error {
+				opts := driver.CommitOptions{Confirm: 5}
+				var rec terminal.Receipt
+				var deadline time.Time
+				if tt.staged {
+					c, err := s.Candidate(ctx)
+					if err != nil {
+						return err
+					}
+					if _, err := c.Load(ctx, change.Commands(line)...); err != nil {
+						return err
+					}
+					cm, err := c.Commit(ctx, opts)
+					rec, deadline = cm.Receipt, cm.Deadline
+					if code(err) != failure.CodeClosed {
+						t.Fatalf("candidate commit error = %v", err)
+					}
+				} else {
+					rep, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands(line), Commit: opts})
+					if code(err) != failure.CodeClosed || rep.Commit == nil || rep.Saved != tt.accepted {
+						t.Fatalf("apply = %+v, %v", rep, err)
+					}
+					rec, deadline = *rep.Commit, rep.Deadline
+				}
+				pending, ok := s.PendingCommit()
+				if ok != tt.accepted || !deadline.Equal(rec.Deadline) || !pending.Equal(deadline) {
+					t.Fatalf("pending=%t session=%v returned=%v receipt=%v", ok, pending, deadline, rec.Deadline)
+				}
+				last := rec.Responses[len(rec.Responses)-1]
+				if last.Verdict != terminal.Unanswered || !last.Sent || last.Written != len(last.Command+"\n") {
+					t.Errorf("last command = %+v", last)
+				}
+				if tt.accepted {
+					if rec.Evidence != "commit_pending" || rec.Values["minutes"] != "3" || !rec.SentAt.Equal(sentAt) ||
+						!rec.AcknowledgedAt.Equal(sentAt) || !deadline.Equal(sentAt.Add(3*time.Minute)) {
+						t.Errorf("proof = %q values=%v sent=%v acknowledged=%v deadline=%v", rec.Evidence, rec.Values, rec.SentAt, rec.AcknowledgedAt, deadline)
+					}
+				} else if rec.Evidence != "" || !rec.SentAt.IsZero() || !deadline.IsZero() {
+					t.Errorf("premature commit evidence = %+v", rec)
+				}
+				return nil
+			})
+			if opErr != nil || closeErr != nil {
+				t.Fatal(opErr, closeErr)
+			}
+		})
 	}
 }
 

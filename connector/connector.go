@@ -612,10 +612,33 @@ func (s *Session) close(ctx context.Context) error {
 // closeError drops the errors of closing a stream the device already
 // closed, such as after a logout.
 func closeError(err error) error {
-	switch {
-	case err == nil, failure.Primary(err) == failure.CodeClosed,
-		errors.Is(err, io.EOF), errors.Is(err, io.ErrClosedPipe), errors.Is(err, net.ErrClosed), errors.Is(err, expect.ErrClosed):
+	if err == nil || cleanDisconnect(err) {
 		return nil
 	}
 	return failure.Wrap(failure.CodeClosed, "connector: close", err)
+}
+
+// cleanDisconnect accepts a joined close result only when every branch is
+// an ordinary disconnect. In particular a failed transcript must survive.
+func cleanDisconnect(err error) bool {
+	var closed bool
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		switch e := cause.(type) { //nolint:errorlint // inspect each joined branch separately
+		case interface{ Unwrap() []error }:
+			causes := e.Unwrap()
+			for _, child := range causes {
+				if !cleanDisconnect(child) {
+					return false
+				}
+			}
+			return len(causes) > 0
+		case failure.Coded:
+			if e.FailureCode() != failure.CodeClosed {
+				return false
+			}
+			closed = true
+		}
+	}
+	return closed || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, expect.ErrClosed)
 }

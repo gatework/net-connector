@@ -118,7 +118,8 @@ func TestFallback(t *testing.T) {
 func TestPerDevice(t *testing.T) {
 	t.Parallel()
 	script := append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))
-	o := options(t, connectortest.NewDialer(t, script, script))
+	// Two ordinary disconnect causes still count as a clean close.
+	o := options(t, closeFaultDialer{connectortest.NewDialer(t, script, script), errors.Join(io.EOF, io.ErrClosedPipe)})
 	var closes int
 	o.Hooks = []connector.Hooks{{OnClose: func(context.Context, *connector.Session) { closes++ }}}
 	o.PerDevice = 1
@@ -175,7 +176,8 @@ func TestOpenCallbackCloseReleasesOnlyItsSlot(t *testing.T) {
 	t.Parallel()
 	script := append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))
 	closeFault := errors.New("stream close failed")
-	o := options(t, closeFaultDialer{connectortest.NewDialer(t, script, script), closeFault})
+	// Device hangup is benign, but the independent cleanup fault must survive.
+	o := options(t, closeFaultDialer{connectortest.NewDialer(t, script, script), errors.Join(io.EOF, closeFault)})
 	var closes atomic.Int32
 	o.Hooks = []connector.Hooks{{OnClose: func(context.Context, *connector.Session) { closes.Add(1) }}}
 	o.PerDevice = 1

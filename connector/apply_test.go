@@ -2,13 +2,16 @@ package connector_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -263,9 +266,11 @@ func TestApplyCommitsCandidate(t *testing.T) {
 // receiver is a transfer.Receiver whose upload "arrives" with fixed
 // content.
 type receiver struct {
-	t    *testing.T
-	data string
-	peer netip.Addr
+	t      *testing.T
+	data   string
+	peer   netip.Addr
+	stored string // optional replacement after the upload
+	digest string // optional SHA-256 supplied by the receiver
 }
 
 func (r *receiver) Address() string { return "192.0.2.9" }
@@ -284,10 +289,14 @@ func (v reservation) File() string { return v.file }
 func (v reservation) Cancel()      {}
 func (v reservation) Wait(context.Context) (transfer.Receipt, error) {
 	p := filepath.Join(v.r.t.TempDir(), v.file)
-	if err := os.WriteFile(p, []byte(v.r.data), 0o600); err != nil {
+	body := v.r.data
+	if v.r.stored != "" {
+		body = v.r.stored
+	}
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		return transfer.Receipt{}, err
 	}
-	return transfer.Receipt{File: v.file, Path: p, Bytes: int64(len(v.r.data)), Peer: v.r.peer}, nil
+	return transfer.Receipt{File: v.file, Path: p, Bytes: int64(len(v.r.data)), SHA256: v.r.digest, Peer: v.r.peer}, nil
 }
 
 func tftpDialer(t *testing.T, rcv transfer.Receiver, script []step) *connector.Dialer {
@@ -345,15 +354,39 @@ func TestBackupViaTFTP(t *testing.T) {
 
 func TestBackupSizeMismatch(t *testing.T) {
 	t.Parallel()
-	d := tftpDialer(t, &receiver{t: t, data: "hostname sw1\n"}, iosExport("4123"))
-	dv := dev("cisco_ios")
-	dv.Name = "sw1"
-	opErr, _ := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
-		_, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
-		return err
-	})
-	if code(opErr) != failure.CodeUnconfirmed || failure.Reason(opErr) != "size_mismatch" {
-		t.Fatalf("err = %v", opErr)
+	const body = "hostname sw1\n"
+	sum := fmt.Sprintf("%X", sha256.Sum256([]byte(body)))
+	for _, tc := range []struct{ name, count, stored, digest, reason string }{
+		{name: "device size", count: "4123", reason: "size_mismatch"},
+		{name: "device count overflow", count: "9223372036854775808", reason: "size_mismatch"},
+		{name: "spool truncated", stored: "hostname", reason: "size_mismatch"},
+		{name: "spool grew", stored: body + "!", reason: "size_mismatch"},
+		{name: "spool changed at same size", stored: "hostname sw2\n", digest: sum, reason: "digest_mismatch"},
+		{name: "malformed digest", digest: "ffff", reason: "digest_mismatch"},
+		{name: "matching digest in uppercase", digest: sum},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			count := tc.count
+			if count == "" {
+				count = strconv.Itoa(len(body))
+			}
+			rcv := &receiver{t: t, data: body, stored: tc.stored, digest: tc.digest}
+			d := tftpDialer(t, rcv, iosExport(count))
+			dv := dev("cisco_ios")
+			dv.Name = "sw1"
+			opErr, closeErr := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
+				b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
+				if tc.reason == "" && b.Text != body || tc.reason != "" && b.Text != "" {
+					t.Fatalf("backup text = %q", b.Text)
+				}
+				return err
+			})
+			if closeErr != nil || (tc.reason == "" && opErr != nil) ||
+				(tc.reason != "" && (code(opErr) != failure.CodeUnconfirmed || failure.Reason(opErr) != tc.reason)) {
+				t.Fatalf("backup: %v, close: %v, want %q", opErr, closeErr, tc.reason)
+			}
+		})
 	}
 }
 

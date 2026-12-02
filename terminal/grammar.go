@@ -10,6 +10,7 @@ import (
 
 	"github.com/gatework/expect"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/secret"
 )
 
 // Mode is the CLI mode a prompt indicates. The well-known modes below
@@ -107,6 +108,8 @@ const (
 
 // Reply is how a Rule answers.
 type Reply struct {
+	// Value is a per-command secret, such as a remote transfer credential.
+	Value secret.Secret `json:"-"`
 	// Text is sent followed by the line ending, unless Raw.
 	Text string
 	// Secret, when set, sends that credential instead of Text.
@@ -350,6 +353,11 @@ func (g Grammar) compile() (*compiled, error) {
 		return nil, err
 	}
 	for _, rs := range []*[]Rule{&c.g.Pager, &c.g.Rules, &c.g.Login.Banner, &c.g.Login.Expired} {
+		for _, rule := range *rs {
+			if !rule.Reply.Value.Empty() {
+				return nil, fmt.Errorf("terminal: grammar rule %q requires a command-scoped reply", rule.Name)
+			}
+		}
 		if *rs, err = compileRules(*rs); err != nil {
 			return nil, err
 		}

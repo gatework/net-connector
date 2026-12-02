@@ -38,8 +38,6 @@ type Reservation interface {
 }
 
 // Receiver receives device uploads.
-//
-//nolint:iface // the contract between transfer/tftp and package connector
 type Receiver interface {
 	// Address is the server address as the devices reach it.
 	Address() string
@@ -47,4 +45,14 @@ type Receiver interface {
 	// the file name). When peer is valid, an upload from another address
 	// is refused.
 	Reserve(label string, peer netip.Addr) (Reservation, error)
+}
+
+// FixedReceiver also receives uploads from devices that choose their own
+// basename. Each reservation requires a specific peer. Different peers may
+// use the same name concurrently and receive independent local files.
+//
+//nolint:iface // the optional contract between transfer/tftp and package connector
+type FixedReceiver interface {
+	Receiver
+	ReserveFile(name string, peer netip.Addr) (Reservation, error)
 }

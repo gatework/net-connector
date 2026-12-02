@@ -96,6 +96,16 @@ func TestReceive(t *testing.T) {
 	if err := put(client(t, s), res.File(), data); err == nil {
 		t.Error("second upload accepted")
 	}
+	fixed, err := s.ReserveFile("running-config.xml", loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := put(client(t, s), fixed.File(), []byte("<config/>")); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := fixed.Wait(t.Context()); err != nil || rec.File != "running-config.xml" || rec.Peer != loopback || rec.Bytes != 9 {
+		t.Fatalf("fixed upload receipt: %+v, %v", rec, err)
+	}
 }
 
 func TestRefusals(t *testing.T) {

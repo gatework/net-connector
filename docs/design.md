@@ -53,7 +53,7 @@
 - **备份**（`Session.Backup`）：
   - ViaSession 读取并校验结尾行。
   - ViaSFTP 经会话的 SSH 传输另开一条连接（`transport.Fetcher`，`transport/ssh` 用 pkg/sftp 实现，设备没有 SFTP 子系统时在同一连接上改用 `scp -f` 源协议，`FetcherOf` 可穿透 Retrying/Fallback），拉取运维指定的设备文件路径（必须是安全单词，由运维给出，不做厂商路径假设），大小受 `MaxOutput` 约束，回执含字节数与 SHA-256。
-  - ViaTFTP 的流程：预约一次性文件名（`transfer.Receiver`），让设备上传，然后核对服务端回执：来源地址、字节数与设备回显一致、SHA-256。
+  - ViaTFTP 在可选保存前预约上传并验证导出参数。支持自选文件名的设备使用 `transfer.Receiver`。PAN-OS 发送 `running-config.xml`，需要实现 `transfer.FixedReceiver` 的接收端和明确的来源地址。不同来源可并行发送同名文件，每次上传拥有独立的本地文件。设备回显的目标文件名和字节数须与预约、接收端回执一致。返回配置前按回执核对落盘文件的长度和 SHA-256。旧接收端省略摘要时仍核对长度。
 - **身份、传输、并发**：`Options.Identity`、`TransportFor`/`PortFor`、`transport.Fallback`（仅认证前降级）、`PerDevice`。
 - **自动识别**（`Dialer.Detect`）：合并各平台的登录与提示符方言登录一次，按注册表顺序发送各个不同的 `driver.Fingerprint` 探测命令。
 

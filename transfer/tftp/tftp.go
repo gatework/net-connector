@@ -57,11 +57,11 @@ type Server struct {
 	done chan error
 
 	mu      sync.Mutex
-	pending map[string]*ticket
+	pending map[string]map[netip.Addr]*ticket
 	closed  bool
 }
 
-var _ transfer.Receiver = (*Server)(nil)
+var _ transfer.FixedReceiver = (*Server)(nil)
 
 // Listen opens the UDP listener and serves until Close.
 func Listen(ctx context.Context, o Options) (*Server, error) {
@@ -100,7 +100,7 @@ func Serve(conn net.PacketConn, o Options) (*Server, error) {
 	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
 		return nil, failure.Wrap(failure.CodeStorage, "tftp: spool", err)
 	}
-	s := &Server{o: o, conn: conn, done: make(chan error, 1), pending: map[string]*ticket{}}
+	s := &Server{o: o, conn: conn, done: make(chan error, 1), pending: make(map[string]map[netip.Addr]*ticket)}
 	s.srv = pin.NewServer(nil, s.receive)
 	s.srv.SetTimeout(o.Timeout)
 	go func() { s.done <- s.srv.Serve(conn) }()
@@ -127,14 +127,20 @@ func (s *Server) Reserve(label string, peer netip.Addr) (transfer.Reservation, e
 	}
 	now := s.o.Now()
 	name := fmt.Sprintf("%.48s-%s-%s.cfg", label, now.UTC().Format("20060102T150405"), hex.EncodeToString(b[:]))
-	t := &ticket{s: s, name: name, peer: peer.Unmap(), expires: now.Add(s.o.TTL), done: make(chan struct{})}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, failure.New(failure.CodeClosed, "tftp: reserve")
+	return s.reserve(name, name, peer)
+}
+
+// ReserveFile expects the exact basename from one device. A private spool
+// name keeps its receipt readable across simultaneous and later uploads.
+func (s *Server) ReserveFile(name string, peer netip.Addr) (transfer.Reservation, error) {
+	peer = peer.Unmap()
+	if !peer.IsValid() || peer.IsUnspecified() || peer.IsMulticast() {
+		return nil, failure.New(failure.CodeInvalid, "tftp: reserve").Because("fixed_peer_required")
 	}
-	s.pending[name] = t
-	return t, nil
+	if !filepath.IsLocal(name) || name == "." || len(name) > 255 || unsafeLabel.MatchString(name) {
+		return nil, failure.New(failure.CodeInvalid, "tftp: reserve").Because("invalid_basename")
+	}
+	return s.reserve(name, "upload-"+rand.Text(), peer)
 }
 
 // Close stops the server and fails every pending reservation. Files
@@ -147,16 +153,45 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	pending := s.pending
-	s.pending = map[string]*ticket{}
+	s.pending = nil
 	s.mu.Unlock()
-	for _, t := range pending {
-		t.finish(transfer.Receipt{}, failure.New(failure.CodeClosed, "tftp: server closed"))
+	for _, peers := range pending {
+		for _, t := range peers {
+			t.finish(transfer.Receipt{}, failure.New(failure.CodeClosed, "tftp: server closed"))
+		}
 	}
 	s.srv.Shutdown()
 	if err := <-s.done; err != nil && !errors.Is(err, net.ErrClosed) {
 		return failure.Wrap(failure.CodeClosed, "tftp: serve", err)
 	}
 	return nil
+}
+
+func (s *Server) reserve(name, spool string, peer netip.Addr) (transfer.Reservation, error) {
+	peer = peer.Unmap()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, failure.New(failure.CodeClosed, "tftp: reserve")
+	}
+	now := s.o.Now()
+	peers := s.pending[name]
+	for addr, t := range peers {
+		if !t.claimed && !now.Before(t.expires) {
+			delete(peers, addr)
+			t.finish(transfer.Receipt{}, failure.New(failure.CodeTimeout, "tftp: reservation expired"))
+		}
+	}
+	if peers[peer] != nil || peers[netip.Addr{}] != nil || !peer.IsValid() && len(peers) > 0 {
+		return nil, failure.New(failure.CodeBusy, "tftp: reserve").Because("reservation_in_use")
+	}
+	if peers == nil {
+		peers = make(map[netip.Addr]*ticket)
+		s.pending[name] = peers
+	}
+	t := &ticket{s: s, name: name, spool: spool, peer: peer, expires: now.Add(s.o.TTL), done: make(chan struct{})}
+	peers[peer] = t
+	return t, nil
 }
 
 // Errors the server answers a refused write with. They name no reserved
@@ -170,47 +205,60 @@ var (
 func (s *Server) claim(name string, peer netip.Addr) (*ticket, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, ok := s.pending[name]
-	if !ok || t.claimed {
+	peers := s.pending[name]
+	t := peers[peer]
+	if t == nil {
+		t = peers[netip.Addr{}]
+	}
+	if t == nil || t.claimed {
 		return nil, errRefused
 	}
-	if s.o.Now().After(t.expires) {
-		delete(s.pending, name)
+	if !s.o.Now().Before(t.expires) {
+		s.remove(t)
 		t.finish(transfer.Receipt{}, failure.New(failure.CodeTimeout, "tftp: reservation expired"))
-		return nil, errRefused
-	}
-	if t.peer.IsValid() && t.peer != peer {
 		return nil, errRefused
 	}
 	t.claimed = true
 	return t, nil
 }
 
-func (s *Server) release(name string) {
-	s.mu.Lock()
-	delete(s.pending, name)
-	s.mu.Unlock()
+// remove releases only this ticket, under s.mu. A stale handle may outlive
+// a later reservation of the same name and peer.
+func (s *Server) remove(t *ticket) {
+	peers := s.pending[t.name]
+	if peers[t.peer] == t {
+		delete(peers, t.peer)
+		if len(peers) == 0 {
+			delete(s.pending, t.name)
+		}
+	}
 }
 
 // receive handles a write request.
 func (s *Server) receive(filename string, wt io.WriterTo) error {
 	name := strings.TrimLeft(filename, "/")
 	var peer netip.Addr
+	var tooBig bool
 	if in, ok := wt.(pin.IncomingTransfer); ok {
 		ra := in.RemoteAddr()
-		peer, _ = netip.AddrFromSlice(ra.IP)
-		peer = peer.Unmap()
-		if n, ok := in.Size(); ok && n > s.o.MaxSize {
-			return errTooBig
-		}
+		peer = ra.AddrPort().Addr().Unmap()
+		n, ok := in.Size()
+		tooBig = ok && n > s.o.MaxSize
 	}
 	t, err := s.claim(name, peer)
 	if err != nil {
 		return err
 	}
-	defer s.release(name)
-	rec, err := s.store(name, peer, wt)
+	var rec transfer.Receipt
+	if tooBig {
+		err = failure.New(failure.CodeLimit, "tftp: file").Because("file_too_large")
+	} else {
+		rec, err = s.store(t, peer, wt)
+	}
+	s.mu.Lock()
+	s.remove(t)
 	t.finish(rec, err)
+	s.mu.Unlock()
 	if failure.Primary(err) == failure.CodeLimit {
 		return errTooBig
 	}
@@ -218,8 +266,8 @@ func (s *Server) receive(filename string, wt io.WriterTo) error {
 }
 
 // store writes the upload atomically and hashes it.
-func (s *Server) store(name string, peer netip.Addr, wt io.WriterTo) (transfer.Receipt, error) {
-	path := filepath.Join(s.o.Dir, name)
+func (s *Server) store(t *ticket, peer netip.Addr, wt io.WriterTo) (transfer.Receipt, error) {
+	path := filepath.Join(s.o.Dir, t.spool)
 	f, err := renameio.NewPendingFile(path, renameio.WithPermissions(0o600))
 	if err != nil {
 		return transfer.Receipt{}, failure.Wrap(failure.CodeStorage, "tftp: spool", err)
@@ -237,7 +285,7 @@ func (s *Server) store(name string, peer netip.Addr, wt io.WriterTo) (transfer.R
 	if err := f.CloseAtomicallyReplace(); err != nil {
 		return transfer.Receipt{}, failure.Wrap(failure.CodeStorage, "tftp: spool", err)
 	}
-	return transfer.Receipt{File: name, Path: path, Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Peer: peer, At: s.o.Now().UTC()}, nil
+	return transfer.Receipt{File: t.name, Path: path, Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Peer: peer, At: s.o.Now().UTC()}, nil
 }
 
 type limited struct {
@@ -259,6 +307,7 @@ func (l *limited) Write(p []byte) (int, error) {
 type ticket struct {
 	s       *Server
 	name    string
+	spool   string
 	peer    netip.Addr
 	expires time.Time
 	claimed bool // guarded by s.mu
@@ -274,7 +323,7 @@ func (t *ticket) File() string { return t.name }
 // Wait blocks until the upload completes, ctx ends or the reservation
 // expires.
 func (t *ticket) Wait(ctx context.Context) (transfer.Receipt, error) {
-	timer := time.NewTimer(time.Until(t.expires))
+	timer := time.NewTimer(t.expires.Sub(t.s.o.Now()))
 	defer timer.Stop()
 	select {
 	case <-t.done:
@@ -286,19 +335,23 @@ func (t *ticket) Wait(ctx context.Context) (transfer.Receipt, error) {
 		}
 		return transfer.Receipt{}, failure.Wrap(code, "tftp: wait", ctx.Err())
 	case <-timer.C:
-		t.Cancel()
-		return transfer.Receipt{}, failure.New(failure.CodeTimeout, "tftp: reservation expired")
+		t.abort(failure.New(failure.CodeTimeout, "tftp: reservation expired"))
+		return t.rec, t.err
 	}
 }
 
 // Cancel releases the name unless an upload is in progress.
 func (t *ticket) Cancel() {
+	t.abort(failure.New(failure.CodeCancelled, "tftp: reservation cancelled"))
+}
+
+func (t *ticket) abort(err error) {
 	t.s.mu.Lock()
+	defer t.s.mu.Unlock()
 	if !t.claimed {
-		delete(t.s.pending, t.name)
+		t.s.remove(t)
 	}
-	t.s.mu.Unlock()
-	t.finish(transfer.Receipt{}, failure.New(failure.CodeCancelled, "tftp: reservation cancelled"))
+	t.finish(transfer.Receipt{}, err)
 }
 
 func (t *ticket) finish(rec transfer.Receipt, err error) {

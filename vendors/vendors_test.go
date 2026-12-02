@@ -51,14 +51,14 @@ func TestCapabilities(t *testing.T) {
 		"h3c":          {"config", "save", "export", "readonly", "detect"},
 		"cisco_nxos":   {"config", "save", "export", "checkpoint", "readonly", "detect"},
 		"cisco_ios":    {"config", "save", "export", "readonly", "detect"},
-		"radware":      {"config", "login", "readonly"},
-		"palo_alto":    {"config", "commit", "login", "readonly", "detect"},
+		"radware":      {"config", "export", "login", "readonly"},
+		"palo_alto":    {"config", "export", "commit", "login", "readonly", "detect"},
 		"huawei":       {"config", "save", "export", "readonly", "detect"},
-		"hillstone":    {"config", "save", "login", "readonly", "detect"},
-		"centec":       {"config", "save", "readonly", "detect"},
+		"hillstone":    {"config", "save", "export", "login", "readonly", "detect"},
+		"centec":       {"config", "save", "export", "readonly", "detect"},
 		"topsec":       {"config", "readonly"},
-		"fortinet":     {"config", "readonly", "detect"},
-		"juniper":      {"config", "commit", "candidate", "confirm_commit", "readonly", "detect"},
+		"fortinet":     {"config", "export", "readonly", "detect"},
+		"juniper":      {"config", "export", "commit", "candidate", "confirm_commit", "readonly", "detect"},
 	}
 	r := vendors.Builtin()
 	for _, key := range r.Platforms() {

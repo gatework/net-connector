@@ -106,6 +106,17 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 	return nil, transport.AfterAuthentication(err)
 }
 
+// Connect authenticates a channel client using the same host-key, jump and
+// credential policy as Dial. The caller owns the returned connection and
+// must close it, including on cancellation after Connect returns.
+func (d *Dialer) Connect(ctx context.Context, t transport.Target, a transport.Auth) (*xssh.Client, io.Closer, error) {
+	c, root, err := d.connect(ctx, t, a)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, root, nil
+}
+
 func (d *Dialer) open(root net.Conn, client *xssh.Client, window transport.Window) (*stream, error) {
 	sess, err := client.NewSession()
 	if err != nil {

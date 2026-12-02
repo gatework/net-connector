@@ -117,7 +117,10 @@ func TestFallback(t *testing.T) {
 
 func TestPerDevice(t *testing.T) {
 	t.Parallel()
-	o := options(t, connectortest.NewDialer(t, append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))))
+	script := append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))
+	o := options(t, connectortest.NewDialer(t, script, script))
+	var closes int
+	o.Hooks = []connector.Hooks{{OnClose: func(context.Context, *connector.Session) { closes++ }}}
 	o.PerDevice = 1
 	d, _ := connector.NewDialer(o)
 	s, err := d.Dial(t.Context(), dev("h3c"))
@@ -131,6 +134,20 @@ func TestPerDevice(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
+	}
+	op, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, second *connector.Session) error {
+		if err := s.CloseContext(ctx); err != nil {
+			return err
+		}
+		wait, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		defer cancel()
+		if _, err := d.Dial(wait, dev("h3c")); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("old session released the new session's slot: %v", err)
+		}
+		return second.CloseContext(ctx)
+	})
+	if op != nil || closeErr != nil || closes != 2 {
+		t.Fatalf("close: operation %v, close %v, hooks %d", op, closeErr, closes)
 	}
 }
 

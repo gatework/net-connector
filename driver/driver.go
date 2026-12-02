@@ -10,6 +10,7 @@ import (
 
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/secret"
 )
 
 // ErrUnsupported reports a capability the platform does not declare.
@@ -103,10 +104,15 @@ const (
 
 // Export is where an Exporter uploads the configuration.
 type Export struct {
-	Protocol Protocol // empty means ProtocolTFTP
-	Server   string   // server address
-	File     string   // remote file name
-	VRF      string   // management VRF, when the platform needs one
+	// Username and Password authenticate the device to a remote export destination.
+	Username string
+	Password secret.Secret
+	// SourceInterface selects the management or data interface when supported.
+	SourceInterface string
+	Protocol        Protocol // empty means ProtocolTFTP
+	Server          string   // server address
+	File            string   // remote file name
+	VRF             string   // management VRF, when the platform needs one
 	// Source is the device file to upload, on platforms that upload a
 	// file rather than the running configuration; empty means the file
 	// the device will boot from (Comware, VRP read it from
@@ -345,4 +351,22 @@ func Capabilities(d Driver) []Capability {
 	add(readOnly, CapReadOnly)
 	add(detect, CapDetect)
 	return out
+}
+
+// ExportInfo declares destination and source constraints independently of CLI workflows.
+type ExportInfo struct {
+	Protocols                          []string
+	Extension, Kind, Format, FixedFile string
+	RequireSource                      bool
+}
+
+// ExportDescriber optionally declares metadata required to plan safe exports.
+type ExportDescriber interface{ ExportInfo() ExportInfo }
+
+// ExportDetails returns optional export planning metadata through decorators.
+func ExportDetails(d Driver) (ExportInfo, bool) {
+	if descriptor, ok := As[ExportDescriber](d); ok {
+		return descriptor.ExportInfo(), true
+	}
+	return ExportInfo{}, false
 }

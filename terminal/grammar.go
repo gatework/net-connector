@@ -207,6 +207,13 @@ type Grammar struct {
 	Privilege   *Privilege
 	Config      ConfigMode
 	Preparation []string
+	// EchoSync makes each command wait for its own echo before matching
+	// prompts and questions (expect WithEcho), the strongest guard against
+	// answers drifting one command behind. Enable it only for a platform
+	// whose echo is verified on real devices: a device that redraws a long
+	// command differently fails the command at its timeout. Without it,
+	// input pending before a command is discarded.
+	EchoSync bool
 	// Pager rules answer "--More--" and similar when paging cannot be
 	// disabled. Their text is removed from responses.
 	Pager []Rule

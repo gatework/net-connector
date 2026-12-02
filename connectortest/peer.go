@@ -9,15 +9,22 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gatework/expect"
 )
 
 // Step is one turn of a scripted device. When Want is set the device first
-// reads exactly those bytes; then it sends Send. Close ends the stream
-// after Send.
+// reads exactly those bytes; then it waits Wait and sends Send. Close ends
+// the stream after Send.
 type Step struct {
-	Want  string
-	Send  string
-	Close bool
+	Want string
+	// Masked makes each expect.Mask in Want match whatever the code under
+	// test sends up to the text after it (a line ending when it ends
+	// Want), for transcripts whose secrets were redacted.
+	Masked bool
+	Wait   time.Duration
+	Send   string
+	Close  bool
 }
 
 // Send returns a step that only sends.
@@ -25,6 +32,10 @@ func Send(s string) Step { return Step{Send: s} }
 
 // Reply returns a step that reads want and answers send.
 func Reply(want, send string) Step { return Step{Want: want, Send: send} }
+
+// Later returns a step that waits d, then sends s: output that arrives
+// late, such as an asynchronous message after a prompt.
+func Later(d time.Duration, s string) Step { return Step{Wait: d, Send: s} }
 
 // Hangup returns a step that reads want and closes the stream.
 func Hangup(want string) Step { return Step{Want: want, Close: true} }
@@ -92,27 +103,61 @@ func (d *Device) fail(format string, args ...any) {
 	}
 }
 
+// want reads the bytes st expects, letting masks absorb secrets.
+func (d *Device) want(st Step) error {
+	parts := []string{st.Want}
+	if st.Masked {
+		parts = strings.Split(st.Want, expect.Mask)
+	}
+	var got []byte
+	b := make([]byte, 1)
+	read := func() error {
+		if _, err := d.conn.Read(b); err != nil {
+			return fmt.Errorf("want %q, got %q then %w", st.Want, got, err)
+		}
+		got = append(got, b[0])
+		d.mu.Lock()
+		d.stream.WriteByte(b[0])
+		d.mu.Unlock()
+		return nil
+	}
+	for i, part := range parts {
+		if i > 0 { // a mask: read until part follows it
+			end := part
+			if end == "" {
+				end = "\n"
+			}
+			for !bytes.HasSuffix(got, []byte(end)) {
+				if err := read(); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		for start := len(got); len(got)-start < len(part); {
+			if err := read(); err != nil {
+				return err
+			}
+			if !strings.HasPrefix(part, string(got[start:])) {
+				return fmt.Errorf("want %q, got %q", st.Want, got)
+			}
+		}
+	}
+	return nil
+}
+
 func (d *Device) serve(script []Step) {
 	defer close(d.done)
 	defer func() { _ = d.conn.Close() }()
 	for i, st := range script {
 		if st.Want != "" {
-			got := make([]byte, 0, len(st.Want))
-			b := make([]byte, 1)
-			for len(got) < len(st.Want) {
-				if _, err := d.conn.Read(b); err != nil {
-					d.fail("connectortest: step %d: want %q, got %q then %v", i+1, st.Want, got, err)
-					return
-				}
-				got = append(got, b[0])
-				d.mu.Lock()
-				d.stream.WriteByte(b[0])
-				d.mu.Unlock()
-				if !strings.HasPrefix(st.Want, string(got)) {
-					d.fail("connectortest: step %d: want %q, got %q", i+1, st.Want, got)
-					return
-				}
+			if err := d.want(st); err != nil {
+				d.fail("connectortest: step %d: %v", i+1, err)
+				return
 			}
+		}
+		if st.Wait > 0 {
+			time.Sleep(st.Wait)
 		}
 		if st.Send != "" {
 			if _, err := io.WriteString(d.conn, st.Send); err != nil {

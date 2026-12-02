@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/gatework/expect"
@@ -141,8 +142,7 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (*Session, error) 
 }
 
 // Open runs fn with a logged-in session to dev and closes it. It reports
-// the operation error and the close error separately, so a caller can tell
-// a failed write from a failed logout.
+// the operation error and the stream close error separately.
 func (d *Dialer) Open(ctx context.Context, dev device.Device, fn func(context.Context, *Session) error) (opErr, closeErr error) {
 	s, err := d.Dial(ctx, dev)
 	if err != nil {
@@ -251,8 +251,10 @@ type Session struct {
 	rcv   transfer.Receiver
 	// identity, when set, refuses changes: the device is not the one the
 	// inventory names.
-	identity error
-	release  func()
+	identity  error
+	release   func()
+	closeOnce sync.Once
+	closeErr  error
 	// pending is when a "commit confirmed" this session made rolls back.
 	pending time.Time
 	// fetch pulls a device file over the session's transport, when it
@@ -288,24 +290,11 @@ func (s *Session) Close() error { return s.CloseContext(context.Background()) }
 
 // CloseContext leaves configuration mode, logs out so the device frees its
 // line, and closes the stream. The logout is bounded by logoutTimeout even
-// when ctx is already done. A failed logout is logged, not returned: only
-// the stream's close error is.
+// when ctx is already done. A failed logout is logged. All callers receive
+// the first stream close result. Hooks and slot release run once.
 func (s *Session) CloseContext(ctx context.Context) error {
-	if s.release != nil {
-		defer s.release()
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
-	defer cancel()
-	s.tr.hooks.close(ctx, s)
-	op := Operation{Kind: OpLogout, Device: s.dev.Clone(), Platform: s.drv.Platform()}
-	start := s.now()
-	s.tr.op = OpLogout
-	err := s.t.Logout(ctx)
-	if err != nil {
-		s.log.DebugContext(ctx, "connector: logout", "device", s.dev.Label(), "code", string(failure.Primary(err)), "reason", failure.Reason(err))
-	}
-	s.tr.hooks.after(ctx, op, outcome(err, nil, s.now().Sub(start)))
-	return closeError(s.t.Close())
+	s.closeOnce.Do(func() { s.closeErr = s.close(ctx) })
+	return s.closeErr
 }
 
 // Healthy reports whether the session is still synchronized with the
@@ -427,20 +416,19 @@ func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOpti
 	if !ok {
 		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: commit")
 	}
+	if err := s.checkCommitOptions(o); err != nil {
+		return terminal.Receipt{}, err
+	}
 	p, err := cm.CommitProcedure(body, o)
 	if err != nil {
 		return terminal.Receipt{}, failure.Wrap(failure.CodeInvalid, "connector: commit", err)
 	}
-	rec, err := s.opReceipt(ctx, OpCommit, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
-		rec, err := s.t.Execute(ctx, p)
+	return s.opReceipt(ctx, OpCommit, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
+		rec, err := s.executeCommit(ctx, p, o)
 		// Leave the candidate so the session is usable; the device
 		// discards an exclusive candidate on exit.
 		return rec, s.leave(ctx, err)
 	})
-	if err == nil && o.Confirm > 0 {
-		s.pend(rec, o.Confirm)
-	}
-	return rec, err
 }
 
 // Export uploads the configuration from the device. HA and identity guards apply before any transfer.
@@ -581,6 +569,24 @@ func ReadOnly(d driver.Driver, command string) bool {
 
 func rejected(op string, r terminal.Response) error {
 	return failure.New(failure.CodeRejected, op).Because(string(r.Reason()))
+}
+
+func (s *Session) close(ctx context.Context) error {
+	if s.release != nil {
+		defer s.release()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
+	defer cancel()
+	s.tr.hooks.close(ctx, s)
+	op := Operation{Kind: OpLogout, Device: s.dev.Clone(), Platform: s.drv.Platform()}
+	start := s.now()
+	s.tr.op = OpLogout
+	err := s.t.Logout(ctx)
+	if err != nil {
+		s.log.DebugContext(ctx, "connector: logout", "device", s.dev.Label(), "code", string(failure.Primary(err)), "reason", failure.Reason(err))
+	}
+	s.tr.hooks.after(ctx, op, outcome(err, nil, s.now().Sub(start)))
+	return closeError(s.t.Close())
 }
 
 // closeError drops the errors of closing a stream the device already

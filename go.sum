@@ -9,10 +9,10 @@ github.com/clipperhouse/displaywidth v0.11.0/go.mod h1:bkrFNkf81G8HyVqmKGxsPufD3
 github.com/clipperhouse/uax29/v2 v2.7.0 h1:+gs4oBZ2gPfVrKPthwbMzWZDaAFPGYK72F0NJv2v7Vk=
 github.com/clipperhouse/uax29/v2 v2.7.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/gatework/expect v0.5.0 h1:I7HyomQhXwG9Dk+Yzq9swFWxdGLFM8VVUQB9PU10Xeo=
-github.com/gatework/expect v0.5.0/go.mod h1:bmoo81yNGuZ5ttlywLx5xUad51hdCRG9RO9Jc1Q7LDU=
-github.com/gatework/netops v0.17.0 h1:TNZtu8+HWbqjKD4fWVT+2NGfw2jwz6kdFemQqLV0fbg=
-github.com/gatework/netops v0.17.0/go.mod h1:lu1zbU6nhsoi7xHreov6/BPn3LLaPEBSonYmLVWJ1L8=
+github.com/gatework/expect v0.6.0 h1:/ryWarm32/zCxHEGnA4ZcJ9eV05N67Z+hRRYGyTRdqc=
+github.com/gatework/expect v0.6.0/go.mod h1:bmoo81yNGuZ5ttlywLx5xUad51hdCRG9RO9Jc1Q7LDU=
+github.com/gatework/netops v0.18.0 h1:gNRhwK+Afm644ls/Sxwj8oENiLtXnl9XegAQ9g5mUP8=
+github.com/gatework/netops v0.18.0/go.mod h1:lu1zbU6nhsoi7xHreov6/BPn3LLaPEBSonYmLVWJ1L8=
 github.com/gliderlabs/ssh v0.3.8 h1:a4YXD1V7xMF9g5nTkdfnja3Sxy1PVDCj1Zg4Wb8vY6c=
 github.com/gliderlabs/ssh v0.3.8/go.mod h1:xYoytBv1sV0aL3CavoDuJIQNURXkkfPA/wxQ1pL1fAU=
 github.com/gobwas/glob v1.1.0 h1:CS8tIr7+5fu50N+tKsQy3osOU5jmhjHv0/ildcKAn2Q=

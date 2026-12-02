@@ -235,15 +235,16 @@ func (s *Session) step(ctx context.Context, i int, st ScriptStep, vars map[strin
 	var r Response
 	if len(st.Until) > 0 {
 		r, err = s.dialogue(ctx, cmd, st.Until)
+		s.observeCommand(r, err)
 	} else {
 		r, err = s.run(ctx, cmd)
 		s.talking = s.talking && err != nil
 	}
+	sr.Response = r
 	if err != nil {
 		sr.Failure, sr.Reason = failure.Primary(err), Reason(failure.Reason(err))
 		return sr, err
 	}
-	sr.Response = r
 	sr.Failure, sr.Reason, sr.Evidence = judge(st, r, vars)
 	if sr.OK() && len(st.Until) > 0 {
 		if !s.talking {
@@ -281,22 +282,16 @@ func (s *Session) dialogue(ctx context.Context, cmd Command, until []Signature) 
 	if err != nil {
 		return Response{}, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
 	}
-	start := s.o.Now()
 	cases := make([]expect.Case, 0, len(sigs)+len(s.prompts)+1)
 	for _, sg := range sigs {
 		cases = append(cases, expect.Case{Pattern: pattern(sg.re)})
 	}
 	n := len(cases)
 	cases = append(cases, s.promptCases()...)
-	cases = append(cases, expect.Case{Pattern: expect.EOF(), Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
-		return stop(failure.CodeClosed, "")
-	}})
-	if _, err := s.x.SendLine(ctx, cmd.Text); err != nil {
-		return Response{}, s.fail("terminal: send", err)
-	}
-	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(cmp(cmd.Timeout, s.o.Timeout)), expect.WithOutputLimit(s.o.MaxOutput))
+	cases = append(cases, expect.Case{Pattern: expect.EOF(), Handler: peerEOF})
+	r, pending, err := s.sendAndWait(ctx, cmd, cases, expect.WithTimeout(cmp(cmd.Timeout, s.o.Timeout)), expect.WithOutputLimit(s.o.MaxOutput))
 	if err != nil {
-		return Response{}, s.failed(ctx, err)
+		return pending, err
 	}
 	var resp Response
 	if r.CaseIndex < n {
@@ -313,15 +308,13 @@ func (s *Session) dialogue(ctx context.Context, cmd Command, until []Signature) 
 		r.CaseIndex -= n
 		if err := s.arrive(r); err != nil {
 			s.broken = true
-			return Response{}, err
+			return pending, pending.unanswered(err)
 		}
 		s.talking = false
 		resp = s.response(cmd, r.Output, r.Match)
 	}
-	resp.Duration = s.o.Now().Sub(start)
-	if s.o.Observe != nil {
-		s.o.Observe(Event{Command: maskIf(cmd), Mode: s.mode, Verdict: resp.Verdict, Reason: resp.Reason(), Bytes: len(resp.Raw), Duration: resp.Duration})
-	}
+	resp.WriteReceipt = pending.WriteReceipt
+	resp.Duration = pending.Duration
 	return resp, nil
 }
 

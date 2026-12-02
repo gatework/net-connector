@@ -67,14 +67,43 @@ type Verdict uint8
 const (
 	Accepted Verdict = iota
 	Rejected
+	// Unanswered means the command entered the transport but its verdict is unknown.
+	Unanswered
 )
 
 func (v Verdict) String() string {
-	if v == Rejected {
+	switch v {
+	case Accepted:
+		return "accepted"
+	case Rejected:
 		return "rejected"
+	case Unanswered:
+		return "unanswered"
 	}
-	return "accepted"
+	return "unknown"
 }
+
+// WriteReceipt describes the initial command line, excluding any pager or
+// confirmation replies. Started is the local time immediately before the write.
+type WriteReceipt struct {
+	Started time.Time `json:"write_started,omitzero"`
+	Written int       `json:"written"` // wire bytes the transport accepted, including the line ending
+	Sent    bool      `json:"sent"`    // the complete write returned successfully
+}
+
+// CommandError reports a failure after a command entered the transport.
+// Even zero accepted bytes on a failed write leave the outcome uncertain.
+type CommandError struct {
+	WriteReceipt
+	Cause error `json:"-"`
+}
+
+func (e *CommandError) Error() string {
+	return fmt.Sprintf("terminal: command unanswered (written=%d, sent=%t)", e.Written, e.Sent)
+}
+
+// Unwrap preserves the classified failure and its underlying cause.
+func (e *CommandError) Unwrap() error { return e.Cause }
 
 // Issue is a response line a signature recognized. Line is 1-based within
 // Response.Body.
@@ -85,6 +114,7 @@ type Issue struct {
 
 // Response is the device's answer to one command.
 type Response struct {
+	WriteReceipt
 	Command string `json:"command"`
 	// Raw is the whole exchange as a screen shows it: the echo, the
 	// answer and the closing prompt, decoded to UTF-8 with control

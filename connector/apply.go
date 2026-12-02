@@ -44,10 +44,13 @@ type ConfigSet struct {
 
 // LineResult is the device's verdict on one line.
 type LineResult struct {
+	terminal.WriteReceipt
+	Line int `json:"line"` // 1-based within the requested lines
 	// Command is the line, masked when sensitive.
 	Command string           `json:"command"`
 	Verdict terminal.Verdict `json:"verdict"`
 	Reason  terminal.Reason  `json:"reason,omitempty"`
+	Failure failure.Code     `json:"failure,omitempty"`
 }
 
 // ApplyReport is what Apply did.
@@ -91,11 +94,24 @@ func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error)
 	if len(set.Lines) == 0 {
 		return rep, failure.New(failure.CodeInvalid, "connector: apply").Because("empty")
 	}
-	if _, ok := driver.As[driver.Committer](s.drv); ok {
+	if set.OnError > RollbackOnError || set.Commit.Confirm < 0 {
+		return rep, failure.New(failure.CodeInvalid, "connector: apply").Because("invalid_options")
+	}
+	_, commits := driver.As[driver.Committer](s.drv)
+	if set.OnError == RollbackOnError && (commits || set.Checkpoint == "" || !s.CanCheckpoint()) {
+		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("rollback_needs_checkpoint")
+	}
+	if commits {
+		if set.Checkpoint != "" {
+			return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("candidate_checkpoint")
+		}
 		return s.applyCandidate(ctx, set)
 	}
-	if set.OnError == RollbackOnError && (set.Checkpoint == "" || !s.CanCheckpoint()) {
-		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("rollback_needs_checkpoint")
+	if set.Commit != (driver.CommitOptions{}) {
+		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("commit_options")
+	}
+	if _, ok := driver.As[driver.Saver](s.drv); set.Save && !ok {
+		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("save")
 	}
 	if set.Checkpoint != "" {
 		if err := s.Checkpoint(ctx, set.Checkpoint); err != nil {
@@ -120,12 +136,10 @@ func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error)
 		return rep, rejectedBecause(first)
 	}
 	if set.Save {
-		if _, ok := driver.As[driver.Saver](s.drv); ok {
-			if err := s.Save(ctx); err != nil {
-				return rep, err
-			}
-			rep.Saved = true
+		if err := s.Save(ctx); err != nil {
+			return rep, err
 		}
+		rep.Saved = true
 	}
 	return rep, nil
 }
@@ -134,27 +148,34 @@ func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error)
 // of the first rejection, and an error only for session failures.
 func (s *Session) applyLines(ctx context.Context, set ConfigSet, rep *ApplyReport) (terminal.Reason, error) {
 	var first terminal.Reason
-	for _, l := range set.Lines {
+	for i, l := range set.Lines {
 		// ModeConfigSub accepts any configuration view, so a line that
 		// enters an interface view keeps the next line there.
 		r, err := s.t.Run(ctx, terminal.Command{Text: l.Text, Sensitive: l.Sensitive, Mode: terminal.ModeConfigSub})
+		rep.Lines = appendLine(rep.Lines, i, l.Display(), r, err)
 		if err != nil {
 			return first, err
 		}
-		lr := LineResult{Command: l.Display(), Verdict: r.Verdict, Reason: r.Reason()}
-		rep.Lines = append(rep.Lines, lr)
 		if r.OK() {
 			continue
 		}
 		rep.Rejected++
 		if first == "" {
-			first = lr.Reason
+			first = r.Reason()
 		}
 		if set.OnError != ContinueOnError {
 			break
 		}
 	}
 	return first, nil
+}
+
+func appendLine(lines []LineResult, index int, display string, r terminal.Response, err error) []LineResult {
+	if err != nil && r.Verdict != terminal.Unanswered {
+		return lines
+	}
+	return append(lines, LineResult{WriteReceipt: r.WriteReceipt, Line: index + 1, Command: display,
+		Verdict: r.Verdict, Reason: r.Reason(), Failure: failure.Primary(err)})
 }
 
 func (s *Session) applyCandidate(ctx context.Context, set ConfigSet) (ApplyReport, error) {
@@ -174,14 +195,9 @@ func (s *Session) applyCandidate(ctx context.Context, set ConfigSet) (ApplyRepor
 	if rec.Procedure != "" {
 		rep.Commit = &rec
 	}
-	if err != nil {
-		return rep, err
-	}
-	rep.Saved = true
-	if set.Commit.Confirm > 0 {
-		rep.Deadline, _ = s.PendingCommit()
-	}
-	return rep, nil
+	rep.Saved = err == nil || rec.Evidence == "commit_ok" || rec.Evidence == "commit_pending"
+	rep.Deadline = rec.Deadline
+	return rep, err
 }
 
 func rejectedBecause(r terminal.Reason) error {

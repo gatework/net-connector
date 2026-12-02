@@ -87,9 +87,6 @@ type Candidate interface {
 	DiscardCandidate() terminal.Procedure
 }
 
-// CommitConfirmer confirms a pending commit.
-type CommitConfirmer = Confirmer
-
 // Checkpointer takes and restores named configuration checkpoints.
 type Checkpointer interface {
 	CheckpointProcedure(name string) (terminal.Procedure, error)

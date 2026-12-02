@@ -85,7 +85,7 @@ type Hooks struct {
 	// vetoes the command; the session stays usable. Credentials, pager
 	// keys and answers to questions are not commands.
 	BeforeCommand func(ctx context.Context, dev device.Device, cmd CommandInfo) error
-	// AfterCommand runs after each command the device answered.
+	// AfterCommand reports completed responses and unanswered transport writes.
 	AfterCommand func(ctx context.Context, dev device.Device, ev terminal.Event)
 }
 

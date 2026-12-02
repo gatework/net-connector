@@ -47,6 +47,11 @@ func (c Commit) Pending() bool { return !c.Deadline.IsZero() }
 // Candidate opens a private candidate. HA standbys and identity
 // mismatches refuse.
 func (s *Session) Candidate(ctx context.Context) (*Candidate, error) {
+	if err := s.acquireOperation(); err != nil {
+		return nil, err
+	}
+	defer s.operation.Unlock()
+
 	cd, ok := driver.As[driver.Candidate](s.drv)
 	if !ok {
 		return nil, failure.New(failure.CodeUnsupported, "connector: candidate")
@@ -65,6 +70,11 @@ func (s *Session) Candidate(ctx context.Context) (*Candidate, error) {
 // is returned as a CodeRejected error with the results so far; the
 // candidate stays open for Discard.
 func (c *Candidate) Load(ctx context.Context, lines ...change.Command) ([]LineResult, error) {
+	if err := c.s.acquireOperation(); err != nil {
+		return nil, err
+	}
+	defer c.s.operation.Unlock()
+
 	if err := c.open("connector: candidate load"); err != nil {
 		return nil, err
 	}
@@ -102,6 +112,11 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) ([]LineRe
 // If cleanup fails after the commit was acknowledged, the result retains
 // the device evidence and any rollback deadline.
 func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (Commit, error) {
+	if err := c.s.acquireOperation(); err != nil {
+		return Commit{}, err
+	}
+	defer c.s.operation.Unlock()
+
 	if err := c.open("connector: candidate commit"); err != nil {
 		return Commit{}, err
 	}
@@ -125,6 +140,11 @@ func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (Commit,
 
 // Discard drops the candidate and ends it.
 func (c *Candidate) Discard(ctx context.Context) error {
+	if err := c.s.acquireOperation(); err != nil {
+		return err
+	}
+	defer c.s.operation.Unlock()
+
 	if c.done {
 		return nil
 	}
@@ -148,6 +168,11 @@ func (c *Candidate) open(op string) error {
 
 // ConfirmCommit confirms a pending commit made with CommitOptions.Confirm.
 func (s *Session) ConfirmCommit(ctx context.Context) (terminal.Receipt, error) {
+	if err := s.acquireOperation(); err != nil {
+		return terminal.Receipt{}, err
+	}
+	defer s.operation.Unlock()
+
 	if err := s.guardWrite("connector: confirm"); err != nil {
 		return terminal.Receipt{}, err
 	}

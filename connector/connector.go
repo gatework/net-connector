@@ -253,6 +253,7 @@ type Session struct {
 	// inventory names.
 	identity  error
 	release   func()
+	operation sync.Mutex // held across one complete device operation, including hooks and cleanup
 	closeOnce sync.Once
 	closeErr  error
 	// pending is when a "commit confirmed" this session made rolls back.
@@ -308,6 +309,11 @@ func (s *Session) Done() <-chan struct{} { return s.t.Done() }
 
 // Run sends one command and returns the answer.
 func (s *Session) Run(ctx context.Context, cmd terminal.Command) (terminal.Response, error) {
+	if err := s.acquireOperation(); err != nil {
+		return terminal.Response{}, err
+	}
+	defer s.operation.Unlock()
+
 	var r terminal.Response
 	err := s.op(ctx, OpCommand, texts(cmd), !ReadOnly(s.drv, cmd.Text) || s.t.ModeConfiguring(cmd.Mode) || len(cmd.Rules) > 0 || cmd.Allow != terminal.RiskRoutine, func(ctx context.Context) error {
 		var err error
@@ -320,6 +326,11 @@ func (s *Session) Run(ctx context.Context, cmd terminal.Command) (terminal.Respo
 // Show runs a read command and returns its body. A rejected command is an
 // error coded CodeRejected.
 func (s *Session) Show(ctx context.Context, command string) (string, error) {
+	if err := s.acquireOperation(); err != nil {
+		return "", err
+	}
+	defer s.operation.Unlock()
+
 	var text string
 	err := s.op(ctx, OpCommand, []string{command}, !ReadOnly(s.drv, command), func(ctx context.Context) error {
 		r, err := s.t.Run(ctx, terminal.Command{Text: command})
@@ -339,6 +350,11 @@ func (s *Session) Show(ctx context.Context, command string) (string, error) {
 // failed output, not an error; a session failure stops collection and
 // returns the partial capture with the error.
 func (s *Session) Collect(ctx context.Context, commands []string) (capture.Capture, error) {
+	if err := s.acquireOperation(); err != nil {
+		return capture.Capture{}, err
+	}
+	defer s.operation.Unlock()
+
 	c := capture.Capture{Host: s.dev.Mgmt, Prompt: s.t.Prompt(), Outputs: make([]capture.Output, 0, len(commands))}
 	err := s.op(ctx, OpCommand, slices.Clone(commands), false, func(ctx context.Context) error {
 		return s.collect(ctx, commands, &c)
@@ -350,6 +366,11 @@ func (s *Session) Collect(ctx context.Context, commands []string) (capture.Captu
 // CodeRejected with the matched reason. HA members that must not be
 // changed refuse writes before sending.
 func (s *Session) Write(ctx context.Context, cmd change.Command) error {
+	if err := s.acquireOperation(); err != nil {
+		return err
+	}
+	defer s.operation.Unlock()
+
 	return s.op(ctx, OpWrite, []string{cmd.Display()}, true, func(ctx context.Context) error {
 		r, err := s.t.Run(ctx, terminal.Command{Text: cmd.Text, Sensitive: cmd.Sensitive})
 		if err != nil {
@@ -371,6 +392,84 @@ func (s *Session) Config(ctx context.Context) (string, error) {
 // ConfigCapture returns the driver-verified configuration and the underlying
 // command responses in execution order, including partial reads on failure.
 func (s *Session) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
+	if err := s.acquireOperation(); err != nil {
+		return "", capture.Capture{}, err
+	}
+	defer s.operation.Unlock()
+	return s.configCapture(ctx)
+}
+
+// Save persists the running configuration and requires the platform's
+// affirmative evidence. HA members that must not be changed refuse.
+func (s *Session) Save(ctx context.Context) error {
+	if err := s.acquireOperation(); err != nil {
+		return err
+	}
+	defer s.operation.Unlock()
+	return s.save(ctx)
+}
+
+// Commit loads body into the candidate configuration and commits it. With
+// o.Confirm the commit rolls back unless ConfirmCommit confirms it in
+// time; see PendingCommit.
+func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOptions) (terminal.Receipt, error) {
+	if err := s.acquireOperation(); err != nil {
+		return terminal.Receipt{}, err
+	}
+	defer s.operation.Unlock()
+	return s.commit(ctx, body, o)
+}
+
+// Export uploads the configuration from the device. HA and identity guards apply before any transfer.
+func (s *Session) Export(ctx context.Context, e driver.Export) (terminal.Receipt, error) {
+	if err := s.acquireOperation(); err != nil {
+		return terminal.Receipt{}, err
+	}
+	defer s.operation.Unlock()
+
+	p, err := s.exportProcedure(e)
+	if err != nil {
+		return terminal.Receipt{}, err
+	}
+	return s.runExport(ctx, p, e.File)
+}
+
+// CanCheckpoint reports whether the platform declares checkpoints.
+func (s *Session) CanCheckpoint() bool {
+	_, ok := driver.As[driver.Checkpointer](s.drv)
+	return ok
+}
+
+// Checkpoint records the running configuration under name.
+func (s *Session) Checkpoint(ctx context.Context, name string) error {
+	if err := s.acquireOperation(); err != nil {
+		return err
+	}
+	defer s.operation.Unlock()
+
+	return s.checkpoint(ctx, OpCheckpoint, name, driver.Checkpointer.CheckpointProcedure)
+}
+
+// Rollback restores the checkpoint name.
+func (s *Session) Rollback(ctx context.Context, name string) error {
+	if err := s.acquireOperation(); err != nil {
+		return err
+	}
+	defer s.operation.Unlock()
+
+	return s.checkpoint(ctx, OpRollback, name, driver.Checkpointer.RollbackProcedure)
+}
+
+// acquireOperation admits one external operation. Nested steps run under
+// their caller's ownership and still report their own hooks.
+func (s *Session) acquireOperation() error {
+	if !s.operation.TryLock() {
+		return failure.New(failure.CodeBusy, "connector: session")
+	}
+	return nil
+}
+
+func (s *Session) configCapture(ctx context.Context) (string, capture.Capture, error) {
 	cr, ok := driver.As[driver.ConfigReader](s.drv)
 	if !ok {
 		return "", capture.Capture{}, failure.New(failure.CodeUnsupported, "connector: config")
@@ -395,9 +494,7 @@ func (s *Session) ConfigCapture(ctx context.Context) (string, capture.Capture, e
 	return text, out, err
 }
 
-// Save persists the running configuration and requires the platform's
-// affirmative evidence. HA members that must not be changed refuse.
-func (s *Session) Save(ctx context.Context) error {
+func (s *Session) save(ctx context.Context) error {
 	sv, ok := driver.As[driver.Saver](s.drv)
 	if !ok {
 		return failure.New(failure.CodeUnsupported, "connector: save")
@@ -409,10 +506,7 @@ func (s *Session) Save(ctx context.Context) error {
 	return err
 }
 
-// Commit loads body into the candidate configuration and commits it. With
-// o.Confirm the commit rolls back unless ConfirmCommit confirms it in
-// time; see PendingCommit.
-func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOptions) (terminal.Receipt, error) {
+func (s *Session) commit(ctx context.Context, body []string, o driver.CommitOptions) (terminal.Receipt, error) {
 	if err := s.guardWrite("connector: commit"); err != nil {
 		return terminal.Receipt{}, err
 	}
@@ -433,31 +527,6 @@ func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOpti
 		// discards an exclusive candidate on exit.
 		return rec, s.leave(ctx, err)
 	})
-}
-
-// Export uploads the configuration from the device. HA and identity guards apply before any transfer.
-func (s *Session) Export(ctx context.Context, e driver.Export) (terminal.Receipt, error) {
-	p, err := s.exportProcedure(e)
-	if err != nil {
-		return terminal.Receipt{}, err
-	}
-	return s.runExport(ctx, p, e.File)
-}
-
-// CanCheckpoint reports whether the platform declares checkpoints.
-func (s *Session) CanCheckpoint() bool {
-	_, ok := driver.As[driver.Checkpointer](s.drv)
-	return ok
-}
-
-// Checkpoint records the running configuration under name.
-func (s *Session) Checkpoint(ctx context.Context, name string) error {
-	return s.checkpoint(ctx, OpCheckpoint, name, driver.Checkpointer.CheckpointProcedure)
-}
-
-// Rollback restores the checkpoint name.
-func (s *Session) Rollback(ctx context.Context, name string) error {
-	return s.checkpoint(ctx, OpRollback, name, driver.Checkpointer.RollbackProcedure)
 }
 
 func (s *Session) exportProcedure(e driver.Export) (terminal.Procedure, error) {
@@ -600,8 +669,14 @@ func (s *Session) close(ctx context.Context) error {
 	s.tr.hooks.close(ctx, s)
 	op := Operation{Kind: OpLogout, Device: s.dev.Clone(), Platform: s.drv.Platform()}
 	start := s.now()
-	s.tr.op = OpLogout
-	err := s.t.Logout(ctx)
+	// Closing may interrupt an in-flight operation. Only an idle session
+	// can safely send a logout or change the active command's hook metadata.
+	err := s.acquireOperation()
+	if err == nil {
+		defer s.operation.Unlock()
+		s.tr.op = OpLogout
+		err = s.t.Logout(ctx)
+	}
 	if err != nil {
 		s.log.DebugContext(ctx, "connector: logout", "device", s.dev.Label(), "code", string(failure.Primary(err)), "reason", failure.Reason(err))
 	}

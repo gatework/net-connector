@@ -85,6 +85,11 @@ type Backup struct {
 // when the server received the reserved file from the device and, when
 // the device reported a byte count, the counts agree.
 func (s *Session) Backup(ctx context.Context, o BackupOptions) (Backup, error) {
+	if err := s.acquireOperation(); err != nil {
+		return Backup{}, err
+	}
+	defer s.operation.Unlock()
+
 	var b Backup
 	err := s.perform(ctx, OpBackup, nil, false, func(ctx context.Context) (*terminal.Receipt, error) {
 		var err error
@@ -97,7 +102,7 @@ func (s *Session) Backup(ctx context.Context, o BackupOptions) (Backup, error) {
 func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	switch o.Via {
 	case ViaSession:
-		text, err := s.Config(ctx)
+		text, _, err := s.configCapture(ctx)
 		return Backup{Via: ViaSession, Text: text}, err
 	case ViaSFTP:
 		return s.pull(ctx, o)
@@ -125,7 +130,7 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 		return Backup{}, err
 	}
 	if o.Save {
-		if err := s.Save(ctx); err != nil {
+		if err := s.save(ctx); err != nil {
 			return Backup{}, err
 		}
 	}
@@ -227,7 +232,7 @@ func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
 		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("path")
 	}
 	if o.Save {
-		if err := s.Save(ctx); err != nil {
+		if err := s.save(ctx); err != nil {
 			return Backup{}, err
 		}
 	}

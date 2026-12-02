@@ -131,6 +131,58 @@ func TestHookVetoesWrite(t *testing.T) {
 	}
 }
 
+// Pause Apply before its first terminal call, when the terminal receive slot
+// is free. Only the owner of the entire operation may issue a command.
+func TestApplyOwnsSessionAcrossHooks(t *testing.T) {
+	t.Parallel()
+	started, resume := make(chan struct{}), make(chan struct{})
+	var observed journal
+	h := connector.Hooks{
+		Before: func(_ context.Context, op connector.Operation) error {
+			if op.Kind == connector.OpApply {
+				close(started)
+				<-resume
+			}
+			if op.Kind == connector.OpCommand {
+				t.Error("busy Show reached its operation hook")
+				return errPolicy
+			}
+			return nil
+		},
+		BeforeCommand: func(_ context.Context, _ device.Device, cmd connector.CommandInfo) error {
+			observed.add(string(cmd.Op) + ":" + cmd.Text)
+			return nil
+		},
+	}
+	script := append(append([]step{}, h3cLogin...),
+		reply("system-view\n", "system-view\r\n[core-1]"),
+		reply("sysname core-1\n", "sysname core-1\r\n[core-1]"),
+		reply("return\n", "return\r\n<core-1>"),
+		reply("save force\n", "save force\r\nSaved the current configuration to mainboard device successfully.\r\n<core-1>"),
+		connectortest.Hangup("quit\n"))
+	opErr, closeErr := hooked(t, script, h).Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("sysname core-1"), Save: true})
+			done <- err
+		}()
+		<-started
+		_, err := s.Show(ctx, "display clock")
+		close(resume)
+		if code(err) != failure.CodeBusy {
+			t.Errorf("overlapping Show = %v", err)
+		}
+		return <-done
+	})
+	if opErr != nil || closeErr != nil {
+		t.Fatal(opErr, closeErr)
+	}
+	want := "login:screen-length disable,apply:system-view,apply:sysname core-1,apply:return,save:save force"
+	if got := strings.Join(observed.get(), ","); got != want {
+		t.Fatalf("command owners %q, want %q", got, want)
+	}
+}
+
 // BeforeCommand vetoes one Apply line: the earlier line was sent, the
 // vetoed one was not, and Apply still leaves configuration mode.
 func TestHookVetoesApplyLine(t *testing.T) {

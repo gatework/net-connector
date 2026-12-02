@@ -76,6 +76,11 @@ type ApplyReport struct {
 // rejection is returned as a CodeRejected error with the first line's
 // reason, alongside the report; a session failure stops at once.
 func (s *Session) Apply(ctx context.Context, set ConfigSet) (ApplyReport, error) {
+	if err := s.acquireOperation(); err != nil {
+		return ApplyReport{}, err
+	}
+	defer s.operation.Unlock()
+
 	var rep ApplyReport
 	lines := make([]string, len(set.Lines))
 	for i, l := range set.Lines {
@@ -114,7 +119,7 @@ func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error)
 		return rep, failure.New(failure.CodeUnsupported, "connector: apply").Because("save")
 	}
 	if set.Checkpoint != "" {
-		if err := s.Checkpoint(ctx, set.Checkpoint); err != nil {
+		if err := s.checkpoint(ctx, OpCheckpoint, set.Checkpoint, driver.Checkpointer.CheckpointProcedure); err != nil {
 			return rep, err
 		}
 		rep.Checkpoint = set.Checkpoint
@@ -128,7 +133,7 @@ func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error)
 	}
 	if first != "" {
 		if set.OnError == RollbackOnError {
-			if rerr := s.Rollback(ctx, set.Checkpoint); rerr != nil {
+			if rerr := s.checkpoint(ctx, OpRollback, set.Checkpoint, driver.Checkpointer.RollbackProcedure); rerr != nil {
 				return rep, errors.Join(rejectedBecause(first), rerr)
 			}
 			rep.RolledBack = true
@@ -136,7 +141,7 @@ func (s *Session) apply(ctx context.Context, set ConfigSet) (ApplyReport, error)
 		return rep, rejectedBecause(first)
 	}
 	if set.Save {
-		if err := s.Save(ctx); err != nil {
+		if err := s.save(ctx); err != nil {
 			return rep, err
 		}
 		rep.Saved = true
@@ -191,7 +196,7 @@ func (s *Session) applyCandidate(ctx context.Context, set ConfigSet) (ApplyRepor
 	for i, l := range set.Lines {
 		body[i] = l.Text
 	}
-	rec, err := s.Commit(ctx, body, set.Commit)
+	rec, err := s.commit(ctx, body, set.Commit)
 	if rec.Procedure != "" {
 		rep.Commit = &rec
 	}
@@ -209,6 +214,11 @@ func rejectedBecause(r terminal.Reason) error {
 // a change: HA standbys and identity mismatches refuse it before the
 // first byte is sent.
 func (s *Session) RunScript(ctx context.Context, sc terminal.Script) (terminal.ScriptResult, error) {
+	if err := s.acquireOperation(); err != nil {
+		return terminal.ScriptResult{}, err
+	}
+	defer s.operation.Unlock()
+
 	write := slices.ContainsFunc(sc.Steps, func(st terminal.ScriptStep) bool {
 		return s.t.ModeConfiguring(st.Mode) || !ReadOnly(s.drv, st.Send)
 	})

@@ -1,11 +1,14 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 
+	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/transport/ssh"
 	nboot "github.com/gatework/netops/bootstrap"
@@ -14,7 +17,9 @@ import (
 	"github.com/gatework/netops/ops"
 )
 
-// FromEnvironment resolves credentials only when online access is needed.
+// FromEnvironment resolves credentials for online access. Sessions record
+// under the tool's recordings directory in the selected environment unless
+// EXPECT_RECORD_DIR overrides it. EXPECT_RECORD=off disables recording.
 func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environment) (*connector.Dialer, error) {
 	effective, err := env.LoadCredentials(ctx, env.ConfigPath(), profile.EnvFile, false)
 	if err != nil {
@@ -24,8 +29,32 @@ func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environme
 		}
 		return nil, failure.Wrap(code, "load environment credentials", err)
 	}
+	recorder, err := environmentRecorder(env, profile.Name, effective)
+	if err != nil {
+		return nil, err
+	}
 	s := profile.SSH
-	return SSH(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Policy(s.HostKeyPolicy), Jump: s.Jump, Timeout: s.LoginTimeout, Legacy: s.Legacy}, s.ConnectRetries, connector.Options{Port: s.Port, Timeout: s.CommandTimeout}, effective)
+	return SSH(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Policy(s.HostKeyPolicy), Jump: s.Jump, Timeout: s.LoginTimeout, Legacy: s.Legacy}, s.ConnectRetries, connector.Options{Port: s.Port, Timeout: s.CommandTimeout, Recorder: recorder}, effective)
+}
+
+// Resolve the application's effective recording settings before constructing
+// the recorder: construction also applies retention to the selected directory.
+func environmentRecorder(env nboot.Env, name string, effective map[string]string) (*record.Recorder, error) {
+	cfg, err := record.ParseConfig(effective)
+	if err != nil {
+		return nil, err
+	}
+	env.Home = cmp.Or(env.Home, effective["HOME"])
+	cfg.Home = cmp.Or(effective["HOME"], env.Home)
+	if cfg.Enabled && cfg.Dir == "" {
+		env.App = cmp.Or(env.App, "net-connector")
+		dir := env.ToolDir(name)
+		if dir == "" {
+			return nil, failure.New(failure.CodeInvalid, "resolve environment recording directory")
+		}
+		cfg.Dir = filepath.Join(dir, "recordings")
+	}
+	return record.New(cfg)
 }
 
 // EnvironmentPort opens runtime sessions for one network profile. Creating it

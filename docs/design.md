@@ -28,7 +28,9 @@
 
 ## 会话录像
 
-每个会话由 expect 引擎录像（默认开启，`~/.local/share/gatework/expect/<日期>/<设备标签>_<时间>_<会话>.{log,cast}`），`connector.Options.Recorder` 或 `EXPECT_RECORD_*` 环境变量配置，`record.Disabled()`/`EXPECT_RECORD=off` 关闭。凭据、标记为 `Sensitive` 的完整命令及其原样回显、`Grammar.Redact` 匹配的配置密文在录像中遮蔽。敏感命令的响应隐藏命令并省略 `Raw`。测试必须显式关闭录像。
+会话录像默认开启。通过 `bootstrap.FromEnvironment` 创建的会话将录像写入所选环境的私有数据库，默认路径为 `~/.local/share/gatework/<环境>.sqlite`。`GATEWORK_DATA_HOME` 可指定数据目录。直接使用 `connector.NewDialerFromEnv` 时，录像默认写入 `~/.local/share/gatework/expect`。两种入口均支持通过 `EXPECT_RECORD_DIR` 指定录像文件目录，或通过 `EXPECT_RECORD=off` 关闭录像。调用方也可通过 `connector.Options.Recorder` 提供自定义记录器或 `record.Disabled()`。
+
+凭据、标记为 `Sensitive` 的完整命令及其原样回显、`Grammar.Redact` 匹配的配置密文在录像中遮蔽。敏感命令的响应隐藏命令并省略 `Raw`。测试必须显式关闭录像。
 
 ## 安全不变量
 

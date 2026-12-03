@@ -20,7 +20,6 @@ import (
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/secret"
-	"github.com/gatework/netops/store/archive"
 	"github.com/gatework/netops/store/snapshot"
 )
 
@@ -71,11 +70,7 @@ func verifyTruncatedCollection(t *testing.T, platform, cmd string, cause error, 
 	if report.Accepted != 1 {
 		t.Fatal(report)
 	}
-	a, err := archive.Open(filepath.Join(root, "configurations"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := Configurations{Inventory: inv, archive: a, connection: &environmentConnection{profile: nboot.Environment{CacheDir: root, ConfigTTL: time.Hour}, transport: dialer}}
+	c := Configurations{Inventory: inv, archiveDir: filepath.Join(root, "configurations"), connection: &environmentConnection{profile: nboot.Environment{CacheDir: root, ConfigTTL: time.Hour}, transport: dialer}}
 	good, err := c.Collect(t.Context(), d, nil)
 	if err != nil {
 		t.Fatalf("initial verified collection: %v", err)

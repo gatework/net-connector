@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"sync"
 
 	"github.com/gatework/expect/record"
@@ -15,10 +14,11 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/store/environment"
 )
 
 // FromEnvironment resolves credentials for online access. Sessions record
-// under the tool's recordings directory in the selected environment unless
+// in the selected environment database unless
 // EXPECT_RECORD_DIR overrides it. EXPECT_RECORD=off disables recording.
 func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environment) (*connector.Dialer, error) {
 	effective, err := env.LoadCredentials(ctx, env.ConfigPath(), profile.EnvFile, false)
@@ -48,11 +48,12 @@ func environmentRecorder(env nboot.Env, name string, effective map[string]string
 	cfg.Home = cmp.Or(effective["HOME"], env.Home)
 	if cfg.Enabled && cfg.Dir == "" {
 		env.App = cmp.Or(env.App, "net-connector")
-		dir := env.ToolDir(name)
-		if dir == "" {
+		name = cmp.Or(name, env.Environ["GATEWORK_ENVIRONMENT"], "default")
+		path, err := environment.Path(env.DataRoot(), name)
+		if err != nil {
 			return nil, failure.New(failure.CodeInvalid, "resolve environment recording directory")
 		}
-		cfg.Dir = filepath.Join(dir, "recordings")
+		cfg.OpenSink = environment.TranscriptSink(path, name, env.App, cfg.MaxAge)
 	}
 	return record.New(cfg)
 }

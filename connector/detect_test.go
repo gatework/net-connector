@@ -1,9 +1,11 @@
 package connector_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
 )
 
@@ -19,12 +21,25 @@ func TestDetect(t *testing.T) {
 		reply("show version\n", "show version\r\nCisco IOS XE Software, Version 17.09.04a\r\nCisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE)\r\n --More-- "),
 		reply(" ", "\r\nsw1 uptime is 3 weeks\r\nsw1#"),
 	}
-	d, err := connector.NewDialer(options(t, connectortestDialer(t, script)))
+	o := options(t, connectortestDialer(t, script))
+	var pages, passwords int
+	o.Observe = func(_ context.Context, e connector.Event) {
+		if e.Terminal.Kind == terminal.Page {
+			pages++
+		}
+		if e.Terminal.Kind == terminal.PasswordPrompt && e.Terminal.Sensitive {
+			passwords++
+		}
+	}
+	d, err := connector.NewDialer(o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dv := dev("")
 	got, err := d.Detect(t.Context(), dv)
+	if pages != 1 || passwords != 1 {
+		t.Errorf("pages=%d password prompts=%d", pages, passwords)
+	}
 	if err != nil || got != "cisco_ios" {
 		t.Fatalf("detect = %q, %v", got, err)
 	}

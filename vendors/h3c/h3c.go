@@ -11,18 +11,23 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform      = family.Platform
+	configRead    = family.ConfigRead
+	detection     = family.Detection
+	comwareSwitch = Switch
+)
+
 // Switch is a Comware switch or router.
 type Switch struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 // Wireless is a Comware wireless controller. It shares the Comware dialect
 // and differs in its key and inventory match.
-type Wireless struct{ Switch }
+type Wireless struct{ comwareSwitch }
 
 var (
 	_ driver.Saver        = Switch{}
@@ -75,9 +80,13 @@ var (
 
 func newSwitch(key string, m driver.Matcher, fp *regexp.Regexp) Switch {
 	return Switch{
-		Base: driver.NewBase(key, Grammar()), ConfigRead: family.Read("display current-configuration").Ending(family.TrailerComware),
-		Verbs: driver.Verbs{"display", "dis", "ping", "tracert"}, Matcher: m,
-		Fingerprint: driver.Fingerprint{Probe: "display version", Output: fp},
+		platform: family.NewPlatform(
+			driver.MustNewBase(key, Grammar()),
+			m,
+			family.Reads{Verbs: driver.Verbs{"display", "dis", "ping", "tracert"}},
+		),
+		configRead: family.Read("display current-configuration", family.TrailerComware),
+		detection:  family.Detect("display version", fp),
 	}
 }
 

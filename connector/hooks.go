@@ -3,18 +3,18 @@ package connector
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
 )
 
 // OpKind names a session operation in hooks.
 type OpKind string
 
-// Operations a hook sees.
+// Operations exposed through policy checks and observations.
 const (
 	OpLogin      OpKind = "login"
 	OpDetect     OpKind = "detect"
@@ -32,182 +32,284 @@ const (
 	OpLogout     OpKind = "logout"
 )
 
-// Operation is what a hook knows about an operation before it runs.
-// Sensitive commands are masked.
-type Operation struct {
-	Kind     OpKind
-	Device   device.Device
-	Platform string
-	Commands []string
+// Phase separates a prospective decision from a check immediately before a send.
+type Phase string
+
+// Policy phases. CheckPlan runs once per known command and never authorizes a future send.
+const (
+	CheckOperation Phase = "operation"
+	CheckReady     Phase = "ready"
+	CheckPlan      Phase = "plan"
+	CheckSend      Phase = "send"
+)
+
+// Check is an immutable snapshot. Only policies see command text. Neither
+// credentials nor automatic replies are business commands.
+type Check struct {
+	Phase              Phase
+	Op                 OpKind
+	DeviceID, Platform string
+	Role               string
+	Writable           bool
+	Write              bool
+	Mode               terminal.Mode
+	Risk               terminal.Risk
+	Text               string
+	Sensitive          bool
+	Step               int
+	Via                Via
+	Save               bool
 }
 
-// Outcome is how an operation ended.
-type Outcome struct {
-	Err      error
-	Code     failure.Code
-	Reason   string
-	Duration time.Duration
-	// Receipt is the evidence of a procedure (save, commit, export...).
-	Receipt *terminal.Receipt
+// Policy may veto a request. Implementations must be safe across sessions,
+// honor ctx cancellation and never call back into the session.
+type Policy func(context.Context, Check) error
+
+// Observer receives synchronous metadata. Return promptly, never wait on
+// the session and support concurrent notifications, including refused calls.
+type Observer func(context.Context, Event)
+
+// EventKind identifies a lifecycle event.
+type EventKind string
+
+// Event kinds are independent of vendor syntax and device output.
+const (
+	OperationStarted  EventKind = "operation_started"
+	OperationFinished EventKind = "operation_finished"
+	SlotWaiting       EventKind = "slot_waiting"
+	SlotAcquired      EventKind = "slot_acquired"
+	SlotReleased      EventKind = "slot_released"
+	TransportEvent    EventKind = "transport"
+	TerminalEvent     EventKind = "terminal"
+	RoleChanged       EventKind = "role_changed"
+	IdentityChecked   EventKind = "identity_checked"
+	PolicyDenied      EventKind = "policy_denied"
+	SessionReady      EventKind = "session_ready"
+	SessionClosing    EventKind = "session_closing"
+	LogoutFinished    EventKind = "logout_finished"
+	SessionClosed     EventKind = "session_closed"
+	TransferReserved  EventKind = "transfer_reserved"
+	TransferStarted   EventKind = "transfer_started"
+	TransferWaiting   EventKind = "transfer_waiting"
+	TransferFinished  EventKind = "transfer_finished"
+)
+
+// Event contains only bounded metadata and opaque correlation identifiers.
+// It never contains a session, command, error, receipt, device or raw response.
+type Event struct {
+	SessionID                       string
+	Sequence, OperationID, ParentID uint64
+	Kind                            EventKind
+	Op                              OpKind
+	Phase                           Phase
+	Terminal                        terminal.Event
+	Transport                       transport.Event
+	Code                            failure.Code
+	Reason                          string
+	Role                            string
+	Duration                        time.Duration
+	Writable, Confirmed, Pending    bool
+	Via                             Via
+	Save                            bool
+	Accepted, Rejected, Unanswered  int
+	FailedSteps                     int
 }
 
-// CommandInfo is what a hook knows about one command before it is sent.
-type CommandInfo struct {
-	// Text is the command, masked when Sensitive.
-	Text      string
-	Sensitive bool
-	Mode      terminal.Mode
-	// Op is the operation that sends the command.
-	Op OpKind
+type lifecycle struct {
+	id                   string
+	operations, sequence atomic.Uint64
+	policies             []Policy
+	observe              Observer
 }
 
-// Hooks observe and may veto a session's lifecycle, in the spirit of
-// net/http/httptrace.ClientTrace: every field is optional. Hooks can stop
-// an operation but cannot change what is sent or what the device answered,
-// so receipts and audit trails stay trustworthy. Built-in guards (HA role,
-// identity) run first and cannot be bypassed.
-//
-// Hooks may be called from several sessions at once and must be safe for
-// concurrent use.
-type Hooks struct {
-	// OnOpen runs after login, the platform's login inspection and the
-	// identity check. An error closes the session and fails the Dial.
-	OnOpen func(ctx context.Context, s *Session) error
-	// OnClose runs before the session logs out.
-	OnClose func(ctx context.Context, s *Session)
-	// Before runs before an operation; an error vetoes it and nothing is
-	// sent. Logout cannot be vetoed.
-	Before func(ctx context.Context, op Operation) error
-	// After runs after every operation, including vetoed and failed ones.
-	After func(ctx context.Context, op Operation, out Outcome)
-	// BeforeCommand runs before each command line is sent: preparation,
-	// mode changes, procedure and script steps, every Apply line. An error
-	// vetoes the command; the session stays usable. Credentials, pager
-	// keys and answers to questions are not commands.
-	BeforeCommand func(ctx context.Context, dev device.Device, cmd CommandInfo) error
-	// AfterCommand reports completed responses and unanswered transport writes.
-	AfterCommand func(ctx context.Context, dev device.Device, ev terminal.Event)
+// operation lives only for a call, including its nested procedures. The
+// terminal receives the same context, even in expect's response handlers.
+type operation struct {
+	reviewed                       map[OpKind][]terminal.CommandCheck
+	id, parent                     uint64
+	kind                           OpKind
+	started                        time.Time
+	write                          bool
+	step                           int
+	via                            Via
+	save, confirmed, pending       bool
+	accepted, rejected, unanswered int
+	failedSteps                    int
 }
 
-// Observer receives command events, for metrics and audit trails.
-type Observer interface {
-	Observe(dev device.Device, ev terminal.Event)
+// Formatting an instrumented context must never print reviewed commands.
+func (op *operation) String() string { return string(op.kind) }
+
+type operationKey struct{}
+
+func current(ctx context.Context) *operation {
+	op, _ := ctx.Value(operationKey{}).(*operation)
+	return op
 }
 
-// ObserverHooks adapts an Observer to Hooks.AfterCommand.
-func ObserverHooks(o Observer) Hooks {
-	return Hooks{AfterCommand: func(_ context.Context, dev device.Device, ev terminal.Event) { o.Observe(dev, ev) }}
+func (s *Session) start(ctx context.Context, kind OpKind) context.Context {
+	op := &operation{kind: kind}
+	if parent := current(ctx); parent != nil {
+		op.parent, op.via, op.save = parent.id, parent.via, parent.save
+	}
+	return s.begin(ctx, op)
 }
 
-// chain runs hooks in order; After hooks run in reverse, like defers.
-type chain []Hooks
+func (s *Session) begin(ctx context.Context, op *operation) context.Context {
+	op.id, op.started = s.life.operations.Add(1), s.now()
+	ctx = context.WithValue(ctx, operationKey{}, op)
+	s.emit(ctx, Event{Kind: OperationStarted})
+	return ctx
+}
 
-func (c chain) before(ctx context.Context, op Operation) error {
-	for _, h := range c {
-		if h.Before == nil {
-			continue
+func (s *Session) finish(ctx context.Context, err error) {
+	if s.life.observe == nil {
+		return
+	}
+	op := current(ctx)
+	ev := outcome(OperationFinished, err)
+	ev.Duration = s.now().Sub(op.started)
+	ev.Accepted, ev.Rejected, ev.Unanswered = op.accepted, op.rejected, op.unanswered
+	ev.Confirmed, ev.Pending = op.confirmed, op.pending
+	ev.FailedSteps = op.failedSteps
+	s.emit(ctx, ev)
+}
+
+func outcome(kind EventKind, err error) Event {
+	ev := Event{Kind: kind, Code: failure.Primary(err)}
+	// Neither third-party errors nor script-defined signature names are trusted.
+	switch r := failure.Reason(err); r {
+	case "vetoed", "identity_mismatch", "ha_backup", "ha_fault", "ha_passive", "ha_standby", "ha_suspended", "ha_non-functional", "ha_unknown",
+		"config_truncated", "desynced", "no_success_evidence", "login_failed", "account_locked", "enable_failed", "password_expired",
+		"not_read_only", "no_path", "unexpected_mode", "candidate_closed", "candidate_open", "unanswered_question", "disruptive_question",
+		"destination_mismatch", "receipt_mismatch", "size_mismatch", "digest_mismatch", "not_received", "per_device_limit", "closing", "policy_panic":
+		ev.Reason = r
+	}
+	if ev.Code != failure.CodeUnset && !ev.Code.Valid() {
+		ev.Code = failure.CodeInternal
+	}
+	return ev
+}
+
+func (s *Session) emit(ctx context.Context, ev Event) {
+	if s.life.observe == nil {
+		return
+	}
+	op := current(ctx)
+	ev.Sequence = s.life.sequence.Add(1)
+	ev.SessionID = s.life.id
+	if op != nil {
+		ev.Op, ev.OperationID, ev.ParentID = op.kind, op.id, op.parent
+		ev.Via, ev.Save = op.via, op.save
+	}
+	defer func() {
+		if recover() != nil {
+			s.log.WarnContext(ctx, "connector: observer panic")
 		}
-		if err := h.Before(ctx, op); err != nil {
-			return vetoed(err)
+	}()
+	s.life.observe(ctx, ev)
+}
+
+func (s *Session) terminalEvent(ctx context.Context, fact terminal.Event) {
+	if op := current(ctx); op != nil && fact.Kind == terminal.CommandDone && fact.Attempted {
+		switch fact.Verdict {
+		case terminal.Accepted:
+			op.accepted++
+		case terminal.Rejected:
+			op.rejected++
+		case terminal.Unanswered:
+			op.unanswered++
 		}
 	}
-	return nil
+	s.emit(ctx, Event{Kind: TerminalEvent, Terminal: fact, Code: fact.Failure})
 }
 
-func (c chain) after(ctx context.Context, op Operation, out Outcome) {
-	for _, h := range slices.Backward(c) {
-		if h.After != nil {
-			h.After(ctx, op, out)
-		}
+func (s *Session) trace(ctx context.Context) context.Context {
+	if s.life.observe == nil {
+		return ctx
 	}
+	return transport.WithTrace(ctx, func(ctx context.Context, ev transport.Event) {
+		s.emit(ctx, Event{Kind: TransportEvent, Transport: ev, Code: ev.Code})
+	})
 }
 
-func (c chain) open(ctx context.Context, s *Session) error {
-	for _, h := range c {
-		if h.OnOpen == nil {
-			continue
-		}
-		if err := h.OnOpen(ctx, s); err != nil {
-			return vetoed(err)
-		}
-	}
-	return nil
-}
-
-func (c chain) close(ctx context.Context, s *Session) {
-	for _, h := range slices.Backward(c) {
-		if h.OnClose != nil {
-			h.OnClose(ctx, s)
-		}
-	}
-}
-
-// vetoed keeps a hook's coded error; an uncoded one becomes invalid_input
-// with reason "vetoed". The hook's error stays in the chain for errors.Is.
-func vetoed(err error) error {
-	if failure.Primary(err) != failure.CodeUnset && failure.Primary(err) != failure.CodeInternal {
+func (s *Session) check(ctx context.Context, c Check) error {
+	op := current(ctx)
+	c.DeviceID, c.Platform = s.dev.ID, s.dev.Platform
+	state := s.State()
+	c.Role, c.Writable = safeRole(state.Role), state.Writable && !s.identityMismatch
+	c.Op, c.Write, c.Via, c.Save = op.kind, op.write, op.via, op.save
+	if err := s.allowed(ctx, c.Write); err != nil {
 		return err
 	}
-	return failure.Wrap(failure.CodeInvalid, "connector: hook", err).Because("vetoed")
-}
-
-// tracker tells the command hooks which operation is running. The
-// terminal session's guard and observer read it; one session runs one
-// operation at a time.
-type tracker struct {
-	dev   device.Device
-	hooks chain
-	op    OpKind
-}
-
-// guard is the terminal command guard of a session.
-func (tr *tracker) guard(ctx context.Context, cmd terminal.Command) error {
-	info := CommandInfo{Text: cmd.Text, Sensitive: cmd.Sensitive, Mode: cmd.Mode, Op: tr.op}
-	if cmd.Sensitive {
-		info.Text = secret.Mask
-	}
-	for _, h := range tr.hooks {
-		if h.BeforeCommand == nil {
-			continue
+	for _, p := range s.life.policies {
+		if err := callPolicy(ctx, p, c); err != nil {
+			ev := outcome(PolicyDenied, err)
+			ev.Phase = c.Phase
+			s.emit(ctx, ev)
+			return err
 		}
-		if err := h.BeforeCommand(ctx, tr.dev, info); err != nil {
-			return vetoed(err)
+		if err := s.allowed(ctx, c.Write); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// observe is the terminal observer of a session.
-func (tr *tracker) observe(ev terminal.Event) {
-	for _, h := range tr.hooks {
-		if h.AfterCommand != nil {
-			h.AfterCommand(context.Background(), tr.dev, ev)
+func callPolicy(ctx context.Context, p Policy, c Check) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = failure.New(failure.CodeInternal, "connector: policy").Because("policy_panic")
+		}
+	}()
+	if err = p(ctx, c); err == nil {
+		return nil
+	}
+	code := failure.Primary(err)
+	if !code.Valid() || code == failure.CodeInternal {
+		code = failure.CodeInvalid
+	}
+	return failure.Wrap(code, "connector: policy", err).Because("vetoed")
+}
+
+func (s *Session) guard(ctx context.Context, cmd terminal.CommandCheck) error {
+	op := current(ctx)
+	op.step++
+	return s.check(ctx, Check{Phase: CheckSend, Step: op.step, Text: cmd.Text, Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Risk})
+}
+
+// plan consumes a repeatable projection of an immutable input. Complete
+// all validation before handing even the first line to an application.
+func (s *Session) plan(ctx context.Context, commands commandList) error {
+	for i := range commands.count {
+		if err := commands.at(i).Validate(); err != nil {
+			return failure.Wrap(failure.CodeInvalid, "connector: preflight", err)
 		}
 	}
+	if err := s.check(ctx, Check{Phase: CheckOperation}); err != nil {
+		return err
+	}
+	return s.review(ctx, commands)
 }
 
-// terminalHooks returns the terminal options that feed tr, nil when no
-// hook needs them.
-func (tr *tracker) terminalHooks() (func(context.Context, terminal.Command) error, func(terminal.Event)) {
-	var guard func(context.Context, terminal.Command) error
-	var observe func(terminal.Event)
-	if slices.ContainsFunc(tr.hooks, func(h Hooks) bool { return h.BeforeCommand != nil }) {
-		guard = tr.guard
+func (s *Session) review(ctx context.Context, commands commandList) error {
+	if len(s.life.policies) == 0 {
+		return nil
 	}
-	if slices.ContainsFunc(tr.hooks, func(h Hooks) bool { return h.AfterCommand != nil }) {
-		observe = tr.observe
+	for i := range commands.count {
+		cmd := commands.at(i)
+		if err := s.check(ctx, Check{Phase: CheckPlan, Step: i + 1, Text: preview(cmd).Text, Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Allow}); err != nil {
+			return err
+		}
 	}
-	return guard, observe
+	return nil
 }
 
-// op runs fn as one operation: the built-in write guard when write is
-// set, the Before hooks, fn, then the After hooks with the outcome.
-func (s *Session) op(ctx context.Context, kind OpKind, commands []string, write bool, fn func(context.Context) error) error {
+func (s *Session) op(ctx context.Context, kind OpKind, commands []terminal.Command, write bool, fn func(context.Context) error) error {
 	return s.perform(ctx, kind, commands, write, func(ctx context.Context) (*terminal.Receipt, error) { return nil, fn(ctx) })
 }
 
-// opReceipt is op for a procedure whose receipt the After hooks see.
-func (s *Session) opReceipt(ctx context.Context, kind OpKind, commands []string, write bool, fn func(context.Context) (terminal.Receipt, error)) (terminal.Receipt, error) {
+func (s *Session) opReceipt(ctx context.Context, kind OpKind, commands []terminal.Command, write bool, fn func(context.Context) (terminal.Receipt, error)) (terminal.Receipt, error) {
 	var rec terminal.Receipt
 	err := s.perform(ctx, kind, commands, write, func(ctx context.Context) (*terminal.Receipt, error) {
 		var err error
@@ -217,43 +319,36 @@ func (s *Session) opReceipt(ctx context.Context, kind OpKind, commands []string,
 	return rec, err
 }
 
-func (s *Session) perform(ctx context.Context, kind OpKind, commands []string, write bool, fn func(context.Context) (*terminal.Receipt, error)) error {
-	operation := Operation{Kind: kind, Device: s.dev.Clone(), Platform: s.drv.Platform(), Commands: commands}
-	start := s.now()
-	var rec *terminal.Receipt
-	var err error
-	if write {
-		err = s.guardWrite("connector: " + string(kind))
+func (s *Session) perform(ctx context.Context, kind OpKind, commands []terminal.Command, write bool, fn func(context.Context) (*terminal.Receipt, error)) (err error) {
+	planned, ok := current(ctx).reviewed[kind]
+	if current(ctx).kind != kind {
+		ctx = s.start(ctx, kind)
+		defer func() { s.finish(ctx, err) }()
 	}
-	if err == nil {
-		err = s.tr.hooks.before(ctx, operation)
+	op := current(ctx)
+	op.write = write
+	if err := s.allowed(ctx, write); err != nil {
+		return err
 	}
-	if err == nil {
-		prev := s.tr.op
-		s.tr.op = kind
-		rec, err = fn(ctx)
-		s.tr.op = prev
+	if !ok || !slices.EqualFunc(planned, commands, sameCommand) {
+		if err := s.plan(ctx, steps(commands)); err != nil {
+			return err
+		}
 	}
-	s.tr.hooks.after(ctx, operation, outcome(err, rec, s.now().Sub(start)))
+	rec, err := fn(ctx)
+	if rec != nil {
+		// A commit can be proven even if logout fails. An export must
+		// also match the requested destination before it is confirmed.
+		op.confirmed = rec.Evidence != "" && (kind != OpExport || err == nil)
+		op.pending = !rec.Deadline.IsZero()
+	}
 	return err
 }
 
-func outcome(err error, rec *terminal.Receipt, d time.Duration) Outcome {
-	out := Outcome{Err: err, Duration: d, Receipt: rec}
-	if err != nil {
-		out.Code, out.Reason = failure.Primary(err), failure.Reason(err)
+func readCommands(lines []string) []terminal.Command {
+	commands := make([]terminal.Command, len(lines))
+	for i, line := range lines {
+		commands[i].Text = line
 	}
-	return out
-}
-
-// texts masks sensitive terminal commands for an Operation.
-func texts(cmds ...terminal.Command) []string {
-	out := make([]string, len(cmds))
-	for i, c := range cmds {
-		out[i] = c.Text
-		if c.Sensitive {
-			out[i] = secret.Mask
-		}
-	}
-	return out
+	return commands
 }

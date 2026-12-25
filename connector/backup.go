@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"math"
 	"net/netip"
 	"strconv"
@@ -50,8 +49,8 @@ func (v Via) String() string {
 // BackupOptions configure Backup.
 type BackupOptions struct {
 	Via Via
-	// Save saves the running configuration first (ViaTFTP), on platforms
-	// that upload the startup file. It is a change: HA standbys refuse.
+	// Save saves the running configuration before a ViaTFTP or ViaSFTP
+	// transfer. It requires a writable session.
 	Save bool
 	// VRF is the management VRF the device uploads through.
 	VRF string
@@ -83,18 +82,26 @@ type Backup struct {
 // Backup reads the configuration, over the session or through a device
 // upload whose arrival the receiver confirms. A TFTP backup succeeds only
 // when the server received the reserved file from the device and, when
-// the device reported a byte count, the counts agree.
-func (s *Session) Backup(ctx context.Context, o BackupOptions) (Backup, error) {
-	if err := s.acquireOperation(); err != nil {
+// the device reported a byte count, the counts agree. An empty upload
+// or download cannot confirm a configuration backup.
+func (s *Session) Backup(ctx context.Context, o BackupOptions) (result Backup, err error) {
+	save := o.Save && (o.Via == ViaTFTP || o.Via == ViaSFTP)
+	ctx, done, err := s.acquireOp(ctx, &operation{kind: OpBackup, via: o.Via, save: save}, false)
+	if err != nil {
 		return Backup{}, err
 	}
-	defer s.operation.Unlock()
+	defer func() { done(err) }()
 
 	var b Backup
-	err := s.perform(ctx, OpBackup, nil, false, func(ctx context.Context) (*terminal.Receipt, error) {
+	err = s.op(ctx, OpBackup, nil, save, func(ctx context.Context) error {
 		var err error
+		s.emit(ctx, Event{Kind: TransferStarted})
 		b, err = s.backup(ctx, o)
-		return b.Device, err
+		ev := outcome(TransferFinished, err)
+		ev.Confirmed = err == nil
+		s.emit(ctx, ev)
+		current(ctx).confirmed = ev.Confirmed
+		return err
 	})
 	return b, err
 }
@@ -124,12 +131,19 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	if err != nil {
 		return Backup{}, err
 	}
+	if res == nil {
+		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
+	}
 	defer res.Cancel()
+	s.emit(ctx, Event{Kind: TransferReserved})
 	p, err := s.exportProcedure(driver.Export{Server: s.rcv.Address(), File: res.File(), VRF: o.VRF})
 	if err != nil {
 		return Backup{}, err
 	}
 	if o.Save {
+		if err := s.planProcedure(ctx, OpExport, p, false); err != nil {
+			return Backup{}, err
+		}
 		if err := s.save(ctx); err != nil {
 			return Backup{}, err
 		}
@@ -145,6 +159,7 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	}
 	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
+	s.emit(wctx, Event{Kind: TransferWaiting})
 	got, err := res.Wait(wctx)
 	if err != nil {
 		return b, failure.Wrap(failure.CodeUnconfirmed, "connector: backup", err).Because("not_received")
@@ -178,6 +193,9 @@ func readUpload(ctx context.Context, got transfer.Receipt, deviceValues map[stri
 	}
 	if got.SHA256 != "" && !strings.EqualFold(got.SHA256, sum) {
 		return "", failure.New(failure.CodeUnconfirmed, "connector: backup").Because("digest_mismatch")
+	}
+	if len(data) == 0 {
+		return "", failure.New(failure.CodeIncomplete, "connector: backup").Because("config_truncated")
 	}
 	return text(data), nil
 }
@@ -242,16 +260,54 @@ func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	var buf bytes.Buffer
-	h := sha256.New()
-	n, err := s.fetch(ctx, o.Path, io.MultiWriter(&buf, h))
+	if err := s.allowed(ctx, false); err != nil {
+		return Backup{}, err
+	}
+	data, err := s.fetch(s.trace(ctx), o.Path)
 	if err != nil {
 		return Backup{Via: ViaSFTP}, err
 	}
-	rec := transfer.Receipt{File: o.Path, Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Peer: s.dev.Mgmt, At: s.now().UTC()}
-	b := Backup{Via: ViaSFTP, Text: text(buf.Bytes()), Received: &rec}
-	if b.Text == "" && buf.Len() > 0 {
-		b.Binary = buf.Bytes()
+	sum := sha256.Sum256(data)
+	rec := transfer.Receipt{
+		File: o.Path, Bytes: int64(len(data)), SHA256: hex.EncodeToString(sum[:]),
+		Peer: s.dev.Mgmt, At: s.now().UTC(),
+	}
+	b := Backup{Via: ViaSFTP, Text: text(data), Received: &rec}
+	if b.Text == "" {
+		b.Binary = data
 	}
 	return b, nil
+}
+
+// download enforces the session's memory bound even for a custom Fetcher.
+// A failed write must not turn into a successful partial receipt.
+type download struct {
+	buf   bytes.Buffer
+	limit int64
+	err   error
+}
+
+func (d *download) Write(p []byte) (int, error) {
+	if d.err != nil {
+		return 0, d.err
+	}
+	if int64(len(p)) > d.limit-int64(d.buf.Len()) {
+		d.err = failure.New(failure.CodeLimit, "connector: backup").Because("file_too_large")
+		return 0, d.err
+	}
+	return d.buf.Write(p)
+}
+
+func (d *download) verify(n int64, err error) ([]byte, error) {
+	switch {
+	case d.err != nil:
+		return nil, d.err
+	case err != nil:
+		return nil, err
+	case n != int64(d.buf.Len()):
+		return nil, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
+	case n == 0:
+		return nil, failure.New(failure.CodeIncomplete, "connector: backup").Because("config_truncated")
+	}
+	return d.buf.Bytes(), nil
 }

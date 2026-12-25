@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pin "github.com/pin/tftp/v3"
@@ -108,6 +109,35 @@ func TestReceive(t *testing.T) {
 	}
 }
 
+func TestReceiveNetASCII(t *testing.T) {
+	t.Parallel()
+	s := server(t, tftp.Options{})
+	r, err := s.Reserve("sw", loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send, err := client(t, s).Send(r.File(), "netascii")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const body = "a\nb\n"
+	if _, err := send.ReadFrom(strings.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := r.Wait(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(rec.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(got)
+	if string(got) != body || rec.Bytes != int64(len(got)) || rec.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("stored %q, receipt %+v", got, rec)
+	}
+}
+
 func TestRefusals(t *testing.T) {
 	t.Parallel()
 	s := server(t, tftp.Options{MaxSize: 1024})
@@ -179,4 +209,75 @@ func TestCloseFailsPending(t *testing.T) {
 	if _, err := s.Reserve("sw", loopback); failure.Primary(err) != failure.CodeClosed {
 		t.Errorf("reserve after close: %v", err)
 	}
+}
+
+// startupConn suspends the listener before pin registers its connection.
+type startupConn struct {
+	net.PacketConn
+	proceed chan struct{}
+	reading chan struct{}
+	done    chan struct{}
+	ready   sync.Once
+	closed  int
+}
+
+func (c *startupConn) LocalAddr() net.Addr {
+	<-c.proceed
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
+
+func (c *startupConn) ReadFrom([]byte) (int, net.Addr, error) {
+	c.ready.Do(func() { close(c.reading) })
+	<-c.done
+	return 0, nil, net.ErrClosed
+}
+
+func (c *startupConn) Close() error {
+	c.closed++
+	if c.done != nil && c.closed == 1 {
+		close(c.done)
+	}
+	return nil
+}
+
+func TestServer_CloseAfterStartup(t *testing.T) {
+	t.Parallel()
+	conn := &startupConn{proceed: make(chan struct{}), reading: make(chan struct{}), done: make(chan struct{})}
+	close(conn.proceed)
+	s, err := tftp.Serve(conn, tftp.Options{Advertise: "127.0.0.1", Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-conn.reading
+	if err := s.Close(); err != nil || conn.closed != 1 {
+		t.Fatalf("listener closed %d times, err %v", conn.closed, err)
+	}
+}
+
+func TestServer_CloseDuringStartup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		conn := &startupConn{proceed: make(chan struct{})}
+		s, err := tftp.Serve(conn, tftp.Options{Advertise: "127.0.0.1", Dir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 2)
+		go func() { done <- s.Close() }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Error("Close returned before Serve stopped")
+		}
+		go func() { done <- s.Close() }()
+		close(conn.proceed)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+		if conn.closed != 1 {
+			t.Errorf("listener closed %d times, want once", conn.closed)
+		}
+	})
 }

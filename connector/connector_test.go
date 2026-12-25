@@ -53,6 +53,7 @@ func TestNewDialerFromEnv(t *testing.T) {
 	opts := connector.Options{Registry: vendors.Builtin(), Transport: connectortest.NewDialer(t), Recorder: record.Disabled()}
 	env := map[string]string{"EXPECT_RECORD": "invalid", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "test"}
 	d, err := connector.NewDialerFromEnv(opts, env)
+	delete(env, "NC_DEVICE_USERNAME")
 	if err != nil || !d.CanConnect(t.Context(), dev("cisco_nxos")) {
 		t.Fatalf("explicit recorder and environment credentials: %v", err)
 	}
@@ -308,8 +309,14 @@ func TestHillstoneBackupAdmitsOnlyReads(t *testing.T) {
 		send("SG-6000(B)# "),
 		reply("terminal length 0\n", "\r\nSG-6000(B)# "),
 		reply("show clock\n", "show clock\r\n08:00 UTC\r\nSG-6000(B)# "),
+		reply("export configuration startup to tftp server 192.0.2.9 vrouter mgt-vr backup.cfg\n", "Export ok, target file name backup.cfg\r\nSG-6000(B)# "),
+		reply("export configuration startup to tftp server 192.0.2.9 vrouter mgt-vr backup-1.cfg\n", "Export ok, target file name backup-1.cfg\r\nSG-6000(B)# "),
 	}
-	err := open(t, "hillstone", script, func(ctx context.Context, s *connector.Session) error {
+	rcv := &receiver{t: t, data: "sysname backup\n"}
+	target := dev("hillstone")
+	target.Name = "backup"
+	d := tftpDialer(t, rcv, append(script, bye(t, "hillstone")...))
+	opErr, closeErr := d.Open(t.Context(), target, func(ctx context.Context, s *connector.Session) error {
 		if got, err := s.Show(ctx, "show clock"); err != nil || got != "08:00 UTC" {
 			t.Fatalf("backup read = %q, %v", got, err)
 		}
@@ -320,8 +327,21 @@ func TestHillstoneBackupAdmitsOnlyReads(t *testing.T) {
 			}
 		}
 		requireBackup(s.Save(ctx))
-		_, err := s.Export(ctx, driver.Export{})
-		requireBackup(err)
+		for _, via := range []connector.Via{connector.ViaTFTP, connector.ViaSFTP} {
+			_, err := s.Backup(ctx, connector.BackupOptions{Via: via, Save: true})
+			requireBackup(err)
+		}
+		if rcv.peer.IsValid() {
+			t.Fatal("write guard ran after reserving the upload")
+		}
+		rec, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "backup.cfg"})
+		if err != nil || rec.Evidence != "file_sent" {
+			t.Fatalf("standby export = %+v, %v", rec, err)
+		}
+		backup, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
+		if err != nil || backup.Text != rcv.data || backup.Received == nil {
+			t.Fatalf("standby backup = %+v, %v", backup, err)
+		}
 		_, err = s.Commit(ctx, []string{"test"}, driver.CommitOptions{})
 		requireBackup(err)
 		_, err = s.ConfirmCommit(ctx)
@@ -338,15 +358,15 @@ func TestHillstoneBackupAdmitsOnlyReads(t *testing.T) {
 		}
 		_, err = s.Show(ctx, "configure")
 		requireBackup(err)
-		c, err := s.Collect(ctx, []string{"configure"})
+		c, err := s.Collect(ctx, []string{"show clock", "configure"})
 		requireBackup(err)
-		if len(c.Outputs) != 1 || c.Outputs[0].Failure != failure.CodeUnsupported {
+		if len(c.Outputs) != 1 || c.Outputs[0].Command != "configure" || c.Outputs[0].Failure != failure.CodeUnsupported {
 			t.Fatalf("backup capture = %+v", c)
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
+	if opErr != nil || closeErr != nil {
+		t.Fatal(opErr, closeErr)
 	}
 }
 

@@ -48,12 +48,12 @@ opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Sessi
 | `cisco_nxos` | `cisco.NXOS` | config、save、export、checkpoint、readonly、detect |
 | `cisco_ios` | `cisco.IOS` | config、save、export、readonly（enable 提权）、detect |
 | `huawei` | `huawei.VRP` | config、save、export、readonly、detect |
-| `juniper` | `juniper.Junos` | config、commit（exclusive、check、confirmed）、candidate、confirm、detect |
-| `palo_alto` | `paloalto.PANOS` | config（set 格式，前后 `show config diff` 为空才接受）、commit、HA 角色、detect |
-| `hillstone` | `hillstone.StoneOS` | config、save、HA 角色、detect |
-| `fortinet` | `fortinet.FortiOS` | config、detect |
-| `radware` | `radware.Alteon` | config、HA 角色 |
-| `centec` / `topsec` | `centec.CNOS` / `topsec.TOS` | config（centec 另有 save） |
+| `juniper` | `juniper.Junos` | config、export、readonly、commit（exclusive、check、confirmed）、candidate、confirm、detect |
+| `palo_alto` | `paloalto.PANOS` | config（set 格式，前后 `show config diff` 为空才接受）、export、readonly、commit、HA 角色、detect |
+| `hillstone` | `hillstone.StoneOS` | config、save、export、readonly、HA 角色、detect |
+| `fortinet` | `fortinet.FortiOS` | config、export、readonly、detect |
+| `radware` | `radware.Alteon` | config、export、readonly、HA 角色 |
+| `centec` / `topsec` | `centec.CNOS` / `topsec.TOS` | config、readonly（centec 另有 save、export、detect） |
 
 `detect` 表示该平台有版本指纹，可供 `Dialer.Detect` 识别（centec 也有指纹，topsec、radware 没有）。配置结尾行完整性校验覆盖 Comware/VRP、IOS、StoneOS、Alteon。能力矩阵由 `driver.Capabilities` 生成并在 `vendors` 测试中固定。所有对话证据来自脚本化设备（`connectortest`），未经实机验证。
 
@@ -70,32 +70,46 @@ b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
 b, err = s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"}) // 设备需开启 SFTP 或 SCP 服务
 ```
 
-## 钩子、候选配置与模式图
+## 策略、观察与模式切换
+
+`Show` 与 `Collect` 要求驱动能确认每一条是读取命令。显式变更用 `Write`、`Apply` 或候选配置接口。批次中有未知命令时，`Collect` 在第一次读取前拒绝整批。
 
 ```go
-audit := connector.Hooks{
-    Before: func(ctx context.Context, op connector.Operation) error {
-        return policy.Allow(op) // 非 nil 即否决：不发送任何字节
-    },
-    BeforeCommand: func(ctx context.Context, dev device.Device, cmd connector.CommandInfo) error {
-        if strings.HasPrefix(cmd.Text, "reload") { return errForbidden }
+// opts 已配置 Registry、Credentials 和 Transport。
+opts.Policies = []connector.Policy{func(_ context.Context, c connector.Check) error {
+    if c.Sensitive || (c.Phase != connector.CheckPlan && c.Phase != connector.CheckSend) {
         return nil
-    },
-    After: func(ctx context.Context, op connector.Operation, out connector.Outcome) { log(op, out) },
+    }
+    words := strings.Fields(c.Text)
+    if len(words) > 0 && strings.EqualFold(words[0], "reload") {
+        return errors.New("reload disabled")
+    }
+    return nil
+}}
+opts.Observe = func(ctx context.Context, e connector.Event) {
+    if e.Kind == connector.OperationFinished {
+        slog.InfoContext(ctx, "device operation", "session", e.SessionID,
+            "operation", e.Op, "code", e.Code, "accepted", e.Accepted)
+    }
 }
-d, _ := connector.NewDialer(connector.Options{..., Hooks: []connector.Hooks{audit}})
-
-c, _ := s.Candidate(ctx)                      // Junos：configure exclusive
-defer c.Close(ctx)                             // 未提交即丢弃
-c.Load(ctx, change.Commands("set system ntp server 192.0.2.1")...)
-cm, _ := c.Commit(ctx, driver.CommitOptions{Confirm: 5}) // 5 分钟内不确认就自动回滚
-// ……另开会话确认设备仍可达……
-s.ConfirmCommit(ctx)
+d, err := connector.NewDialer(opts)
 ```
 
-平台可以在 `terminal.Grammar` 中声明模式图（`Modes`、`Edges`、`Default`），例如带口令的 `enable` 边或 `tclsh` 模式；未声明时由 `Privilege`/`Config` 派生。设计取舍见 [ADR 0003](docs/adr/0003-learning-from-python-libraries.md)。
+示例只演示可见命令的文字检查。敏感命令的文字已遮蔽，策略可按操作、设备和敏感标记限制。仅凭命令首词无法覆盖厂商别名。观察默认关闭，由调用方同步消费脱敏元数据。跨会话和并发拒绝可能同时触发回调。回调应迅速返回、响应取消，并避免重入同一会话。参见[完整示例](connector/example_test.go)与[跨仓迁移指南](docs/migration.md)。
+
+`Apply`、`RunScript` 先检查整批可知的内容，随后对展开的实际命令逐次检查。预审拒绝不会进入配置模式。执行中拒绝会保留已收到的结果。调用方应同时检查错误、`Accepted()`、`Unanswered()` 和提交回执，避免重放结果未知的写入。
+
+平台可以在 `terminal.Grammar` 中声明模式图（`Modes`、`Edges`、`Default`），例如带口令的 `enable` 边或 `tclsh` 模式；未声明时由 `Privilege`/`Config` 派生。模式图见 [ADR 0003](docs/adr/0003-learning-from-python-libraries.md)，生命周期和权限边界见 [ADR 0004](docs/adr/0004-lifecycle.md)。
+
+打开的候选句柄独占会话。提交或丢弃候选后，可继续调用普通会话方法。存在未提交的候选时，关闭会话会丢弃它。
 
 Junos 在排他配置模式中读取最新提交记录，再发送候选配置。如果设备已有待确认提交，`Commit` 返回 `rejected / commit_already_pending`。最新记录无法识别时返回 `unconfirmed`。调用 `Commit` 时，`driver.CommitOptions{Confirm: 5}` 表示保留五分钟回滚窗口。返回的 `Receipt.Evidence` 为 `commit_pending`，`Values["minutes"]` 为设备回显的分钟数。调用方验证变更后，在窗口内调用 `Session.ConfirmCommit(ctx)`，并检查其错误和 `commit_ok` 回执。
+
+## 跨仓联调
+
+[审查记录](docs/review.md)列出问题优先级、代码位置、回归用例、基准数据和实机验证范围。
+
+同级检出 netops、net-connector、八个直接下游和 net-mcp 后，用 `./scripts/check-workspace.sh` 执行离线联调。只验证一个包可执行 `./scripts/check-workspace.sh go test -race ../baseline/internal/bootstrap`。脚本在临时目录生成独立的 `go.work`，退出时删除。正式依赖由各仓的 `GOWORK=off make check` 单独验证。
 
 ## 依赖
 

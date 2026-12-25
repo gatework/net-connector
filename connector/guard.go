@@ -2,37 +2,12 @@ package connector
 
 import (
 	"context"
-	"io"
 	"strings"
-	"sync"
 
-	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
 )
-
-// fetcher binds the device's transport, when it can pull files, to dev
-// and its credentials.
-func (d *Dialer) fetcher(dev device.Device) func(context.Context, string, io.Writer) (int64, error) {
-	tr, port := d.transport(dev)
-	f, ok := transport.FetcherOf(tr)
-	if !ok {
-		return nil
-	}
-	limit := int64(d.o.MaxOutput)
-	if limit <= 0 {
-		limit = 64 << 20
-	}
-	dev = dev.Clone()
-	return func(ctx context.Context, path string, w io.Writer) (int64, error) {
-		cr, err := d.o.Credentials.Lookup(ctx, dev)
-		if err != nil {
-			return 0, failure.Wrap(failure.CodeNoCreds, "connector: credentials", err)
-		}
-		return f.Fetch(ctx, transport.Target{Host: dev.Mgmt.String(), Port: port},
-			transport.Auth{Username: cr.Username, Password: cr.Password, IdentityFile: cr.IdentityFile, Passphrase: cr.KeyPassphrase}, path, w, limit)
-	}
-}
 
 // checkIdentity compares the prompt's hostname with the inventory name.
 // Prompts may truncate long hostnames, so a prompt host that is a prefix
@@ -42,39 +17,83 @@ func (s *Session) checkIdentity(ctx context.Context, p IdentityPolicy) {
 	if p == IdentityOff || host == "" || name == "" || strings.HasPrefix(name, host) {
 		return
 	}
-	s.log.WarnContext(ctx, "connector: device hostname differs from inventory", "device", s.dev.Label(), "host", s.t.Host())
-	if p == IdentityEnforce {
-		s.identity = failure.New(failure.CodeDrifted, "connector: identity").Because("identity_mismatch")
+	s.log.WarnContext(ctx, "connector: device hostname differs from inventory", "platform", s.drv.Platform())
+	s.identityMismatch = p == IdentityEnforce
+}
+
+// guardWrite refuses changes on a non-writable HA member or when the
+// device identity disagrees with the inventory.
+func (s *Session) guardWrite(op string) error {
+	if state := s.State(); !state.Writable {
+		// A role may come straight from the device prompt. Only stable
+		// role names may reach errors, hooks or logs.
+		role := state.Role
+		switch role {
+		case "backup", "fault", "passive", "standby", "suspended", "non-functional":
+		default:
+			role = "unknown"
+		}
+		return failure.New(failure.CodeUnsupported, op).Because("ha_" + role)
+	}
+	if s.identityMismatch {
+		return failure.New(failure.CodeDrifted, "connector: identity").Because("identity_mismatch")
+	}
+	return nil
+}
+
+// changesCommand reports whether a command needs permission to write.
+func (s *Session) changesCommand(cmd terminal.Command) bool {
+	return s.t.ModeConfiguring(cmd.Mode) || len(cmd.Rules) > 0 ||
+		cmd.Allow != terminal.RiskRoutine || !ReadOnly(s.drv, cmd.Text)
+}
+
+// requireRead rejects unknown commands even on writable devices.
+func (s *Session) requireRead(command string) error {
+	if err := (terminal.Command{Text: command}).Validate(); err != nil {
+		return failure.Wrap(failure.CodeInvalid, "connector: read", err)
+	}
+	if ReadOnly(s.drv, command) {
+		return nil
+	}
+	if err := s.guardWrite("connector: read"); err != nil {
+		return err
+	}
+	return failure.New(failure.CodeUnsupported, "connector: read").Because("not_read_only")
+}
+
+func (s *Session) refreshRole(ctx context.Context) {
+	if s.inspector == nil {
+		return
+	}
+	next, observed := s.inspector.InspectPrompt(s.t.Prompt())
+	if observed {
+		s.updateRole(ctx, next)
 	}
 }
 
-// slots bounds concurrent sessions per key.
-type slots struct {
-	limit int
-	mu    sync.Mutex
-	held  map[string]chan struct{} // one semaphore per key, kept for reuse
+func (s *Session) updateRole(ctx context.Context, next driver.LoginState) {
+	prev := s.State()
+	// A later role-less prompt supplies no evidence against an earlier role.
+	if next.Role == "" && next.Writable && prev.Role != "" {
+		return
+	}
+	next.Writable = next.Writable && prev.Writable
+	if prev == next {
+		return
+	}
+	s.state.Store(&next)
+	s.emit(ctx, Event{Kind: RoleChanged, Role: safeRole(next.Role), Writable: next.Writable && !s.identityMismatch})
 }
 
-func newSlots(limit int) *slots {
-	return &slots{limit: limit, held: map[string]chan struct{}{}}
+func safeRole(role string) string {
+	switch role {
+	case "", "master", "primary", "active", "active-primary", "active-secondary", "standalone", "backup", "fault", "passive", "standby", "suspended", "non-functional":
+		return role
+	default:
+		return "unknown"
+	}
 }
 
-// acquire takes a slot for key, waiting until ctx ends.
-func (s *slots) acquire(ctx context.Context, key string) (func(), error) {
-	if s.limit == 0 {
-		return func() {}, nil
-	}
-	s.mu.Lock()
-	ch, ok := s.held[key]
-	if !ok {
-		ch = make(chan struct{}, s.limit)
-		s.held[key] = ch
-	}
-	s.mu.Unlock()
-	select {
-	case ch <- struct{}{}:
-	case <-ctx.Done():
-		return nil, failure.Wrap(failure.CodeBusy, "connector: device sessions", ctx.Err()).Because("per_device_limit")
-	}
-	return func() { <-ch }, nil
+func (s *Session) instrumented() bool {
+	return s.life.observe != nil || len(s.life.policies) > 0
 }

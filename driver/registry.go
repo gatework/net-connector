@@ -15,10 +15,14 @@ type Registry struct {
 	byKey map[string]Driver
 }
 
-// NewRegistry builds a registry; keys must be unique and non-empty.
+// NewRegistry retains immutable drivers in declaration order. Keys must be
+// unique and non-empty. Nil drivers and invalid wrapper chains are rejected.
 func NewRegistry(ds ...Driver) (*Registry, error) {
-	r := &Registry{byKey: make(map[string]Driver, len(ds))}
-	for _, d := range ds {
+	r := &Registry{order: slices.Clone(ds), byKey: make(map[string]Driver, len(ds))}
+	for _, d := range r.order {
+		if !walk(d, nil) {
+			return nil, fmt.Errorf("driver: invalid driver chain")
+		}
 		k := d.Platform()
 		if k == "" {
 			return nil, fmt.Errorf("driver: platform without a key")
@@ -27,7 +31,6 @@ func NewRegistry(ds ...Driver) (*Registry, error) {
 			return nil, fmt.Errorf("driver: duplicate platform %s", k)
 		}
 		r.byKey[k] = d
-		r.order = append(r.order, d)
 	}
 	return r, nil
 }

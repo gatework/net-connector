@@ -3,6 +3,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -20,7 +21,9 @@ var ErrUnsupported = errors.New("driver: unsupported")
 // configuration without its closing line.
 var ErrIncomplete = errors.New("driver: incomplete")
 
-// Driver is one platform.
+// Driver is one platform. Registered drivers and all capabilities reachable
+// through Unwrap must be immutable and safe for concurrent calls. They return
+// caller-owned data, keeping per-session state out of the registry.
 type Driver interface {
 	// Platform is the canonical key, such as "h3c" or "cisco_nxos".
 	Platform() string
@@ -129,7 +132,8 @@ type Exporter interface {
 	ExportProcedure(e Export) (terminal.Procedure, error)
 }
 
-// LoginState is what a LoginInspector learned.
+// LoginState describes the HA role and its permission to make changes.
+// Role names are stable identifiers and never include arbitrary device text.
 type LoginState struct {
 	// Role is the high-availability role, such as "active" or "standby".
 	Role string
@@ -141,6 +145,16 @@ type LoginState struct {
 // LoginInspector reads device state after login.
 type LoginInspector interface {
 	AfterLogin(banner, prompt string) (LoginState, error)
+}
+
+// PromptInspector extracts fresh HA evidence from a matched device prompt.
+// A missing role returns observed=false and leaves the session unchanged.
+// An explicit unrecognized role is observed, with Role "unknown" and
+// Writable false. InspectPrompt is stateless and performs no I/O.
+//
+//nolint:iface // optional contract between vendor drivers and connector sessions
+type PromptInspector interface {
+	InspectPrompt(prompt string) (state LoginState, observed bool)
 }
 
 // ReadOnly decides before connecting whether a command only reads.
@@ -159,7 +173,7 @@ type Detector interface {
 }
 
 // Fingerprint is a Detector: a probe command and the output that
-// identifies the platform. Vendor types embed it.
+// identifies the platform. Its expression is shared read-only.
 type Fingerprint struct {
 	Probe  string
 	Output *regexp.Regexp
@@ -173,49 +187,41 @@ func (f Fingerprint) Detect(output string) bool {
 	return f.Output != nil && f.Output.MatchString(output)
 }
 
-// Base implements Driver; vendor types embed it and add capabilities.
+// Base implements Driver with a validated, privately owned grammar.
 type Base struct {
 	key     string
 	grammar terminal.Grammar
 }
 
-// NewBase validates grammar and binds it to key.
-func NewBase(key string, g terminal.Grammar) Base {
+// BuildBase validates a private copy of g and binds it to key.
+func BuildBase(key string, g terminal.Grammar) (Base, error) {
+	g = g.Clone()
 	if err := g.Validate(); err != nil {
-		panic(fmt.Sprintf("driver: %s grammar: %v", key, err))
+		return Base{}, fmt.Errorf("driver: %s grammar: %w", key, err)
 	}
-	return Base{key: key, grammar: g}
+	return Base{key: key, grammar: g}, nil
 }
+
+// MustNewBase is like BuildBase but panics if g is invalid. It is intended
+// for static grammars defined by vendor packages.
+func MustNewBase(key string, g terminal.Grammar) Base {
+	b, err := BuildBase(key, g)
+	if err != nil {
+		panic(err.Error())
+	}
+	return b
+}
+
+// NewBase binds g to key and panics if g is invalid.
+//
+// Deprecated: Use BuildBase for runtime grammars or MustNewBase for static grammars.
+func NewBase(key string, g terminal.Grammar) Base { return MustNewBase(key, g) }
 
 // Platform returns the key.
 func (b Base) Platform() string { return b.key }
 
 // Grammar returns a copy of the grammar.
-func (b Base) Grammar() terminal.Grammar { return clone(b.grammar) }
-
-func clone(g terminal.Grammar) terminal.Grammar {
-	g.Login.Banner = slices.Clone(g.Login.Banner)
-	g.Login.Username = slices.Clone(g.Login.Username)
-	g.Login.Password = slices.Clone(g.Login.Password)
-	g.Login.Failed = slices.Clone(g.Login.Failed)
-	g.Login.Locked = slices.Clone(g.Login.Locked)
-	g.Login.Expired = slices.Clone(g.Login.Expired)
-	g.Prompts = slices.Clone(g.Prompts)
-	if g.Privilege != nil {
-		p := *g.Privilege
-		p.Password, p.Failed = slices.Clone(p.Password), slices.Clone(p.Failed)
-		g.Privilege = &p
-	}
-	g.Preparation = slices.Clone(g.Preparation)
-	g.Pager = slices.Clone(g.Pager)
-	g.Errors = slices.Clone(g.Errors)
-	g.Warnings = slices.Clone(g.Warnings)
-	g.Async = slices.Clone(g.Async)
-	g.Questions = slices.Clone(g.Questions)
-	g.Rules = slices.Clone(g.Rules)
-	g.Redact = slices.Clone(g.Redact)
-	return g
-}
+func (b Base) Grammar() terminal.Grammar { return b.grammar.Clone() }
 
 // Override returns a driver whose grammar is d's modified by edit, for
 // site-specific prompts or banners. Capabilities of d stay reachable
@@ -223,36 +229,68 @@ func clone(g terminal.Grammar) terminal.Grammar {
 //
 //nolint:iface // a decorator returns the interface it decorates
 func Override(d Driver, edit func(*terminal.Grammar)) (Driver, error) {
-	g := d.Grammar()
-	edit(&g)
-	if err := g.Validate(); err != nil {
-		return nil, fmt.Errorf("driver: %s override: %w", d.Platform(), err)
+	o := overridden{driver: d}
+	if !walk(o, nil) || edit == nil {
+		return nil, errors.New("driver: invalid override")
 	}
-	return overridden{Driver: d, g: g}, nil
+	g := d.Grammar().Clone()
+	edit(&g)
+	var err error
+	o.base, err = BuildBase(d.Platform(), g)
+	if err != nil {
+		return nil, fmt.Errorf("driver: override: %w", err)
+	}
+	return o, nil
 }
 
 type overridden struct {
-	Driver
-	g terminal.Grammar
+	driver Driver
+	base   Base
 }
 
-func (o overridden) Grammar() terminal.Grammar { return clone(o.g) }
-func (o overridden) Unwrap() Driver            { return o.Driver }
+func (o overridden) Platform() string          { return o.base.Platform() }
+func (o overridden) Grammar() terminal.Grammar { return o.base.Grammar() }
+func (o overridden) Unwrap() Driver            { return o.driver }
 
-// As finds a capability C on d or on the drivers it wraps.
-func As[C any](d Driver) (C, bool) {
-	for d != nil {
-		if c, ok := d.(C); ok {
-			return c, true
+// As finds the first capability C on d or its wrapped drivers. A nil driver
+// or a chain that does not terminate within 64 drivers ends the search.
+func As[C any](d Driver) (capability C, ok bool) {
+	walk(d, func(current Driver) bool {
+		capability, ok = current.(C)
+		return !ok
+	})
+	return capability, ok
+}
+
+// walk checks the chain until visit asks to stop. A nil visit validates the
+// entire chain before constructors call promoted methods. A bound also covers
+// non-comparable wrappers and wrappers returning new instances on each call.
+func walk(d Driver, visit func(Driver) bool) bool {
+	const maxDepth = 64
+	for range maxDepth {
+		if nilDriver(d) {
+			return false
+		}
+		if visit != nil && !visit(d) {
+			return true
 		}
 		u, ok := d.(interface{ Unwrap() Driver })
 		if !ok {
-			break
+			return true
 		}
 		d = u.Unwrap()
 	}
-	var zero C
-	return zero, false
+	return false
+}
+
+func nilDriver(d Driver) bool {
+	v := reflect.ValueOf(d)
+	if !v.IsValid() {
+		return true
+	}
+	k := v.Kind()
+	return (k == reflect.Pointer || k == reflect.Slice || k == reflect.Map ||
+		k == reflect.Func || k == reflect.Chan) && v.IsNil()
 }
 
 // Verbs is a ReadOnly that accepts commands starting with one of its
@@ -260,7 +298,7 @@ func As[C any](d Driver) (C, bool) {
 type Verbs []string
 
 var (
-	pipeFilter = regexp.MustCompile(`(?i)^\s*(?:include|exclude|begin|section|count|no-more|i|e|b|s)\b`)
+	pipeFilter = regexp.MustCompile(`(?i)^[ \t]*(?:include|exclude|begin|section|count|no-more|i|e|b|s)(?:[ \t]|$)`)
 	// Anything that may write a file is not a read: shell redirection,
 	// Comware/VRP "redirect" and pipes that tee, append or save.
 	redirect = regexp.MustCompile(`(?i)>|redirect|\b(?:tee|append)\b|\|\s*save\b`)
@@ -268,17 +306,26 @@ var (
 
 // ReadOnly reports whether command is a read command.
 func (v Verbs) ReadOnly(command string) bool {
-	command = strings.TrimSpace(command)
-	head, filters, _ := strings.Cut(command, "|")
-	fields := strings.Fields(head)
-	if len(fields) == 0 || !slices.ContainsFunc(v, func(verb string) bool { return strings.EqualFold(fields[0], verb) }) {
+	// Check the original line before trimming away any control characters.
+	if err := (terminal.Command{Text: command}).Validate(); err != nil {
 		return false
 	}
-	if strings.ContainsAny(command, ";&\r\n") || redirect.MatchString(command) {
+	head, filters, piped := strings.Cut(command, "|")
+	verb := strings.TrimSpace(head)
+	if i := strings.IndexAny(verb, " \t"); i >= 0 {
+		verb = verb[:i]
+	}
+	if verb == "" || !slices.ContainsFunc(v, func(s string) bool { return strings.EqualFold(s, verb) }) {
 		return false
+	}
+	if strings.ContainsAny(command, ";&") || redirect.MatchString(command) {
+		return false
+	}
+	if !piped {
+		return true
 	}
 	for f := range strings.SplitSeq(filters, "|") {
-		if strings.TrimSpace(f) != "" && !pipeFilter.MatchString(f) {
+		if !pipeFilter.MatchString(f) {
 			return false
 		}
 	}
@@ -366,7 +413,9 @@ type ExportDescriber interface{ ExportInfo() ExportInfo }
 // ExportDetails returns optional export planning metadata through decorators.
 func ExportDetails(d Driver) (ExportInfo, bool) {
 	if descriptor, ok := As[ExportDescriber](d); ok {
-		return descriptor.ExportInfo(), true
+		info := descriptor.ExportInfo()
+		info.Protocols = slices.Clone(info.Protocols)
+		return info, true
 	}
 	return ExportInfo{}, false
 }

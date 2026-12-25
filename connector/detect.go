@@ -21,46 +21,38 @@ const probeTimeout = 30 * time.Second
 // that declare a Detector, in registry order, until one recognizes the
 // output. Probes are read commands; a device rejecting one just moves on.
 // The credential is still sent at most once.
-func (d *Dialer) Detect(ctx context.Context, dev device.Device) (string, error) {
+func (d *Dialer) Detect(ctx context.Context, dev device.Device) (platform string, err error) {
+	s := d.newSession(dev)
+	ctx = s.start(ctx, OpDetect)
+	defer func() { s.finish(ctx, err) }()
 	drivers := d.o.Registry.Drivers()
 	g, err := detectGrammar(drivers)
 	if err != nil {
 		return "", failure.Wrap(failure.CodeInternal, "connector: detect", err)
 	}
-	release, err := d.slots.acquire(ctx, dev.Mgmt.String())
-	if err != nil {
+	if err := d.connect(ctx, s, g); err != nil {
 		return "", err
 	}
-	defer release()
-	hooks := chain(d.o.Hooks)
-	op := Operation{Kind: OpDetect, Device: dev.Clone(), Platform: dev.Platform}
-	start := d.o.Now()
-	var platform string
-	if err = hooks.before(ctx, op); err == nil {
-		platform, err = d.detect(ctx, dev, g, drivers)
-	}
-	hooks.after(ctx, op, outcome(err, nil, d.o.Now().Sub(start)))
-	return platform, err
+	platform, err = s.detect(ctx, drivers)
+	closeErr := closeError(s.t.Close())
+	s.release()
+	s.emit(ctx, Event{Kind: SlotReleased})
+	s.emit(ctx, outcome(SessionClosed, closeErr))
+	return platform, errors.Join(err, closeErr)
 }
 
-func (d *Dialer) detect(ctx context.Context, dev device.Device, g terminal.Grammar, drivers []driver.Driver) (string, error) {
-	t, err := d.login(ctx, dev, g, &tracker{dev: dev.Clone(), hooks: d.o.Hooks, op: OpDetect})
-	if err != nil {
-		return "", err
-	}
-	platform, err := detect(ctx, t, drivers)
-	return platform, errors.Join(err, closeError(t.Close()))
-}
-
-func detect(ctx context.Context, t *terminal.Session, drivers []driver.Driver) (string, error) {
+func (s *Session) detect(ctx context.Context, drivers []driver.Driver) (string, error) {
 	var probes []string
 	for _, drv := range drivers {
 		if dt, ok := driver.As[driver.Detector](drv); ok && !slices.Contains(probes, dt.DetectProbe()) {
 			probes = append(probes, dt.DetectProbe())
 		}
 	}
+	if err := s.review(ctx, steps(readCommands(probes))); err != nil {
+		return "", err
+	}
 	for _, probe := range probes {
-		r, err := t.Run(ctx, terminal.Command{Text: probe, Timeout: probeTimeout})
+		r, err := s.t.Run(ctx, terminal.Command{Text: probe, Timeout: probeTimeout})
 		if err != nil {
 			return "", err
 		}

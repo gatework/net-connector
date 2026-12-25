@@ -78,10 +78,22 @@ func TestAdditionalNativeExports(t *testing.T) {
 						output = tc.output + "\r\n"
 					}
 					script = append(script, reply(tt.command+"\n", "\r\n"+output+tt.prompt))
-					err := open(t, tt.platform, script, func(ctx context.Context, s *connector.Session) error {
+					var finished connector.Event
+					d := hooked(t, append(script, bye(t, tt.platform)...), func(_ context.Context, e connector.Event) {
+						if e.Kind == connector.OperationFinished && e.Op == connector.OpExport {
+							finished = e
+						}
+					})
+					err, closeErr := d.Open(t.Context(), dev(tt.platform), func(ctx context.Context, s *connector.Session) error {
 						_, e := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: tt.file})
 						return e
 					})
+					if closeErr != nil {
+						t.Fatalf("close: %v", closeErr)
+					}
+					if finished.Op != connector.OpExport || finished.Confirmed != (tc.reason == "") || finished.Reason != tc.reason {
+						t.Errorf("export event = %+v, want reason %q", finished, tc.reason)
+					}
 					if tc.reason == "" && err != nil || tc.reason != "" && (code(err) != failure.CodeUnconfirmed || failure.Reason(err) != tc.reason) {
 						t.Fatalf("export: %v, want %q", err, tc.reason)
 					}

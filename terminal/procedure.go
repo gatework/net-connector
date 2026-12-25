@@ -62,13 +62,10 @@ func (p Procedure) compile() (Procedure, error) {
 	var err error
 	p.Steps = slices.Clone(p.Steps)
 	for i, cmd := range p.Steps {
-		if err := cmd.Validate(); err != nil {
+		if p.Steps[i], err = cmd.compile(); err != nil {
 			return fail(err)
 		}
-		if p.Steps[i].Capture, err = compileSigs(cmd.Capture); err != nil {
-			return fail(err)
-		}
-		if p.Steps[i].Rules, err = compileRules(cmd.Rules); err != nil {
+		if p.Steps[i].Capture, err = compileCaptures(cmd.Capture); err != nil {
 			return fail(err)
 		}
 	}
@@ -102,6 +99,11 @@ func (e StepEvidence) compile() (StepEvidence, error) {
 	if e.Success, err = compileSigs(e.Success); err != nil {
 		return StepEvidence{}, err
 	}
+	for _, sig := range e.Success {
+		if sig.re.MatchString("") {
+			return StepEvidence{}, fmt.Errorf("terminal: success signature %s matches empty input", sig.Reason)
+		}
+	}
 	e.Failure, err = compileSigs(e.Failure)
 	return e, err
 }
@@ -124,10 +126,7 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 	hasLines := false
 	var evidence Reason
 	var values map[string]string
-	caps, err := newCaptures(p.Steps)
-	if err != nil {
-		return rec, err
-	}
+	caps := newCaptures(p.Steps)
 	lastRequired := p.lastRequiredStep()
 	defer func() {
 		if rec.Evidence != "" {
@@ -139,7 +138,7 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 		if cmd.Text, err = caps.expand(cmd.Text); err != nil {
 			return rec, failure.Wrap(failure.CodeInvalid, "terminal: "+p.Name, err)
 		}
-		r, err := s.runInMode(ctx, cmd)
+		r, err := s.run(ctx, cmd)
 		if err == nil || r.Verdict == Unanswered {
 			rec.Responses = append(rec.Responses, r)
 		}
@@ -225,7 +224,7 @@ func (p Procedure) unconfirmed() error {
 func findEvidence(signatures []Signature, text string) (Reason, map[string]string) {
 	for _, sig := range signatures {
 		m := sig.re.FindStringSubmatch(text)
-		if m == nil {
+		if len(m) == 0 || m[0] == "" {
 			continue
 		}
 		var values map[string]string

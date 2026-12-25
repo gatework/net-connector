@@ -10,13 +10,17 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+	detection  = family.Detection
+)
+
 // VRP is a Huawei VRP switch or router.
 type VRP struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 var (
@@ -42,11 +46,13 @@ func Grammar() terminal.Grammar {
 // New returns the VRP platform.
 func New() VRP {
 	return VRP{
-		Base:        driver.NewBase("huawei", Grammar()),
-		ConfigRead:  family.Read("display current-configuration").Ending(family.TrailerComware),
-		Verbs:       driver.Verbs{"display", "dis", "ping", "tracert"},
-		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bhuawei\b`)},
-		Fingerprint: driver.Fingerprint{Probe: "display version", Output: regexp.MustCompile(`Huawei Versatile Routing Platform|\bVRP \(R\) software`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("huawei", Grammar()),
+			driver.Matcher{Vendor: regexp.MustCompile(`\bhuawei\b`)},
+			family.Reads{Verbs: driver.Verbs{"display", "dis", "ping", "tracert"}},
+		),
+		configRead: family.Read("display current-configuration", family.TrailerComware),
+		detection:  family.Detect("display version", regexp.MustCompile(`Huawei Versatile Routing Platform|\bVRP \(R\) software`)),
 	}
 }
 

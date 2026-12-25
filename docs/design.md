@@ -9,10 +9,13 @@
 | 包 | 职责 | 依赖 |
 |---|---|---|
 | `transport` | 打开到设备的字节流；SSH（x/crypto/ssh、knownhosts、跳板机、旧算法显式开启）、Telnet（最小 RFC 854 协商）；认证前连接失败线性退避重试 | netops `failure`、`secret`、`store/disk` |
+| `transfer` | 上传预约、取消、接收与回执，包含只收 TFTP 服务端 | netops 存储及失败码 |
 | `terminal` | Grammar/Rule/Signature/Procedure 数据模型；Session 引擎：登录、提权、模式切换、命令执行、规程判定、渲染与解码 | expect、netops `failure`、`secret` |
-| `driver` | `Driver`（平台键 + Grammar）与可选能力接口；`Base` 嵌入；`Registry`（有序、实现 netops `inventory.Classifier`）；`Override` 站点定制 | `terminal` |
+| `driver` | `Driver`（平台键 + Grammar）与可选能力接口；内建平台通过私有字段组合能力；`Registry`（有序、实现 netops `inventory.Classifier`）；`Override` 站点定制 | `terminal` |
 | `vendors/*` | 各厂商家族：方言组装、规程构造、HA 角色解析、清单识别 | `driver`、`terminal`、`vendors/internal/family` |
-| `connector` | 组合根之外的门面：凭据、传输、登录、能力调度；`Session` 实现 `ops.Session` | 以上全部（除具体厂商与传输实现） |
+| `connector` | `Dialer` 配置凭据、选定会话的传输和目标，负责登录与并发准入。`Session` 实现 `ops.Session`，持有设备操作权限和当前候选配置的所有权。 | 以上全部（除具体厂商与传输实现） |
+
+`bootstrap` 组装环境凭据、会话录像和拨号端口。清单、缓存、配置归档和多设备调度由 netops 或具体应用持有。`netops/collection` 通过 `ops.Dialer` 获取会话，在 `ops.ConfigCapturer` 可用时读取带设备证据的配置。
 
 ## 交互模型
 
@@ -20,7 +23,7 @@
 
 1. 连接：拒绝/不可达/超时可重试；主机密钥按策略（strict / accept-new / replace）。
 2. 登录前：横幅、"Press RETURN"、免责声明按 `Login.Banner` 规则应答。
-3. 认证：带内用户名/密码提示各应答一次；失败、锁定、密码过期（拒绝修改）分别识别。
+3. 认证：SSH 密码、键盘交互与目标 CLI 共用一次登录密码额度。密钥登录未消耗密码时允许一次带内提示。跳板按独立连接计数。失败、锁定和密码过期分别报告。
 4. 提示符与模式：各模式提示符正则以 `{host}` 占位；登录后固定主机名；`role`、`pending` 命名组承载 HA 与未提交标记；提权（enable）密码只发一次。
 5. 会话准备：关闭分页、加宽终端；失败即会话失败。
 6. 命令执行：分页兜底（文本不入响应）、错误回显（拒绝，保留会话）、告警与异步日志（入 Notices）、已登记问题按风险应答、未登记问题中止（发送 Ctrl-C 并重新同步提示符）、长时间静默按 `Idle` 判为停滞。命令发送和分页应答共用绝对截止时间。发送后超时、取消或中止未能恢复提示符时关闭会话。
@@ -46,11 +49,11 @@
 
 - **失步熔断**：超时、流关闭、中止后未回到提示符时，`terminal.Session` 进入 broken 状态，之后的调用一律返回 `desynced` 且不发送任何字节；`Healthy()` 可查询。
 - **登出**：Close 先回到非配置模式（Junos 独占候选经 `discard_uncommitted` 丢弃），再发送 `Grammar.Logout` 并等待设备挂断（最多 3 秒），然后关流。
-- **写保护**：`guardWrite` 统一拦截 HA 备机与身份不符的会话。
+- **写保护**：`guardWrite` 统一拦截 HA 备机与身份不符的会话。两类会话均可读取和导出配置。TFTP 或 SFTP 备份显式启用 `Save` 时，先检查会话写权限。
 - **批量下发**（`Session.Apply`）：
   - 候选平台：原子提交。
   - 其余平台：进入一次配置模式，以 `ModeConfigSub` 逐行发送（保持在当前子视图），记录每一行的判定，按 Stop/Continue/Rollback 策略处理，离开配置模式后可选保存。
-- **交互脚本**（`terminal.Script`，YAML 见 `script`）：每步复用 `run`，分页、未知问题、风险与失步规则都适用；支持 Expect/Reject 签名、Capture 变量和 `{{.var}}` 占位。
+- **交互脚本**（`terminal.Script`，YAML 见 `script`）：每步复用终端引擎，支持 Expect/Reject 签名、Capture 变量和 `{{.var}}` 占位。涉及配置模式、自定义应答、对话续接、命令模板或未经驱动确认的只读命令时，整个脚本需要可写会话。
 - **规程捕获**（`Command.Capture`）：步骤间以 `{name}` 传递安全单词，如 Comware/VRP 的启动文件名。
 - **备份**（`Session.Backup`）：
   - ViaSession 读取并校验结尾行。
@@ -59,20 +62,22 @@
 - **身份、传输、并发**：`Options.Identity`、`TransportFor`/`PortFor`、`transport.Fallback`（仅认证前降级）、`PerDevice`。
 - **自动识别**（`Dialer.Detect`）：合并各平台的登录与提示符方言登录一次，按注册表顺序发送各个不同的 `driver.Fingerprint` 探测命令。
 
-## 钩子、模式图与候选配置（ADR 0003）
+## 会话、策略与候选配置
 
-- **生命周期钩子**（`connector.Hooks`）：
-  - 会话：`OnOpen` 在登录、HA 角色检查和身份检查之后运行，出错则关闭会话；`OnClose` 在登出之前运行。
-  - 操作：`Before` 可否决，`After` 总会调用，并带上 `Outcome`（失败码、Reason、回执）。
-  - 命令：`BeforeCommand` 可否决单条命令，`AfterCommand` 接收 `terminal.Event`。
-  - 顺序：内建守卫先执行，然后按顺序调用 Before，After 按逆序调用。否决时不发送字节，会话保持可用。钩子拿到的是值拷贝，不能改写命令或结果。
+[ADR 0004](adr/0004-lifecycle.md) 定义了并发、关闭、权限和证据约束。[迁移指南](migration.md) 列出公开 API 和调用方的变化。
+
+- **会话所有权**。每次操作取得唯一执行权。并发调用立即收到 `busy`。候选句柄在多次调用间保留独占权。关闭会拒绝新操作、取消当前传输和等待，排空后只对健康流执行有界清理。流关闭后释放设备配额。
+- **策略**。内建守卫通过后才依注册顺序检查 `connector.Check`。可检查登录准入、就绪、静态命令和实际发送。策略失败或 panic 都阻止该步骤。敏感命令仅有遮蔽文本。
+- **观察**。`Options.Observe` 同步接收关联的 `connector.Event`。终端和传输事件报告认证机制、问题、分页、应答、模式边和实际落点。事件没有设备、原文、凭据或回执值。观察者不能否决操作，默认关闭，与会话录像独立。
+- **权限**。登录时检查身份。声明了 `driver.PromptInspector` 的平台在每次识别提示符后更新角色证据。一旦降为只读，当前会话不能重新获取写权限。显式写入和每次发送都复核守卫。读取入口 `Show`、`Collect` 对未知命令一律拒绝。
+- **批次**。对可确定的命令、保存和检查点等依赖步骤先做预审。实际发送前检查展开的命令及此刻的权限。已发送的行、未知结果、提交回执和确认期限独立保留。
 - **模式图**（`Grammar.Modes`/`Edges`/`Default`）：
   - `enter` 用 BFS 求最短路径，只取第一条边执行，然后从实际落点重新规划，步数有上限。
   - 带 `Password` 的边只发送一次凭据；停在原模式即认证失败。
   - `ModeSpec.Exclude` 用于在提示符表达式重叠时重新归类模式。
   - 旧的 `Privilege`/`Config` 会派生出等价的图；派生图中，没有声明路径的操作模式之间不移动。
 - **单次调用模式**：`Command.Fail` 只追加、不替换平台 Errors；`ScriptStep.Until` 让脚本步骤停在设备提问处，会话在对话中途标记为 talking，脚本不能停在对话中途。
-- **候选配置**（`Session.Candidate`）：`Load`、`Commit`、`Discard`、`Close`。`Commit(Confirm)` 返回确认期限，`Session.ConfirmCommit` 在期限内确认；超时或会话断开时由设备自动回滚。
+- **候选配置**（`Session.Candidate`）：成功打开的句柄独占会话，直至提交、丢弃或关闭。期间普通会话操作返回 `busy`。操作钩子否决后可继续使用句柄，关闭会话会释放私有候选配置。`Commit(Confirm)` 返回确认期限，`Session.ConfirmCommit` 在期限内确认。确认超时由设备自动回滚。
 
 ## 尚未覆盖
 

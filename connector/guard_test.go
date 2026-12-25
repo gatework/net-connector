@@ -3,7 +3,9 @@ package connector_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,17 +19,16 @@ import (
 	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/secret"
 )
 
 type events struct {
 	mu  sync.Mutex
-	got []terminal.Event
+	got []connector.Event
 }
 
-func (e *events) Observe(_ device.Device, ev terminal.Event) {
+func (e *events) Observe(_ context.Context, ev connector.Event) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.got = append(e.got, ev)
@@ -53,7 +54,7 @@ func TestIdentityEnforce(t *testing.T) {
 		connectortest.Hangup("quit\n"))
 	ev := &events{}
 	o := options(t, connectortest.NewDialer(t, script))
-	o.Identity, o.Hooks = connector.IdentityEnforce, []connector.Hooks{connector.ObserverHooks(ev)}
+	o.Identity, o.Observe = connector.IdentityEnforce, ev.Observe
 	d, err := connector.NewDialer(o)
 	if err != nil {
 		t.Fatal(err)
@@ -72,8 +73,36 @@ func TestIdentityEnforce(t *testing.T) {
 	}
 	ev.mu.Lock()
 	defer ev.mu.Unlock()
-	if len(ev.got) != 2 || ev.got[0].Command != "screen-length disable" || ev.got[1].Command != "display clock" || ev.got[1].Bytes == 0 {
-		t.Errorf("events = %+v", ev.got)
+	var commands []connector.Event
+	for _, e := range ev.got {
+		if e.Terminal.Kind == terminal.CommandDone {
+			commands = append(commands, e)
+		}
+	}
+	if len(commands) != 2 || commands[0].Op != connector.OpLogin || commands[1].Op != connector.OpCommand || commands[1].Terminal.Bytes == 0 {
+		t.Errorf("events = %+v", commands)
+	}
+}
+
+func TestSession_GuardMasksUnknownRole(t *testing.T) {
+	t.Parallel()
+	const role = "unknown status line"
+	const prompt = "admin@fw-1(" + role + ")> "
+	script := []step{send(prompt), reply("set cli pager off\n", "\r\n"+prompt)}
+	err := open(t, "palo_alto", script, func(ctx context.Context, s *connector.Session) error {
+		return s.Write(ctx, change.Command{Text: "set unit"})
+	})
+	if code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_unknown" || strings.Contains(err.Error(), role) {
+		t.Fatalf("unrecognized HA state = %v", err)
+	}
+}
+
+func TestNewDialer_RejectsUnknownIdentityPolicy(t *testing.T) {
+	t.Parallel()
+	o := options(t, connectortest.NewDialer(t))
+	o.Identity = connector.IdentityPolicy(255)
+	if _, err := connector.NewDialer(o); code(err) != failure.CodeInvalid || failure.Reason(err) != "identity_policy" {
+		t.Fatalf("unknown identity policy = %v", err)
 	}
 }
 
@@ -94,10 +123,30 @@ func TestIdentityPrefix(t *testing.T) {
 	}
 }
 
+func TestDialerOwnsOptions(t *testing.T) {
+	t.Parallel()
+	script := append(append([]step{}, h3cLogin...),
+		reply("display clock\n", "display clock\r\n08:00 UTC\r\n<core-1>"), connectortest.Hangup("quit\n"))
+	o := options(t, connectortest.NewDialer(t, script))
+	o.Preparation = map[string][]string{"h3c": {"display clock"}}
+	o.Policies = []connector.Policy{func(context.Context, connector.Check) error { return nil }}
+	d, err := connector.NewDialer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Preparation["h3c"][0] = "display version"
+	delete(o.Preparation, "h3c")
+	o.Policies[0] = func(context.Context, connector.Check) error { return errPolicy }
+	opErr, closeErr := d.Open(t.Context(), dev("h3c"), func(context.Context, *connector.Session) error { return nil })
+	if opErr != nil || closeErr != nil {
+		t.Fatal(opErr, closeErr)
+	}
+}
+
 type refusing struct{ code failure.Code }
 
-func (r refusing) Dial(context.Context, transport.Target, transport.Auth, transport.Window) (io.ReadWriteCloser, error) {
-	return nil, failure.New(r.code, "refused")
+func (r refusing) Dial(context.Context, transport.Target, transport.Auth, transport.Window) (transport.Connection, error) {
+	return transport.Connection{}, failure.New(r.code, "refused")
 }
 
 func TestFallback(t *testing.T) {
@@ -121,7 +170,11 @@ func TestPerDevice(t *testing.T) {
 	// Two ordinary disconnect causes still count as a clean close.
 	o := options(t, closeFaultDialer{connectortest.NewDialer(t, script, script), errors.Join(io.EOF, io.ErrClosedPipe)})
 	var closes int
-	o.Hooks = []connector.Hooks{{OnClose: func(context.Context, *connector.Session) { closes++ }}}
+	o.Observe = func(_ context.Context, ev connector.Event) {
+		if ev.Kind == connector.SessionClosed {
+			closes++
+		}
+	}
 	o.PerDevice = 1
 	d, _ := connector.NewDialer(o)
 	s, err := d.Dial(t.Context(), dev("h3c"))
@@ -157,12 +210,13 @@ type closeFaultDialer struct {
 	cause error
 }
 
-func (d closeFaultDialer) Dial(ctx context.Context, target transport.Target, auth transport.Auth, window transport.Window) (io.ReadWriteCloser, error) {
+func (d closeFaultDialer) Dial(ctx context.Context, target transport.Target, auth transport.Auth, window transport.Window) (transport.Connection, error) {
 	stream, err := d.Dialer.Dial(ctx, target, auth, window)
 	if err != nil {
-		return nil, err
+		return transport.Connection{}, err
 	}
-	return closeFaultStream{stream, d.cause}, nil
+	stream.Stream = closeFaultStream{stream.Stream, d.cause}
+	return stream, nil
 }
 
 type closeFaultStream struct {
@@ -172,6 +226,55 @@ type closeFaultStream struct {
 
 func (s closeFaultStream) Close() error { return errors.Join(s.ReadWriteCloser.Close(), s.cause) }
 
+type closeFaultSink struct {
+	io.Writer
+	cause error
+}
+
+func (s closeFaultSink) Close() error { return s.cause }
+
+func TestOpenRequiredRecorderClose(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name      string
+		transport error
+		sink      error
+	}{
+		{"sink EOF", nil, io.EOF},
+		{"sink closed pipe after disconnect", errors.Join(io.EOF, io.ErrClosedPipe), io.ErrClosedPipe},
+		{"sink EOF with transport failure", errPolicy, io.EOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			script := append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))
+			o := options(t, closeFaultDialer{connectortest.NewDialer(t, script), tt.transport})
+			sinkErr := fmt.Errorf("private sink: %w", tt.sink)
+			recorder, err := record.New(record.Config{
+				Enabled: true, Required: true, Formats: []record.Format{record.FormatLog},
+				OpenSink: func(_, _, _ string, _ time.Time) (io.WriteCloser, error) {
+					return closeFaultSink{io.Discard, sinkErr}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.Recorder = recorder
+			d, err := connector.NewDialer(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opErr, closeErr := d.Open(t.Context(), dev("h3c"), func(context.Context, *connector.Session) error { return nil })
+			if opErr != nil || code(closeErr) != failure.CodeClosed || !errors.Is(closeErr, sinkErr) ||
+				strings.Contains(closeErr.Error(), "private sink") {
+				t.Fatalf("operation %v, close %v, want required sink error", opErr, closeErr)
+			}
+			if errors.Is(tt.transport, errPolicy) && !errors.Is(closeErr, errPolicy) {
+				t.Fatalf("lost transport failure: %v", closeErr)
+			}
+		})
+	}
+}
+
 func TestOpenCallbackCloseReleasesOnlyItsSlot(t *testing.T) {
 	t.Parallel()
 	script := append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))
@@ -179,7 +282,11 @@ func TestOpenCallbackCloseReleasesOnlyItsSlot(t *testing.T) {
 	// Device hangup is benign, but the independent cleanup fault must survive.
 	o := options(t, closeFaultDialer{connectortest.NewDialer(t, script, script), errors.Join(io.EOF, closeFault)})
 	var closes atomic.Int32
-	o.Hooks = []connector.Hooks{{OnClose: func(context.Context, *connector.Session) { closes.Add(1) }}}
+	o.Observe = func(_ context.Context, ev connector.Event) {
+		if ev.Kind == connector.SessionClosed {
+			closes.Add(1)
+		}
+	}
 	o.PerDevice = 1
 	d, err := connector.NewDialer(o)
 	if err != nil {

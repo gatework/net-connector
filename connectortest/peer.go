@@ -88,7 +88,8 @@ func (d *Device) Err() error {
 	return nil
 }
 
-// Received returns every byte the device read.
+// Received exposes the original input bytes for explicit assertions.
+// They may contain fixture passwords and must not be logged.
 func (d *Device) Received() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -113,7 +114,7 @@ func (d *Device) want(st Step) error {
 	b := make([]byte, 1)
 	read := func() error {
 		if _, err := d.conn.Read(b); err != nil {
-			return fmt.Errorf("want %q, got %q then %w", st.Want, got, err)
+			return fmt.Errorf("unexpected end after %d input bytes: %w", len(got), err)
 		}
 		got = append(got, b[0])
 		d.mu.Lock()
@@ -139,7 +140,7 @@ func (d *Device) want(st Step) error {
 				return err
 			}
 			if !strings.HasPrefix(part, string(got[start:])) {
-				return fmt.Errorf("want %q, got %q", st.Want, got)
+				return fmt.Errorf("unexpected input at byte %d", len(got))
 			}
 		}
 	}
@@ -173,8 +174,8 @@ func (d *Device) serve(script []Step) {
 		}
 	}
 	// Anything the client sends after the script is unexpected.
-	rest, _ := io.ReadAll(d.conn)
-	if len(rest) > 0 {
-		d.fail("connectortest: unexpected bytes after the script: %q", rest)
+	var extra [1]byte
+	if n, _ := d.conn.Read(extra[:]); n > 0 {
+		d.fail("connectortest: unexpected input after step %d", len(script))
 	}
 }

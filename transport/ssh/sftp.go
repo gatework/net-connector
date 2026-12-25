@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/pkg/sftp"
 
@@ -19,26 +20,40 @@ var _ transport.Fetcher = (*Dialer)(nil)
 // own SSH connection, with the same host key policy and jump host as
 // Dial, and closes it when done or when ctx ends.
 func (d *Dialer) Fetch(ctx context.Context, t transport.Target, a transport.Auth, path string, w io.Writer, limit int64) (int64, error) {
-	if path == "" || limit <= 0 {
+	if path == "" || limit <= 0 || w == nil {
 		return 0, failure.New(failure.CodeInvalid, "ssh: fetch")
 	}
-	c, root, err := d.connect(ctx, t, a)
+	c, root, err := d.Connect(ctx, t, a)
 	if err != nil {
 		return 0, err
 	}
-	defer root.Close()
-	stop := context.AfterFunc(ctx, func() { _ = root.Close() })
+	closeRoot := sync.OnceFunc(func() { _ = root.Close() })
+	defer closeRoot()
+	stop := context.AfterFunc(ctx, closeRoot)
 	defer stop()
-	sc, err := sftp.NewClient(c)
-	if err != nil {
+	var n int64
+	sc, openErr := sftp.NewClient(c)
+	if openErr == nil {
+		n, err = sftpFetch(sc, path, w, limit)
+		// Close joins the SFTP reader and may itself need cancellation
+		// to unblock it. Check the context after the reader has exited.
+		_ = sc.Close()
+	} else if ctx.Err() == nil {
 		// No SFTP subsystem: many devices only run an SCP server.
-		n, serr := scpFetch(c, path, w, limit)
-		if failure.Reason(serr) == "no_scp" {
-			return 0, failure.Wrap(failure.CodeUnsupported, "ssh: fetch", errors.Join(err, serr)).Because("no_file_transfer")
+		n, err = scpFetch(c, path, w, limit)
+		if failure.Reason(err) == "no_scp" {
+			err = failure.Wrap(failure.CodeUnsupported, "ssh: fetch", errors.Join(openErr, err)).Because("no_file_transfer")
 		}
-		return n, serr
 	}
-	defer sc.Close()
+	// Closing the underlying connection unblocks every phase of either
+	// protocol. Report the cancellation that caused the I/O error.
+	if ctx.Err() != nil {
+		return n, transport.Classify("ssh: fetch", ctx.Err())
+	}
+	return n, err
+}
+
+func sftpFetch(sc *sftp.Client, path string, w io.Writer, limit int64) (int64, error) {
 	f, err := sc.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -47,14 +62,20 @@ func (d *Dialer) Fetch(ctx context.Context, t transport.Target, a transport.Auth
 		return 0, failure.Wrap(failure.CodeRejected, "ssh: fetch", err)
 	}
 	defer f.Close()
-	n, err := io.Copy(w, io.LimitReader(f, limit+1))
-	switch {
-	case ctx.Err() != nil:
-		return n, transport.Classify("ssh: fetch", ctx.Err())
-	case err != nil:
+	n, err := io.Copy(w, io.LimitReader(f, limit))
+	if err == nil && n == limit {
+		// Probe for overflow without adding to limit or writing past it.
+		var extra [1]byte
+		_, err = io.ReadFull(f, extra[:])
+		if err == nil {
+			return n, failure.New(failure.CodeLimit, "ssh: fetch").Because("file_too_large")
+		}
+		if errors.Is(err, io.EOF) {
+			return n, nil
+		}
+	}
+	if err != nil {
 		return n, failure.Wrap(failure.CodeIncomplete, "ssh: fetch", err).Because("transfer_failed")
-	case n > limit:
-		return n, failure.New(failure.CodeLimit, "ssh: fetch").Because("file_too_large")
 	}
 	return n, nil
 }

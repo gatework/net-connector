@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -103,6 +104,26 @@ func TestLoginEscalatesAndPrepares(t *testing.T) {
 	}
 	if s.Host() != "sw1" || s.Mode() != terminal.ModePrivileged || s.Prompt() != "sw1#" {
 		t.Errorf("host %q mode %v prompt %q", s.Host(), s.Mode(), s.Prompt())
+	}
+}
+
+func TestNewMaxOutputDoesNotOverflow(t *testing.T) {
+	t.Parallel()
+	stream, _ := connectortest.Start(t, connectortest.Send("sw1#"), connectortest.Reply("show\n", "ok\r\nsw1#"))
+	g := grammar()
+	g.Preparation = nil
+	s, err := terminal.New(stream, g, creds(), terminal.Options{
+		Recorder: record.Disabled(), MaxOutput: math.MaxInt, PromptSettle: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Run(t.Context(), terminal.Command{Text: "show"}); err != nil || r.Text() != "ok" {
+		t.Fatalf("body = %q, error = %v", r.Text(), err)
 	}
 }
 
@@ -386,6 +407,67 @@ func TestLoginSendsEachCredentialOnce(t *testing.T) {
 	}
 }
 
+func TestLoginRefusalBeforePrompt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, message string
+		want          failure.Code
+	}{
+		{name: "refused", message: "% Authentication failed", want: failure.CodeAuth},
+		{name: "locked", message: "% Authentication failed\r\nAccount is locked", want: failure.CodeLocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := grammar()
+			g.Preparation = nil
+			s := graphSession(t, g, connectortest.Send("Password: "),
+				connectortest.Reply("s3cret\n", "\r\n"+tc.message+"\r\nsw1#"))
+			if err := s.Login(t.Context()); code(err) != tc.want || s.Healthy() {
+				t.Fatalf("login = %v, healthy = %t", err, s.Healthy())
+			}
+		})
+	}
+}
+
+func TestLoginSharesOneDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := session(t,
+			connectortest.Later(800*time.Millisecond, "Username: "),
+			connectortest.Reply("admin\n", "Password: "),
+			connectortest.Reply("s3cret\n", ""),
+		)
+		start := time.Now()
+		err := s.Login(t.Context())
+		if code(err) != failure.CodeAuth || time.Since(start) != time.Second {
+			t.Fatalf("login took %s, error = %v", time.Since(start), err)
+		}
+	})
+}
+
+func TestLoginPreservesCallerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := session(t, connectortest.Send("Password: "), connectortest.Reply("s3cret\n", ""))
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		err := s.Login(ctx)
+		if code(err) != failure.CodeTimeout || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("login error = %v", err)
+		}
+	})
+}
+
+func TestLoginLockoutBeforeBannerQuestion(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t,
+		connectortest.Send("Password: "),
+		connectortest.Reply("s3cret\n", "\r\n% The user is locked\r\nChange now? [Y/N]:"),
+	)
+	err := s.Login(t.Context())
+	if code(err) != failure.CodeLocked || failure.Reason(err) != string(terminal.ReasonLocked) {
+		t.Fatalf("login error = %v", err)
+	}
+}
+
 func TestLoginLocked(t *testing.T) {
 	t.Parallel()
 	s, _ := session(t,
@@ -395,6 +477,18 @@ func TestLoginLocked(t *testing.T) {
 	)
 	if err := s.Login(t.Context()); code(err) != failure.CodeLocked {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoginLockoutAtDisconnect(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t,
+		connectortest.Send("Username: "),
+		connectortest.Reply("admin\n", "Password: "),
+		connectortest.Step{Want: "s3cret\n", Send: "\r\n% The user is locked\r\n", Close: true},
+	)
+	if err := s.Login(t.Context()); code(err) != failure.CodeLocked || failure.Reason(err) != string(terminal.ReasonLocked) {
+		t.Fatalf("login = %v", err)
 	}
 }
 
@@ -463,6 +557,27 @@ func TestRunRejected(t *testing.T) {
 	}
 	if r, err := s.Run(t.Context(), terminal.Command{Text: "show clock"}); err != nil || !r.OK() {
 		t.Fatalf("session not preserved: %+v %v", r, err)
+	}
+}
+
+func TestRunKeepsFirstOutputLineWithoutEcho(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t, steps(
+		connectortest.Reply("show x\n", "% Invalid input detected: show x\r\nsw1#"),
+		connectortest.Reply("show status\n", "show\r\nsw1#"),
+		connectortest.Reply("show clock\n", "sw1# show clock\r\nUTC\r\nsw1#"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Run(t.Context(), terminal.Command{Text: "show x"}); err != nil || r.Reason() != terminal.ReasonInvalidInput {
+		t.Fatalf("lost rejection: verdict = %v, error = %v", r.Verdict, err)
+	}
+	if r, err := s.Run(t.Context(), terminal.Command{Text: "show status"}); err != nil || r.Text() != "show" {
+		t.Fatalf("prefix of command: body = %q, error = %v", r.Text(), err)
+	}
+	if r, err := s.Run(t.Context(), terminal.Command{Text: "show clock"}); err != nil || r.Text() != "UTC" {
+		t.Fatalf("prompt-prefixed echo: body = %q, error = %v", r.Text(), err)
 	}
 }
 

@@ -16,6 +16,22 @@ import (
 	"github.com/gatework/netops/failure"
 )
 
+func TestProcedureRequiresNonemptyEvidence(t *testing.T) {
+	t.Parallel()
+	empty := []terminal.Signature{terminal.Sig("ok", "(?:OK)?")}
+	for _, p := range []terminal.Procedure{
+		{Name: "overall", Steps: []terminal.Command{{Text: "save"}}, Success: empty},
+		{Name: "step", Steps: []terminal.Command{{Text: "save"}}, Evidence: map[int]terminal.StepEvidence{0: {Success: empty}}},
+	} {
+		t.Run(p.Name, func(t *testing.T) {
+			t.Parallel()
+			if p.Validate() == nil {
+				t.Fatal("empty input could confirm a save")
+			}
+		})
+	}
+}
+
 func TestProcedureEvidenceAcrossResponses(t *testing.T) {
 	t.Parallel()
 	for _, reject := range []bool{false, true} {

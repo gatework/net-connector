@@ -1,0 +1,141 @@
+package connector
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gatework/netops/failure"
+)
+
+// The state lock protects admission only. No callback or blocking I/O runs
+// under it. Only the admitted owner may touch the candidate handle.
+type admission struct {
+	mu                sync.Mutex
+	active            *flight
+	closing, cleaning atomic.Bool
+}
+
+type flight struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (s *Session) acquire(ctx context.Context, kind OpKind, candidate bool) (context.Context, func(error), error) {
+	return s.acquireOp(ctx, &operation{kind: kind}, candidate)
+}
+
+func (s *Session) acquireOp(ctx context.Context, op *operation, candidate bool) (context.Context, func(error), error) {
+	active, ctx, err := s.admit(ctx)
+	ctx = s.begin(ctx, op)
+	if err != nil {
+		s.finish(ctx, err)
+		return ctx, nil, err
+	}
+	done := func(err error) {
+		s.finish(ctx, err)
+		active.cancel()
+		s.gate.mu.Lock()
+		s.gate.active = nil
+		close(active.done)
+		s.gate.mu.Unlock()
+	}
+	if !candidate && s.candidate != nil {
+		err = failure.New(failure.CodeBusy, "connector: session").Because("candidate_open")
+		done(err)
+		return ctx, nil, err
+	}
+	return ctx, done, nil
+}
+
+func (s *Session) admit(ctx context.Context) (*flight, context.Context, error) {
+	s.gate.mu.Lock()
+	defer s.gate.mu.Unlock()
+	if s.gate.closing.Load() {
+		return nil, ctx, failure.New(failure.CodeClosed, "connector: session").Because("desynced")
+	}
+	if s.gate.active != nil {
+		return nil, ctx, failure.New(failure.CodeBusy, "connector: session")
+	}
+	if !s.t.Healthy() {
+		s.candidate = nil
+		return nil, ctx, failure.New(failure.CodeClosed, "connector: session").Because("desynced")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	s.gate.active = &flight{cancel: cancel, done: make(chan struct{})}
+	return s.gate.active, ctx, nil
+}
+
+func closed() error { return failure.New(failure.CodeClosed, "connector: session").Because("closing") }
+
+func (s *Session) allowed(ctx context.Context, write bool) error {
+	if s.gate.closing.Load() {
+		return closed()
+	}
+	if err := ctx.Err(); err != nil {
+		return failure.Wrap(failure.Primary(err), "connector: cancelled", err)
+	}
+	if write {
+		return s.guardWrite("connector: change")
+	}
+	return nil
+}
+
+func (s *Session) allowWrite() bool {
+	return !s.gate.closing.Load() || s.gate.cleaning.Load()
+}
+
+func (s *Session) close(ctx context.Context) error {
+	s.gate.mu.Lock()
+	s.gate.closing.Store(true)
+	active := s.gate.active
+	s.gate.mu.Unlock()
+	if active != nil {
+		active.cancel()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
+	defer cancel()
+	ctx = s.start(ctx, OpLogout)
+	s.emit(ctx, Event{Kind: SessionClosing})
+	var drain error
+	if active != nil {
+		select {
+		case <-active.done:
+		case <-ctx.Done():
+			drain = failure.Wrap(failure.CodeTimeout, "connector: drain", ctx.Err())
+		}
+	}
+	if drain == nil {
+		s.candidate = nil
+		if s.t.Healthy() {
+			s.gate.cleaning.Store(true)
+			err := s.t.Logout(ctx)
+			s.gate.cleaning.Store(false)
+			s.emit(ctx, outcome(LogoutFinished, err))
+		}
+	}
+	err := errors.Join(drain, closeError(s.t.Close()))
+	if s.release != nil {
+		s.release()
+		s.emit(ctx, Event{Kind: SlotReleased})
+	}
+	s.finish(ctx, err)
+	s.emit(ctx, outcome(SessionClosed, err))
+	return err
+}
+
+// restore is bounded even if the caller has gone away. A synchronized
+// configuration prompt must never be lent to the next ordinary operation.
+func (s *Session) restore(ctx context.Context) error {
+	if !s.t.Configuring() || !s.t.Healthy() || s.gate.closing.Load() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.t.Leave(ctx); err != nil {
+		return errors.Join(err, closeError(s.t.Close()))
+	}
+	return nil
+}

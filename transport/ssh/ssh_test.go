@@ -114,7 +114,8 @@ func dial(t *testing.T, o ssh.Options, addr string, a transport.Auth) (io.ReadWr
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d.Dial(t.Context(), target(addr), a, transport.Window{Width: 511, Height: 24})
+	conn, err := d.Dial(t.Context(), target(addr), a, transport.Window{Width: 511, Height: 24})
+	return conn.Stream, err
 }
 
 func readUntil(t *testing.T, r io.Reader, want string) {
@@ -310,9 +311,9 @@ func TestCancelWhileOpeningShell(t *testing.T) {
 			defer cancel()
 			result := make(chan error, 1)
 			go func() {
-				s, err := d.Dial(ctx, target(srv.addr), auth, transport.Window{})
-				if s != nil {
-					_ = s.Close()
+				conn, err := d.Dial(ctx, target(srv.addr), auth, transport.Window{})
+				if conn.Stream != nil {
+					_ = conn.Stream.Close()
 				}
 				result <- err
 			}()
@@ -373,7 +374,7 @@ type counting struct {
 	n *atomic.Int32
 }
 
-func (c counting) Dial(ctx context.Context, t transport.Target, a transport.Auth, w transport.Window) (io.ReadWriteCloser, error) {
+func (c counting) Dial(ctx context.Context, t transport.Target, a transport.Auth, w transport.Window) (transport.Connection, error) {
 	c.n.Add(1)
 	return c.Dialer.Dial(ctx, t, a, w)
 }
@@ -383,12 +384,23 @@ func TestJumpHost(t *testing.T) {
 	jump := start(t, signer(t))
 	dev := start(t, signer(t))
 	kh := filepath.Join(t.TempDir(), "known_hosts")
-	s, err := dial(t, ssh.Options{KnownHosts: kh, HostKeys: ssh.AcceptNew, Jump: "ops@" + jump.addr}, dev.addr, auth)
+	jumpAuth := auth
+	d, err := ssh.New(ssh.Options{
+		KnownHosts: kh, HostKeys: ssh.AcceptNew, Jump: "ops@" + jump.addr, JumpAuth: &jumpAuth,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	readUntil(t, s, "sw1#")
+	jumpAuth = transport.Auth{} // The dialer must own its original options.
+	conn, err := d.Dial(t.Context(), target(dev.addr), auth, transport.Window{Width: 511, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Stream.Close()
+	if !conn.PasswordUsed {
+		t.Error("destination password use missing")
+	}
+	readUntil(t, conn.Stream, "sw1#")
 	if jump.forward.Load() != 1 {
 		t.Errorf("jump forwarded %d connections", jump.forward.Load())
 	}

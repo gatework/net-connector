@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"regexp"
 	"time"
@@ -89,13 +90,20 @@ func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(),
 // ErrInvalid wraps every decoding and validation failure.
 var ErrInvalid = errors.New("script: invalid")
 
-// Decode reads one script.
+// Decode reads exactly one YAML document and rejects trailing documents.
 func Decode(r io.Reader) (terminal.Script, error) {
 	dec := yaml.NewDecoder(r)
 	dec.KnownFields(true)
 	var f File
 	if err := dec.Decode(&f); err != nil {
 		return terminal.Script{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return terminal.Script{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		return terminal.Script{}, fmt.Errorf("%w: expected a single document", ErrInvalid)
 	}
 	return f.Script()
 }
@@ -133,7 +141,7 @@ var secrets = map[string]terminal.Secret{"": terminal.NoSecret, "password": term
 
 // Script converts and validates f.
 func (f File) Script() (terminal.Script, error) {
-	sc := terminal.Script{Name: f.Name, Vars: f.Vars}
+	sc := terminal.Script{Name: f.Name, Vars: maps.Clone(f.Vars), Steps: make([]terminal.ScriptStep, 0, len(f.Steps))}
 	for i, st := range f.Steps {
 		ts, err := st.step()
 		if err != nil {
@@ -170,9 +178,6 @@ func (st Step) step() (terminal.ScriptStep, error) {
 		sec, ok := secrets[a.Secret]
 		if !ok {
 			return terminal.ScriptStep{}, fmt.Errorf("answer %s: secret %q", a.Name, a.Secret)
-		}
-		if sec != terminal.NoSecret && a.Reply != "" {
-			return terminal.ScriptStep{}, fmt.Errorf("answer %s: reply and secret are exclusive", a.Name)
 		}
 		ts.Rules = append(ts.Rules, terminal.Rule{
 			Name: a.Name, Pattern: a.Match, Risk: risk, Limit: a.Limit,

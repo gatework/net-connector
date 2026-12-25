@@ -2,13 +2,17 @@ package ssh_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	gssh "github.com/gliderlabs/ssh"
 	"github.com/pkg/sftp"
@@ -86,6 +90,10 @@ func scpServer(t *testing.T, key gssh.Signer, dir string) string {
 	return ln.Addr().String()
 }
 
+type finalWriteError struct{ err error }
+
+func (w finalWriteError) Write(p []byte) (int, error) { return len(p), w.err }
+
 func TestFetchSCP(t *testing.T) {
 	t.Parallel()
 	key := signer(t)
@@ -100,6 +108,15 @@ func TestFetchSCP(t *testing.T) {
 	n, err := d.Fetch(t.Context(), target(addr), auth, "nvram:startup-config", &buf, 1<<20)
 	if err != nil || n != int64(len(cfg)) || !bytes.Equal(buf.Bytes(), cfg) {
 		t.Fatalf("fetch %d bytes, %v", n, err)
+	}
+	// The writer can accept the final bytes and still report a flush failure.
+	if err := os.WriteFile(filepath.Join(dir, "small"), []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("flush failed")
+	n, err = d.Fetch(t.Context(), target(addr), auth, "small", finalWriteError{err: fault}, 3)
+	if n != 3 || failure.Primary(err) != failure.CodeIncomplete || !errors.Is(err, fault) {
+		t.Fatalf("failed flush: %d bytes, %v", n, err)
 	}
 	if _, err := d.Fetch(t.Context(), target(addr), auth, "nvram:startup-config", &bytes.Buffer{}, 100); failure.Primary(err) != failure.CodeLimit {
 		t.Errorf("limit: %v", err)
@@ -130,9 +147,6 @@ func TestFetch(t *testing.T) {
 	if err != nil || n != int64(len(cfg)) || !bytes.Equal(buf.Bytes(), cfg) {
 		t.Fatalf("fetch %d bytes, %v", n, err)
 	}
-	if _, err := d.Fetch(t.Context(), target(addr), auth, "startup.cfg", &bytes.Buffer{}, 1024); failure.Primary(err) != failure.CodeLimit {
-		t.Errorf("limit: %v", err)
-	}
 	if _, err := d.Fetch(t.Context(), target(addr), auth, "missing.cfg", &bytes.Buffer{}, 1024); failure.Reason(err) != "file_missing" {
 		t.Errorf("missing: %v", err)
 	}
@@ -140,5 +154,117 @@ func TestFetch(t *testing.T) {
 	d2, _ := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew})
 	if _, err := d2.Fetch(t.Context(), target(none), auth, "startup.cfg", &bytes.Buffer{}, 1024); failure.Reason(err) != "no_file_transfer" {
 		t.Errorf("no subsystem: %v", err)
+	}
+}
+
+func TestDialer_FetchLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "startup.cfg"), []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr := sftpServer(t, signer(t), dir, true)
+	d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name  string
+		limit int64
+		want  string
+		code  failure.Code
+	}{
+		{name: "over", limit: 2, want: "ab", code: failure.CodeLimit},
+		{name: "exact", limit: 3, want: "abc"},
+		{name: "maximum", limit: math.MaxInt64, want: "abc"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			n, err := d.Fetch(t.Context(), target(addr), auth, "startup.cfg", &buf, tt.limit)
+			if failure.Primary(err) != tt.code || n != int64(len(tt.want)) || buf.String() != tt.want {
+				t.Fatalf("copied %d bytes, got %q, err %v", n, buf.String(), err)
+			}
+		})
+	}
+}
+
+// heldChannel keeps the server's output open after the client sends EOF.
+type heldChannel struct{ io.ReadWriter }
+
+func (heldChannel) Close() error { return nil }
+
+func TestDialer_FetchCancellationDuringClose(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "startup.cfg"), []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	srv := start(t, signer(t), func(s *gssh.Server) {
+		s.SubsystemHandlers = map[string]gssh.SubsystemHandler{"sftp": func(sess gssh.Session) {
+			sc, err := sftp.NewServer(heldChannel{sess}, sftp.ReadOnly(), sftp.WithServerWorkingDirectory(dir))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = sc.Serve()
+			_ = sc.Close()
+			cancel()
+			<-release
+		}}
+	})
+	d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := d.Fetch(ctx, target(srv.addr), auth, "startup.cfg", io.Discard, 1024)
+	if n != 3 || failure.Primary(err) != failure.CodeCancelled || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled close: %d bytes, %v", n, err)
+	}
+}
+
+func TestDialer_FetchCancellation(t *testing.T) {
+	t.Parallel()
+	for _, protocol := range []string{"sftp", "scp"} {
+		t.Run(protocol, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			defer close(release)
+			// Cancel with an outstanding protocol read, before any file data.
+			block := func(gssh.Session) {
+				cancel()
+				<-release
+			}
+			srv := start(t, signer(t), func(s *gssh.Server) {
+				if protocol == "sftp" {
+					s.SubsystemHandlers = map[string]gssh.SubsystemHandler{"sftp": block}
+				} else {
+					s.Handler = block
+				}
+			})
+			d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := d.Fetch(ctx, target(srv.addr), auth, "startup.cfg", io.Discard, 1024)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if failure.Primary(err) != failure.CodeCancelled || !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled fetch returned %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("fetch did not stop after cancellation")
+			}
+		})
 	}
 }

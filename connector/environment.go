@@ -1,6 +1,8 @@
 package connector
 
 import (
+	"maps"
+
 	"github.com/gatework/expect/record"
 	"github.com/gatework/netops/credential"
 )
@@ -9,7 +11,7 @@ import (
 // the resolved application environment. An empty environment uses defaults.
 func NewDialerFromEnv(o Options, environ map[string]string) (*Dialer, error) {
 	if o.Credentials == nil {
-		o.Credentials = credential.Env{Environ: environ}
+		o.Credentials = credential.Env{Environ: maps.Clone(environ)}
 	}
 	d, err := NewDialer(o)
 	if err != nil {

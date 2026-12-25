@@ -6,6 +6,7 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/script"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
 )
 
@@ -47,6 +48,17 @@ func TestRunScriptRefusedOnStandby(t *testing.T) {
 	err := open(t, "hillstone", steps, func(ctx context.Context, s *connector.Session) error {
 		if _, err := s.RunScript(ctx, sc); code(err) != failure.CodeUnsupported {
 			t.Errorf("write script on backup: %v", err)
+		}
+		for _, st := range []terminal.ScriptStep{
+			{Send: "show clock", Rules: []terminal.Rule{{Name: "continue", Pattern: "Continue?", Reply: terminal.Enter()}}},
+			{Send: "show clock", Allow: terminal.RiskDisruptive},
+			{Send: "show clock", Until: []terminal.Signature{terminal.Sig("ready", "Ready?")}},
+			{Send: "show {{.name}}"},
+		} {
+			sc := terminal.Script{Name: "dialogue", Vars: map[string]string{"name": "clock"}, Steps: []terminal.ScriptStep{st, {Send: "show version"}}}
+			if _, err := s.RunScript(ctx, sc); code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_backup" {
+				t.Fatalf("script step %+v on backup: %v", st, err)
+			}
 		}
 		_, err := s.RunScript(ctx, ro)
 		return err

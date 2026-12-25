@@ -3,14 +3,12 @@ package terminal
 import (
 	"fmt"
 	"regexp"
-	"regexp/syntax"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/gatework/expect"
 	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
 )
 
 // Mode is the CLI mode a prompt indicates. The well-known modes below
@@ -78,6 +76,7 @@ const (
 	ReasonDisruptive    Reason = "disruptive_question"
 	ReasonStalled       Reason = "stalled"
 	ReasonNoEvidence    Reason = "no_success_evidence"
+	ReasonNilStream     Reason = "nil_stream"
 	ReasonDesynced      Reason = "desynced"
 	ReasonNoCapture     Reason = "capture_missing"
 	ReasonNoUntil       Reason = "until_not_seen"
@@ -94,51 +93,6 @@ type Signature struct {
 
 // Sig declares a signature.
 func Sig(reason Reason, pattern string) Signature { return Signature{Reason: reason, Pattern: pattern} }
-
-// Secret names a credential a Reply sends.
-type Secret uint8
-
-// Credentials a Reply can send.
-const (
-	NoSecret Secret = iota
-	SecretUsername
-	SecretPassword
-	SecretEnable
-)
-
-// Reply is how a Rule answers.
-type Reply struct {
-	// Value is a per-command secret, such as a remote transfer credential.
-	Value secret.Secret `json:"-"`
-	// Text is sent followed by the line ending, unless Raw.
-	Text string
-	// Secret, when set, sends that credential instead of Text.
-	Secret Secret
-	// Raw sends Text without a line ending (single-key answers such as a
-	// pager space or FortiGate's "a").
-	Raw bool
-}
-
-// Answer returns a reply that sends text and a line ending.
-func Answer(text string) Reply { return Reply{Text: text} }
-
-// Key returns a reply that sends text without a line ending.
-func Key(text string) Reply { return Reply{Text: text, Raw: true} }
-
-// Enter returns a reply that accepts the offered default.
-func Enter() Reply { return Reply{} }
-
-// Rule answers one interactive question automatically.
-type Rule struct {
-	Name    string // stable name recorded in Response.Answered
-	Pattern string // regular expression matched at the end of the received text
-	Reply   Reply
-	Risk    Risk
-	// Limit is the number of answers per command; 0 means 1, negative
-	// means unlimited (pagers only).
-	Limit   int
-	matcher expect.Pattern
-}
 
 // Host is the placeholder for the hostname in a Prompt expression.
 const Host = "{host}"
@@ -252,6 +206,40 @@ type Grammar struct {
 	Redact []string
 }
 
+// Clone returns a grammar whose rules and mode graph can be edited independently.
+func (g Grammar) Clone() Grammar {
+	g.Login.Banner = slices.Clone(g.Login.Banner)
+	g.Login.Username = slices.Clone(g.Login.Username)
+	g.Login.Password = slices.Clone(g.Login.Password)
+	g.Login.Failed = slices.Clone(g.Login.Failed)
+	g.Login.Locked = slices.Clone(g.Login.Locked)
+	g.Login.Expired = slices.Clone(g.Login.Expired)
+	g.Prompts = slices.Clone(g.Prompts)
+	if g.Privilege != nil {
+		p := *g.Privilege
+		p.Password, p.Failed = slices.Clone(p.Password), slices.Clone(p.Failed)
+		g.Privilege = &p
+	}
+	g.Preparation = slices.Clone(g.Preparation)
+	g.Pager = slices.Clone(g.Pager)
+	g.Errors = slices.Clone(g.Errors)
+	g.Warnings = slices.Clone(g.Warnings)
+	g.Async = slices.Clone(g.Async)
+	g.Questions = slices.Clone(g.Questions)
+	g.Rules = slices.Clone(g.Rules)
+	g.Redact = slices.Clone(g.Redact)
+	g.Modes = slices.Clone(g.Modes)
+	for i := range g.Modes {
+		g.Modes[i].Exclude = slices.Clone(g.Modes[i].Exclude)
+	}
+	g.Edges = slices.Clone(g.Edges)
+	for i := range g.Edges {
+		e := &g.Edges[i]
+		e.Password, e.Failed = slices.Clone(e.Password), slices.Clone(e.Failed)
+	}
+	return g
+}
+
 // compiled is a validated Grammar.
 type compiled struct {
 	g         Grammar
@@ -261,7 +249,6 @@ type compiled struct {
 	questions []expect.Pattern
 	user      []expect.Pattern
 	pass      []expect.Pattern
-	enable    []expect.Pattern
 	redact    []*regexp.Regexp
 	graph     *graph
 }
@@ -276,7 +263,8 @@ func (g Grammar) Validate() error {
 // rejection, warning and asynchronous message rules as a live response. A
 // remaining pager marker means the capture cannot establish completeness.
 func (g Grammar) RecordedResponse(cmd Command, body []string) (Response, error) {
-	if err := cmd.Validate(); err != nil {
+	cmd, err := cmd.compile()
+	if err != nil {
 		return Response{}, err
 	}
 	c, err := g.compile()
@@ -294,12 +282,33 @@ func (g Grammar) RecordedResponse(cmd Command, body []string) (Response, error) 
 			return Response{}, failure.New(failure.CodeIncomplete, "terminal: recorded pager")
 		}
 	}
-	return c.classifyBody(cmd, Response{Command: cmd.Text}, body), nil
+	return c.classifyBody(cmd, Response{Command: cmd.Text}, slices.Clone(body)), nil
+}
+
+// validateActions checks commands sent without calling Session.Run.
+func (g Grammar) validateActions() error {
+	for _, line := range g.Preparation {
+		if err := validateLine(line); err != nil {
+			return fmt.Errorf("terminal: preparation: %w", err)
+		}
+	}
+	for _, line := range []string{g.Config.Enter, g.Config.Leave, g.Logout} {
+		if line == "" {
+			continue
+		}
+		if err := validateLine(line); err != nil {
+			return fmt.Errorf("terminal: mode change or logout: %w", err)
+		}
+	}
+	return nil
 }
 
 func (g Grammar) compile() (*compiled, error) {
 	if len(g.Prompts) == 0 {
 		return nil, fmt.Errorf("terminal: grammar has no prompts")
+	}
+	if err := g.validateActions(); err != nil {
+		return nil, err
 	}
 	for _, p := range g.Prompts {
 		if _, err := p.compile(""); err != nil {
@@ -322,10 +331,10 @@ func (g Grammar) compile() (*compiled, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.async, err = compileAll(g.Async, ""); err != nil {
+	if c.async, err = compileAll(g.Async); err != nil {
 		return nil, err
 	}
-	if c.redact, err = compileAll(g.Redact, ""); err != nil {
+	if c.redact, err = compileAll(g.Redact); err != nil {
 		return nil, err
 	}
 	for _, set := range []struct {
@@ -336,29 +345,19 @@ func (g Grammar) compile() (*compiled, error) {
 			return nil, err
 		}
 	}
-	if g.Privilege != nil {
-		if g.Privilege.Command == "" {
-			return nil, fmt.Errorf("terminal: privilege without command")
-		}
-		if c.enable, err = compileStreamPatterns(g.Privilege.Password); err != nil {
-			return nil, err
-		}
-		p := *g.Privilege
-		if p.Failed, err = compileSigs(p.Failed); err != nil {
-			return nil, err
-		}
-		c.g.Privilege = &p
-	}
 	if c.graph, err = compileGraph(g); err != nil {
 		return nil, err
 	}
-	for _, rs := range []*[]Rule{&c.g.Pager, &c.g.Rules, &c.g.Login.Banner, &c.g.Login.Expired} {
-		for _, rule := range *rs {
-			if !rule.Reply.Value.Empty() {
-				return nil, fmt.Errorf("terminal: grammar rule %q requires a command-scoped reply", rule.Name)
-			}
-		}
-		if *rs, err = compileRules(*rs); err != nil {
+	for _, set := range []struct {
+		rules *[]Rule
+		scope ruleScope
+	}{
+		{&c.g.Pager, pagerRule},
+		{&c.g.Rules, grammarRule},
+		{&c.g.Login.Banner, loginRule},
+		{&c.g.Login.Expired, loginRule},
+	} {
+		if *set.rules, err = compileRules(*set.rules, set.scope); err != nil {
 			return nil, err
 		}
 	}
@@ -369,10 +368,10 @@ func (g Grammar) compile() (*compiled, error) {
 // question is only a question while the device waits on it.
 const tail = `[ \t]*$`
 
-func compileAll(exprs []string, suffix string) ([]*regexp.Regexp, error) {
+func compileAll(exprs []string) ([]*regexp.Regexp, error) {
 	out := make([]*regexp.Regexp, len(exprs))
 	for i, e := range exprs {
-		re, err := regexp.Compile(e + suffix)
+		re, err := regexp.Compile(e)
 		if err != nil {
 			return nil, fmt.Errorf("terminal: pattern %q: %w", e, err)
 		}
@@ -392,21 +391,6 @@ func compileSigs(in []Signature) ([]Signature, error) {
 			return nil, fmt.Errorf("terminal: signature %s: %w", out[i].Reason, err)
 		}
 		out[i].re = re
-	}
-	return out, nil
-}
-
-func compileRules(in []Rule) ([]Rule, error) {
-	out := slices.Clone(in)
-	for i := range out {
-		if out[i].Name == "" {
-			return nil, fmt.Errorf("terminal: rule %q has no name", out[i].Pattern)
-		}
-		re, err := streamPattern(out[i].Pattern+tail, true)
-		if err != nil {
-			return nil, fmt.Errorf("terminal: rule %s: %w", out[i].Name, err)
-		}
-		out[i].matcher = re
 	}
 	return out, nil
 }
@@ -440,13 +424,20 @@ const lineBoundary = `(?:^|[\r\n])`
 func compileStreamPatterns(exprs []string) ([]expect.Pattern, error) {
 	out := make([]expect.Pattern, len(exprs))
 	for i, expr := range exprs {
-		p, err := streamPattern(expr+tail, true)
+		p, err := questionPattern(expr)
 		if err != nil {
 			return nil, err
 		}
 		out[i] = p
 	}
 	return out, nil
+}
+
+// Group the entire expression so the end anchor applies to every alternative
+// and a local multiline flag cannot turn it into an end-of-line match.
+func questionPattern(expr string) (expect.Pattern, error) {
+	prefilter := strings.HasPrefix(strings.TrimPrefix(expr, "(?i)"), lineBoundary)
+	return streamPattern("(?:"+expr+")"+tail, prefilter)
 }
 
 // streamPattern retains the original match span, including a leading newline.
@@ -459,30 +450,10 @@ func streamPattern(expr string, prefilter bool) (expect.Pattern, error) {
 	if err != nil || !prefilter {
 		return exact, err
 	}
-	body := strings.TrimPrefix(expr, "(?i)")
-	if !strings.HasPrefix(body, lineBoundary) {
-		return exact, nil
-	}
-	// An ungrouped alternative or a multiline end anchor can end earlier
-	// than another branch. Combining their spans would change the match.
-	tree, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return expect.Pattern{}, err
-	}
-	if tree.Op != syntax.OpConcat || tree.Sub[len(tree.Sub)-1].Op != syntax.OpEndText {
-		return exact, nil
-	}
+	// Prompt and question expressions both end at the input boundary.
 	candidate, err := expect.Compile(strings.Replace(expr, lineBoundary, `(?:(?m:^)|\r)`, 1))
 	if err != nil {
 		return expect.Pattern{}, err
 	}
 	return expect.All(candidate, exact), nil
-}
-
-func pattern(re *regexp.Regexp) expect.Pattern {
-	p, err := expect.FromRegexp(re)
-	if err != nil {
-		panic("terminal: compiled pattern rejected: " + err.Error())
-	}
-	return p
 }

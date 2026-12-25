@@ -13,13 +13,17 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+	detection  = family.Detection
+)
+
 // Junos is a Junos device.
 type Junos struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 var (
@@ -53,14 +57,18 @@ func Grammar() terminal.Grammar {
 	return g
 }
 
+const configQuery = "show configuration | display set | no-more"
+
 // New returns the Junos platform.
 func New() Junos {
 	return Junos{
-		Base:        driver.NewBase("juniper", Grammar()),
-		ConfigRead:  family.Read("show configuration | display set | no-more"),
-		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bjuniper\b`), OS: regexp.MustCompile(`^junos$`)},
-		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`(?m)^Junos:\s|\bJUNOS .*(?:Software|Kernel)`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("juniper", Grammar()),
+			driver.Matcher{Vendor: regexp.MustCompile(`\bjuniper\b`), OS: regexp.MustCompile(`^junos$`)},
+			family.Reads{Verbs: driver.Verbs{"show", "ping", "traceroute"}, Exact: []string{configQuery}},
+		),
+		configRead: family.Read(configQuery, ""),
+		detection:  family.Detect("show version", regexp.MustCompile(`(?m)^Junos:\s|\bJUNOS .*(?:Software|Kernel)`)),
 	}
 }
 

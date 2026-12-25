@@ -12,22 +12,24 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+	detection  = family.Detection
+)
+
 // IOS is an IOS or IOS-XE device.
 type IOS struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 // NXOS is an NX-OS switch.
 type NXOS struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 var (
@@ -59,12 +61,14 @@ func grammar() terminal.Grammar {
 // NewIOS returns the IOS platform.
 func NewIOS() IOS {
 	return IOS{
-		Base:       driver.NewBase("cisco_ios", grammar()),
-		ConfigRead: family.Read("show running-config", preamble...).Ending(family.TrailerIOS),
-		Verbs:      driver.Verbs{"show", "dir", "ping", "traceroute"},
-		Matcher:    driver.Matcher{Vendor: cisco, OS: regexp.MustCompile(`\bios\b|\bios\s*xe\b`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("cisco_ios", grammar()),
+			driver.Matcher{Vendor: cisco, OS: regexp.MustCompile(`\bios\b|\bios\s*xe\b`)},
+			family.Reads{Verbs: driver.Verbs{"show", "dir", "ping", "traceroute"}},
+		),
+		configRead: family.Read("show running-config", family.TrailerIOS, preamble...),
 		// Not "Cisco IOS XR Software": XR is its own platform.
-		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Cisco IOS(?: XE)? Software|\bIOS-XE Software`)},
+		detection: family.Detect("show version", regexp.MustCompile(`Cisco IOS(?: XE)? Software|\bIOS-XE Software`)),
 	}
 }
 
@@ -74,14 +78,16 @@ func NewNXOS() NXOS {
 	g.Errors = append(g.Errors, terminal.Sig(terminal.ReasonInvalidInput, `(?i)^\s*%?\s*(?:Invalid|Ambiguous|Incomplete) command(?: \([^)]*\))? at '\^' marker`),
 		terminal.Sig(terminal.ReasonInvalidInput, `(?i)^\s*syntax error`))
 	return NXOS{
-		Base:       driver.NewBase("cisco_nxos", g),
-		ConfigRead: family.Read("show running-config", preamble...),
-		Verbs:      driver.Verbs{"show", "dir", "ping", "traceroute"},
-		Matcher: driver.Matcher{Any: []driver.Matcher{
-			{Vendor: cisco, OS: regexp.MustCompile(`nx\s*os|nexus`)},
-			{Vendor: cisco, Model: regexp.MustCompile(`\bnexus\b|\bn\s*[3579]k\b`)},
-		}},
-		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Cisco Nexus Operating System|\bNX-OS\b`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("cisco_nxos", g),
+			driver.Matcher{Any: []driver.Matcher{
+				{Vendor: cisco, OS: regexp.MustCompile(`nx\s*os|nexus`)},
+				{Vendor: cisco, Model: regexp.MustCompile(`\bnexus\b|\bn\s*[3579]k\b`)},
+			}},
+			family.Reads{Verbs: driver.Verbs{"show", "dir", "ping", "traceroute"}},
+		),
+		configRead: family.Read("show running-config", "", preamble...),
+		detection:  family.Detect("show version", regexp.MustCompile(`Cisco Nexus Operating System|\bNX-OS\b`)),
 	}
 }
 

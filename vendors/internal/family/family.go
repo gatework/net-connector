@@ -213,49 +213,49 @@ func SaveFailed() []terminal.Signature {
 	}
 }
 
-// ConfigRead is the ConfigReader of platforms that print the running
-// configuration with one command. Vendor types embed it.
+// ConfigRead describes a platform that prints its configuration in one command.
 type ConfigRead struct {
-	Command terminal.Command
-	// Drop removes preamble lines such as "Building configuration...".
-	Drop []*regexp.Regexp
-	// Trailer, when set, must match the last non-blank line: the closing
-	// line ("return", "end") that proves the device printed the whole
-	// configuration. Platforms without a reliable closing line leave it
-	// nil.
-	Trailer *regexp.Regexp
+	command terminal.Command
+	drop    []*regexp.Regexp
+	trailer *regexp.Regexp
 }
 
-// ConfigSteps returns the one read command.
-func (c ConfigRead) ConfigSteps() []terminal.Command { return []terminal.Command{c.Command} }
+var _ driver.ConfigReader = ConfigRead{}
+
+// Read defines a five-minute configuration query. An empty trailer means the
+// platform has no known closing line. Vendor expressions are shared read-only.
+func Read(command, trailer string, drop ...*regexp.Regexp) ConfigRead {
+	return ReadCommand(Command(command, 5*time.Minute), trailer, drop...)
+}
+
+// ReadCommand defines a query with its own timeout and interaction rules.
+func ReadCommand(cmd terminal.Command, trailer string, drop ...*regexp.Regexp) ConfigRead {
+	c := ConfigRead{command: cmd.Clone(), drop: slices.Clone(drop)}
+	if trailer != "" {
+		c.trailer = regexp.MustCompile(trailer)
+	}
+	return c
+}
+
+// ConfigSteps returns a copy of the one read command.
+func (c ConfigRead) ConfigSteps() []terminal.Command { return []terminal.Command{c.command.Clone()} }
 
 // CleanConfig returns the body of the read command without dropped lines.
 func (c ConfigRead) CleanConfig(rs []terminal.Response) (string, error) {
 	if len(rs) != 1 {
 		return "", fmt.Errorf("%w: configuration read has %d responses", driver.ErrUnsupported, len(rs))
 	}
-	text := Clean(rs[0].Body, c.Drop...)
+	text := Clean(rs[0].Body, c.drop...)
 	if text == "" {
 		return "", fmt.Errorf("%w: empty configuration", driver.ErrIncomplete)
 	}
-	if c.Trailer != nil {
+	if c.trailer != nil {
 		last := text[strings.LastIndexByte(text, '\n')+1:]
-		if !c.Trailer.MatchString(strings.TrimSpace(last)) {
+		if !c.trailer.MatchString(strings.TrimSpace(last)) {
 			return "", fmt.Errorf("%w: configuration without its closing line", driver.ErrIncomplete)
 		}
 	}
 	return text, nil
-}
-
-// Read returns a ConfigRead of command with a five-minute bound.
-func Read(command string, drop ...*regexp.Regexp) ConfigRead {
-	return ConfigRead{Command: Command(command, 5*time.Minute), Drop: drop}
-}
-
-// Ending returns c requiring the closing line trailer.
-func (c ConfigRead) Ending(trailer string) ConfigRead {
-	c.Trailer = regexp.MustCompile(trailer)
-	return c
 }
 
 // Closing lines with corpus evidence (2026-10-14 backups: 857 Comware,

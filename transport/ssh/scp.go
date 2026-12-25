@@ -58,7 +58,11 @@ func scpFetch(c *xssh.Client, path string, w io.Writer, limit int64) (int64, err
 	if err := ack(); err != nil {
 		return 0, failure.Wrap(failure.CodeIncomplete, "ssh: scp", err).Because("transfer_failed")
 	}
-	n, err := io.CopyN(w, r, size)
+	// CopyN discards a final write error when the byte count equals size.
+	n, err := io.Copy(w, io.LimitReader(r, size))
+	if err == nil && n != size {
+		err = io.ErrUnexpectedEOF
+	}
 	if err != nil {
 		return n, failure.Wrap(failure.CodeIncomplete, "ssh: scp", err).Because("transfer_failed")
 	}

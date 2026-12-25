@@ -1,7 +1,6 @@
 // Package transport opens interactive byte streams to devices. It knows
-// nothing about prompts or vendors: an implementation delivers an
-// io.ReadWriteCloser connected to the device's CLI, and package terminal
-// holds the conversation.
+// nothing about prompts or vendors. A Connection carries the stream and
+// the password-use fact needed for in-band login by package terminal.
 //
 // Errors carry netops failure codes: CodeUnreachable and CodeTimeout for
 // connection failures (retryable), CodeHostKey for an untrusted host key
@@ -12,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"time"
@@ -49,9 +49,18 @@ type Window struct {
 	Type          string // "vt100" when empty
 }
 
-// Dialer opens interactive streams.
+// Connection transfers ownership of a successful dial's stream to the
+// caller. PasswordUsed is true only when this target has already received
+// its login password. Jump authentication and public keys do not consume it.
+type Connection struct {
+	Stream       io.ReadWriteCloser
+	PasswordUsed bool
+}
+
+// Dialer opens interactive streams. On failure it cleans up its resources
+// and marks any error after a credential offer with AfterAuthentication.
 type Dialer interface {
-	Dial(ctx context.Context, t Target, a Auth, w Window) (io.ReadWriteCloser, error)
+	Dial(ctx context.Context, t Target, a Auth, w Window) (Connection, error)
 }
 
 // Retrying retries connection failures that happen before authentication:
@@ -67,22 +76,40 @@ type Retrying struct {
 }
 
 // Dial dials with retries.
-func (r Retrying) Dial(ctx context.Context, t Target, a Auth, w Window) (io.ReadWriteCloser, error) {
+func (r Retrying) Dial(ctx context.Context, t Target, a Auth, w Window) (Connection, error) {
 	wait := r.Backoff
 	if wait <= 0 {
 		wait = time.Second
 	}
-	for attempt := 0; ; attempt++ {
-		s, err := r.Dialer.Dial(ctx, t, a, w)
-		if err == nil || attempt >= min(r.Retries, 5) || !Retryable(err) {
-			return s, err
-		}
+	conn, err := dial(ctx, r.Dialer, t, a, w)
+	for i := 1; i <= min(r.Retries, 5) && Retryable(err); i++ {
+		// Saturate rather than wrapping a long backoff into an instant retry.
+		delay := min(wait, time.Duration(math.MaxInt64)/time.Duration(i)) * time.Duration(i)
 		select {
 		case <-ctx.Done():
-			return nil, Classify("transport: dial", ctx.Err())
-		case <-time.After(wait * time.Duration(attempt+1)):
+			return Connection{}, Classify("transport: dial", ctx.Err())
+		case <-time.After(delay):
 		}
+		conn, err = dial(nextRound(ctx, i, err), r.Dialer, t, a, w)
 	}
+	return conn, err
+}
+
+// dial rechecks cancellation after a routing callback. An explicit
+// password-use fact also fences retries from a custom dialer that did
+// not attach AfterAuthentication to its error.
+func dial(ctx context.Context, d Dialer, t Target, a Auth, w Window) (Connection, error) {
+	if err := ctx.Err(); err != nil {
+		return Connection{}, Classify("transport: dial", err)
+	}
+	if d == nil {
+		return Connection{}, failure.New(failure.CodeInvalid, "transport: missing dialer")
+	}
+	conn, err := d.Dial(ctx, t, a, w)
+	if err != nil && conn.PasswordUsed {
+		return Connection{}, AfterAuthentication(err)
+	}
+	return conn, err
 }
 
 type authenticatedDialError struct{ cause error }
@@ -106,8 +133,13 @@ func Retryable(err error) bool {
 	if _, used := errors.AsType[authenticatedDialError](err); used {
 		return false
 	}
-	code := failure.Primary(err)
-	return code == failure.CodeUnreachable || code == failure.CodeTimeout
+	codes := failure.Classify(err)
+	for _, code := range codes {
+		if code != failure.CodeUnreachable && code != failure.CodeTimeout {
+			return false
+		}
+	}
+	return len(codes) > 0
 }
 
 // Classify maps a network error to a failure code.
@@ -143,6 +175,9 @@ type Fetcher interface {
 // FetcherOf finds a Fetcher in d or in the dialers it wraps: Retrying's
 // dialer and Fallback's primary.
 func FetcherOf(d Dialer) (Fetcher, bool) {
+	// Only pointer wrappers can form cycles. Value dialers may contain
+	// functions or slices, so never compare those as interface keys.
+	seen := make(map[Dialer]bool)
 	for d != nil {
 		if f, ok := d.(Fetcher); ok {
 			return f, true
@@ -150,7 +185,19 @@ func FetcherOf(d Dialer) (Fetcher, bool) {
 		switch w := d.(type) {
 		case Retrying:
 			d = w.Dialer
+		case *Retrying:
+			if w == nil || seen[w] {
+				return nil, false
+			}
+			seen[w] = true
+			d = w.Dialer
 		case Fallback:
+			d = w.Primary
+		case *Fallback:
+			if w == nil || seen[w] {
+				return nil, false
+			}
+			seen[w] = true
 			d = w.Primary
 		default:
 			return nil, false
@@ -168,14 +215,17 @@ type Fallback struct {
 }
 
 // Dial dials Primary, then Secondary.
-func (f Fallback) Dial(ctx context.Context, t Target, a Auth, w Window) (io.ReadWriteCloser, error) {
-	s, err := f.Primary.Dial(ctx, t, a, w)
+func (f Fallback) Dial(ctx context.Context, t Target, a Auth, w Window) (Connection, error) {
+	s, err := dial(ctx, f.Primary, t, a, w)
 	if err == nil || !Retryable(err) || f.Secondary == nil || ctx.Err() != nil {
 		return s, err
 	}
-	s, err2 := f.Secondary.Dial(ctx, t, a, w)
+	traceOf(ctx).emit(ctx, Event{Kind: EventFallback}, err)
+	s, err2 := dial(ctx, f.Secondary, t, a, w)
 	if err2 != nil {
-		return nil, errors.Join(err, err2)
+		// Report the result of the route reached by fallback first. Keep
+		// the initial connection failure available in the error chain.
+		return Connection{}, errors.Join(err2, err)
 	}
 	return s, nil
 }

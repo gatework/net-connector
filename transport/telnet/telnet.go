@@ -59,13 +59,15 @@ func New(o Options) Dialer {
 
 // Dial connects. Credentials are exchanged in band by the terminal
 // session, so a is not used here.
-func (d Dialer) Dial(ctx context.Context, t transport.Target, _ transport.Auth, w transport.Window) (io.ReadWriteCloser, error) {
+func (d Dialer) Dial(ctx context.Context, t transport.Target, _ transport.Auth, w transport.Window) (conn transport.Connection, err error) {
+	attempt := transport.StartAttempt(ctx, transport.ProtocolTelnet)
+	defer func() { attempt.End(ctx, err) }()
 	nd := net.Dialer{Timeout: d.o.Timeout}
 	c, err := nd.DialContext(ctx, "tcp", t.Address(23))
 	if err != nil {
-		return nil, transport.Classify("telnet: connect", err)
+		return transport.Connection{}, transport.Classify("telnet: connect", err)
 	}
-	return NewConn(c, w), nil
+	return transport.Connection{Stream: NewConn(c, w)}, nil
 }
 
 // Conn filters Telnet commands out of a connection's input, answers
@@ -88,24 +90,38 @@ func NewConn(c net.Conn, w transport.Window) *Conn {
 // Close closes the connection.
 func (c *Conn) Close() error { return c.c.Close() }
 
-// Write sends p, doubling IAC bytes.
+// SetWriteDeadline bounds both command writes and negotiation replies.
+func (c *Conn) SetWriteDeadline(deadline time.Time) error { return c.c.SetWriteDeadline(deadline) }
+
+// Write sends p, doubling IAC bytes. On a partial write it reports only
+// complete input bytes, excluding an unfinished IAC escape.
 func (c *Conn) Write(p []byte) (int, error) {
-	esc := make([]byte, 0, len(p))
-	for _, b := range p {
-		esc = append(esc, b)
+	if bytes.IndexByte(p, iac) < 0 {
+		return c.write(p)
+	}
+	wire := bytes.ReplaceAll(p, []byte{iac}, []byte{iac, iac})
+	n, err := c.write(wire)
+	if n == len(wire) {
+		return len(p), err
+	}
+	for i, b := range p {
+		n--
 		if b == iac {
-			esc = append(esc, iac)
+			n--
+		}
+		if n < 0 {
+			return i, err
 		}
 	}
-	if err := c.send(esc); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return len(p), err
 }
 
-// Read returns data bytes, handling commands in between. It returns at
-// least one byte or an error.
+// Read returns data bytes, handling commands in between. An empty buffer
+// consumes neither data nor negotiation commands.
 func (c *Conn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	n := 0
 	for n == 0 || (n < len(p) && c.r.Buffered() > 0) {
 		b, err := c.r.ReadByte()
@@ -132,10 +148,18 @@ func (c *Conn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c *Conn) send(b []byte) error {
+func (c *Conn) write(b []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_, err := c.c.Write(b)
+	n, err := c.c.Write(b)
+	if n < len(b) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+func (c *Conn) send(b []byte) error {
+	_, err := c.write(b)
 	return err
 }
 

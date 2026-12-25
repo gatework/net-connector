@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -39,23 +40,53 @@ type Command struct {
 	Capture []Signature
 }
 
-// Validate rejects text that cannot be sent as one line.
+// Clone returns a command whose rules and signatures can be edited independently.
+func (c Command) Clone() Command {
+	c.Rules = slices.Clone(c.Rules)
+	c.Fail = slices.Clone(c.Fail)
+	c.Capture = slices.Clone(c.Capture)
+	return c
+}
+
+// Validate checks the command line and its interaction and failure patterns.
 func (c Command) Validate() error {
-	switch {
-	case strings.TrimSpace(c.Text) == "":
+	_, err := c.compile()
+	return err
+}
+
+// compile returns a private copy for one execution. A caller may reuse or
+// edit the original patterns after the call.
+func (c Command) compile() (Command, error) {
+	if err := validateLine(c.Text); err != nil {
+		return Command{}, err
+	}
+	if c.Allow > RiskDisruptive {
+		return Command{}, fmt.Errorf("terminal: unknown risk allowance")
+	}
+	var err error
+	if c.Rules, err = compileRules(c.Rules, commandRule); err != nil {
+		return Command{}, err
+	}
+	if c.Fail, err = compileSigs(c.Fail); err != nil {
+		return Command{}, err
+	}
+	return c, nil
+}
+
+func validateLine(text string) error {
+	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("terminal: empty command")
-	case !utf8.ValidString(c.Text):
-		return fmt.Errorf("terminal: command is not UTF-8")
-	case strings.ContainsFunc(c.Text, func(r rune) bool { return r != '\t' && unicode.IsControl(r) }):
-		return fmt.Errorf("terminal: command contains control characters")
 	}
-	for _, r := range c.Rules {
-		if r.Name == "" {
-			return fmt.Errorf("terminal: command rule without a name")
-		}
-	}
-	if _, err := compileSigs(c.Fail); err != nil {
-		return fmt.Errorf("terminal: command: %w", err)
+	return validateText("command", text)
+}
+
+// Enter and a pager space are valid replies, even though neither is a command.
+func validateText(kind, text string) error {
+	switch {
+	case !utf8.ValidString(text):
+		return fmt.Errorf("terminal: %s is not UTF-8", kind)
+	case strings.ContainsFunc(text, func(r rune) bool { return r != '\t' && unicode.IsControl(r) }):
+		return fmt.Errorf("terminal: %s contains control characters", kind)
 	}
 	return nil
 }
@@ -164,14 +195,23 @@ type captures struct {
 	values map[string]string
 }
 
-func newCaptures(steps []Command) (*captures, error) {
+func compileCaptures(in []Signature) ([]Signature, error) {
+	sigs, err := compileSigs(in)
+	if err != nil {
+		return nil, err
+	}
+	for _, sig := range sigs {
+		if !slices.ContainsFunc(sig.re.SubexpNames(), func(name string) bool { return name != "" }) {
+			return nil, fmt.Errorf("terminal: capture %s needs a named group", sig.Reason)
+		}
+	}
+	return sigs, nil
+}
+
+func newCaptures(steps []Command) *captures {
 	c := &captures{names: map[string]bool{}, values: map[string]string{}}
 	for _, st := range steps {
-		sigs, err := compileSigs(st.Capture)
-		if err != nil {
-			return nil, err
-		}
-		for _, sg := range sigs {
+		for _, sg := range st.Capture {
 			for _, n := range sg.re.SubexpNames() {
 				if n != "" {
 					c.names[n] = true
@@ -179,7 +219,7 @@ func newCaptures(steps []Command) (*captures, error) {
 			}
 		}
 	}
-	return c, nil
+	return c
 }
 
 // expand replaces the captured placeholders in text. A placeholder of a
@@ -215,6 +255,9 @@ func (c *captures) take(sigs []Signature, body string) bool {
 				return false
 			}
 			got[n] = m[i]
+		}
+		if len(got) == 0 {
+			return false
 		}
 		maps.Copy(c.values, got)
 		return true

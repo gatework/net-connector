@@ -10,13 +10,17 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+	detection  = family.Detection
+)
+
 // CNOS is a Centec switch with an IOS-like CLI.
 type CNOS struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 var (
@@ -38,11 +42,13 @@ func Grammar() terminal.Grammar {
 // New returns the CNOS platform.
 func New() CNOS {
 	return CNOS{
-		Base:        driver.NewBase("centec", Grammar()),
-		ConfigRead:  family.Read("show running-config"),
-		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bcentec\b`)},
-		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Centec Networks|\bCNOS\b`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("centec", Grammar()),
+			driver.Matcher{Vendor: regexp.MustCompile(`\bcentec\b`)},
+			family.Reads{Verbs: driver.Verbs{"show", "ping", "traceroute"}},
+		),
+		configRead: family.Read("show running-config", ""),
+		detection:  family.Detect("show version", regexp.MustCompile(`Centec Networks|\bCNOS\b`)),
 	}
 }
 

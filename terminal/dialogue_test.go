@@ -1,7 +1,10 @@
 package terminal_test
 
 import (
+	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
@@ -75,6 +78,138 @@ func TestScriptUntilNotSeen(t *testing.T) {
 	}
 }
 
+func TestScriptUntilCannotContinueAtPrompt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, output string
+		reason       terminal.Reason
+	}{
+		{name: "missing question", output: "unavailable", reason: terminal.ReasonNoUntil},
+		{name: "question in output", output: "Destination?", reason: terminal.ReasonNoUntil},
+		{name: "rejected command", output: "% Invalid input detected", reason: terminal.ReasonInvalidInput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := session(t, steps(
+				connectortest.Reply("copy running-config tftp:\n", "copy running-config tftp:\r\n"+tc.output+"\r\nsw1#"),
+				connectortest.Reply("show clock\n", "show clock\r\nUTC\r\nsw1#"),
+			)...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			sc := copyScript()
+			sc.Steps[0].Until = []terminal.Signature{terminal.Sig("destination", "(?im)Destination\\?|Confirm\\?")}
+			sc.Steps[0].Continue = true
+			res, err := s.RunScript(t.Context(), sc)
+			if failure.Reason(err) != string(tc.reason) || len(res.Steps) != 1 || res.Failed != 1 {
+				t.Fatalf("steps = %d, failed = %d, error = %v", len(res.Steps), res.Failed, err)
+			}
+			if r, err := s.Run(t.Context(), terminal.Command{Text: "show clock"}); err != nil || r.Text() != "UTC" {
+				t.Fatalf("next command: %q, %v", r.Text(), err)
+			}
+		})
+	}
+}
+
+func TestScriptUntilSharesCommandRules(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t, steps(
+		connectortest.Reply("copy running-config tftp:\n", "copy running-config tftp:\r\n--More--"),
+		connectortest.Reply(" ", "\r\nUse defaults? [Y/N]"),
+		connectortest.Reply("N\n", "\r\nAddress or name of remote host []? "),
+		connectortest.Reply("192.0.2.9\n", "192.0.2.9\r\nDestination filename [sw1-confg]? "),
+		connectortest.Reply("sw1.cfg\n", "sw1.cfg\r\n4123 bytes copied\r\nsw1#"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sc := copyScript()
+	sc.Steps[0].Rules = []terminal.Rule{{
+		Name: "defaults", Pattern: "Use defaults\\? \\[Y/N\\]", Reply: terminal.Answer("N"),
+	}}
+	res, err := s.RunScript(t.Context(), sc)
+	if err != nil || len(res.Steps) != 3 {
+		t.Fatalf("steps = %d, error = %v", len(res.Steps), err)
+	}
+	first := res.Steps[0]
+	if first.Evidence != "remote_host" || !slices.Equal(first.Response.Answered, []string{"defaults"}) {
+		t.Fatalf("evidence = %q, answers = %v", first.Evidence, first.Response.Answered)
+	}
+}
+
+func TestScriptAbortsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		until bool
+	}{
+		{name: "awaiting question", until: true},
+		{name: "awaiting prompt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := session(t, steps(
+					connectortest.Reply("copy running-config tftp:\n", "Address or name of remote host []? "),
+					connectortest.Reply("192.0.2.9\n", "Unexpected [confirm]"),
+					connectortest.Reply("\x03", "\r\nsw1#"),
+					connectortest.Reply("show clock\n", "show clock\r\nUTC\r\nsw1#"),
+				)...)
+				if err := s.Login(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				sc := copyScript()
+				if !tc.until {
+					sc.Steps = sc.Steps[:2]
+					sc.Steps[1].Until = nil
+				}
+				_, err := s.RunScript(t.Context(), sc)
+				if code(err) != failure.CodeInteraction || !s.Healthy() {
+					t.Fatalf("error = %v, healthy = %t", err, s.Healthy())
+				}
+				if _, err := s.Run(t.Context(), terminal.Command{Text: "show clock"}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestScriptUntilIdleTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := session(t, steps(
+			connectortest.Reply("copy running-config tftp:\n", "waiting"),
+			connectortest.Reply("\x03", "\r\nsw1#"),
+		)...)
+		if err := s.Login(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		sc := copyScript()
+		sc.Steps[0].Idle = 100 * time.Millisecond
+		_, err := s.RunScript(t.Context(), sc)
+		if failure.Reason(err) != string(terminal.ReasonStalled) || !s.Healthy() {
+			t.Fatalf("error = %v, healthy = %t", err, s.Healthy())
+		}
+	})
+}
+
+func TestScriptStepTimeoutIncludesModeChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := session(t, steps(
+			connectortest.Step{Want: "configure terminal\n", Wait: 600 * time.Millisecond, Send: "\r\nsw1(config)#"},
+			connectortest.Reply("vlan 8\n", ""),
+		)...)
+		if err := s.Login(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err := s.RunScript(t.Context(), terminal.Script{Name: "change", Steps: []terminal.ScriptStep{
+			{Send: "vlan 8", Mode: terminal.ModeConfig, Timeout: time.Second},
+		}})
+		if code(err) != failure.CodeTimeout || time.Since(start) != time.Second || s.Healthy() {
+			t.Fatalf("step took %s, error = %v, healthy = %t", time.Since(start), err, s.Healthy())
+		}
+	})
+}
+
 // A step failing inside a dialogue aborts it and waits for the prompt.
 func TestScriptDialogueFailureResyncs(t *testing.T) {
 	t.Parallel()
@@ -94,8 +229,73 @@ func TestScriptDialogueFailureResyncs(t *testing.T) {
 	}
 }
 
+func TestScriptValidatesLaterStepsBeforeSending(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		step terminal.ScriptStep
+	}{
+		{name: "invalid initial value", step: terminal.ScriptStep{Send: "show {{.name}}"}},
+		{name: "empty evidence", step: terminal.ScriptStep{Send: "show", Expect: []terminal.Signature{terminal.Sig("ok", "(ok)?")}}},
+		{name: "unnamed capture", step: terminal.ScriptStep{Send: "show", Capture: []terminal.Signature{terminal.Sig("name", "(ok)")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sc := terminal.Script{
+				Name:  "bad step",
+				Vars:  map[string]string{"name": "two\nlines"},
+				Steps: []terminal.ScriptStep{{Send: "first"}, tc.step},
+			}
+			if err := sc.Validate(); err == nil {
+				t.Fatal("accepted invalid second step")
+			}
+		})
+	}
+}
+
+func TestScriptRequiresPositiveEvidence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		step   terminal.ScriptStep
+		reason terminal.Reason
+	}{
+		{
+			name:   "zero width match",
+			step:   terminal.ScriptStep{Send: "status", Expect: []terminal.Signature{terminal.Sig("ok", "\\b")}},
+			reason: terminal.ReasonNoEvidence,
+		},
+		{
+			name:   "missing named capture",
+			step:   terminal.ScriptStep{Send: "status", Capture: []terminal.Signature{terminal.Sig("name", "^(?P<name>[0-9]+)|none$")}},
+			reason: terminal.ReasonNoCapture,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := session(t, steps(connectortest.Reply("status\n", "status\r\nnone\r\nsw1#"))...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.RunScript(t.Context(), terminal.Script{
+				Name:  "status",
+				Vars:  map[string]string{"name": "stale"},
+				Steps: []terminal.ScriptStep{tc.step, {Send: "show {{.name}}"}},
+			})
+			if code(err) != failure.CodeUnconfirmed || failure.Reason(err) != string(tc.reason) || len(res.Steps) != 1 {
+				t.Fatalf("steps = %d, error = %v", len(res.Steps), err)
+			}
+		})
+	}
+}
+
 func TestScriptUntilValidation(t *testing.T) {
 	t.Parallel()
+	empty := copyScript()
+	empty.Steps[1].Until = []terminal.Signature{terminal.Sig("empty", "x*")}
+	if err := empty.Validate(); err == nil {
+		t.Error("until matching empty input accepted")
+	}
 	last := terminal.Script{Name: "x", Steps: []terminal.ScriptStep{{Send: "a", Until: []terminal.Signature{terminal.Sig("q", `\?`)}}}}
 	if err := last.Validate(); err == nil {
 		t.Error("until on the last step accepted")

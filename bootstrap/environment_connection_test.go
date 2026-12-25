@@ -1,4 +1,4 @@
-package bootstrap
+package bootstrap_test
 
 import (
 	"bufio"
@@ -16,39 +16,43 @@ import (
 
 	gssh "github.com/gliderlabs/ssh"
 
+	"github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
 	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store/environment"
 )
 
 func TestDialerRetriesWithCurrentContext(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	profile := nboot.Environment{Inventory: filepath.Join(dir, "devices.yml"), CacheDir: dir, EnvFile: filepath.Join(dir, "credentials")}
-	if err := os.WriteFile(profile.Inventory, []byte("devices: []"), 0600); err != nil {
-		t.Fatal(err)
+	profile := nboot.Environment{EnvFile: filepath.Join(dir, "credentials")}
+	env := nboot.Env{Home: dir, Environ: map[string]string{
+		"EXPECT_RECORD": "off", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture",
+	}}
+	port := bootstrap.EnvironmentPort(env, profile)
+	// An unsupported platform reaches the registry only after successful
+	// credential setup, and cannot initiate a network connection.
+	d := device.Device{Platform: "unknown"}
+	run := func(context.Context, ops.Session) error {
+		t.Fatal("unexpected session")
+		return nil
 	}
 	open, cancel := context.WithCancel(t.Context())
-	c, err := OpenConfigurations(open, nboot.Env{Home: dir}, profile)
 	cancel()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.connection.dialer(open); !errors.Is(err, context.Canceled) {
+	if err, _ := port.Open(open, d, run); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled read: %v", err)
 	}
-	if _, err := c.connection.dialer(t.Context()); !errors.Is(err, os.ErrNotExist) {
+	if err, _ := port.Open(t.Context(), d, run); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing credentials: %v", err)
 	}
-	if err := os.WriteFile(profile.EnvFile, nil, 0600); err != nil {
+	if err := os.WriteFile(profile.EnvFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.connection.dialer(t.Context()); err != nil {
-		t.Fatalf("retry: %v", err)
+	if err, closeErr := port.Open(t.Context(), d, run); failure.Primary(err) != failure.CodeUnsupported || closeErr != nil {
+		t.Fatalf("retry did not reach platform lookup: %v, %v", err, closeErr)
 	}
 }
 
@@ -110,7 +114,7 @@ func TestFromEnvironmentRecordingDestination(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			dialer, err := FromEnvironment(ctx, env, profile)
+			dialer, err := bootstrap.FromEnvironment(ctx, env, profile)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -144,64 +148,30 @@ func TestFromEnvironmentRecordingDestination(t *testing.T) {
 	}
 }
 
-func TestOfflineConfigurationReadsVerifiedEnvironment(t *testing.T) {
+func TestEnvironmentPortInstallsObserversAndPolicies(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	root := t.TempDir()
-	env := nboot.Env{Home: root}
-	profile := nboot.Environment{Name: "campus", Inventory: filepath.Join(root, "devices.yml"), CacheDir: filepath.Join(root, "legacy"), ConfigTTL: time.Hour}
-	if err := os.WriteFile(profile.Inventory, []byte("devices:\n- {id: fw1, mgmt: 192.0.2.4, platform: hillstone}\n"), 0600); err != nil {
+	dir := t.TempDir()
+	profile := nboot.Environment{EnvFile: filepath.Join(dir, "credentials")}
+	if err := os.WriteFile(profile.EnvFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	configs, err := OpenConfigurations(ctx, env, profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, ok := configs.Inventory.ByAddr(netip.MustParseAddr("192.0.2.4"))
-	if !ok {
-		t.Fatal("fixture device missing")
-	}
-	batch, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = backup.Begin(ctx, batch, []device.Device{d}); err != nil {
-		t.Fatal(err)
-	}
-	first := time.Now().UTC().Add(-time.Hour)
-	raw := "hostname fw1\r\n"
-	row, err := backup.Save(ctx, batch, d, []byte(raw), first, cache.SourceCollected)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = backup.Finish(ctx, batch, []backup.FileReceipt{row}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = environment.PublishBackup(ctx, env.DataRoot(), profile.Name, "firemon", batch.Root(), first, first); err != nil {
-		t.Fatal(err)
-	}
-	obs, err := configs.Read(ctx, d, cache.ModeOffline)
-	if err != nil || obs.Text != raw || !obs.RecordedAt.Equal(first) || !obs.Cached || obs.Receipt.Source != cache.SourceStored {
-		t.Fatalf("unexpected environment observation: %v %+v", err, obs)
-	}
-	if _, err = os.Stat(profile.CacheDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("offline read created legacy storage: %v", err)
-	}
-	other := d.Clone()
-	other.Labels = map[string]string{"view": "wrong"}
-	if _, err = configs.Read(ctx, other, cache.ModeOffline); err == nil {
-		t.Fatal("crossed configuration view")
-	}
-	legacy, err := archive.Open(filepath.Join(profile.CacheDir, "configurations"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = legacy.Observe(ctx, d, "", cache.ModeLive, time.Hour, func(context.Context) (string, error) { return "newer", nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	obs, err = configs.Read(ctx, d, cache.ModeOffline)
-	if err != nil || obs.Text != "newer" {
-		t.Fatalf("hid newer legacy observation: %v", err)
+	env := nboot.Env{Home: dir, Environ: map[string]string{"EXPECT_RECORD": "off", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture"}}
+	blocked := errors.New("blocked before dial")
+	policies := []connector.Policy{func(context.Context, connector.Check) error { return blocked }}
+	var denials int
+	opts := []bootstrap.EnvironmentOption{bootstrap.WithPolicies(policies...), bootstrap.WithObserver(func(_ context.Context, e connector.Event) {
+		if e.Kind == connector.PolicyDenied && e.Op == connector.OpLogin && e.Phase == connector.CheckOperation {
+			denials++
+		}
+	})}
+	port := bootstrap.EnvironmentPort(env, profile, opts...)
+	policies[0], opts[0] = nil, nil
+	d := device.Device{ID: "demo", Platform: "cisco_ios", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	err, closeErr := port.Open(t.Context(), d, func(context.Context, ops.Session) error {
+		t.Fatal("session unexpectedly opened")
+		return nil
+	})
+	if !errors.Is(err, blocked) || closeErr != nil || denials != 1 {
+		t.Fatal(err, closeErr, denials)
 	}
 }

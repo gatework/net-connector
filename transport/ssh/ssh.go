@@ -76,24 +76,30 @@ func New(o Options) (*Dialer, error) {
 	if o.KeepAlive == 0 {
 		o.KeepAlive = 30 * time.Second
 	}
+	if o.JumpAuth != nil {
+		auth := *o.JumpAuth
+		o.JumpAuth = &auth
+	}
 	return &Dialer{o: o, trust: &trust{path: o.KnownHosts, policy: o.HostKeys}}, nil
 }
 
 // Dial connects, authenticates, requests a PTY of size w and starts a
 // shell.
-func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth, w transport.Window) (io.ReadWriteCloser, error) {
+func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth, w transport.Window) (conn transport.Connection, err error) {
 	ctx, cancel := context.WithTimeout(ctx, d.o.Timeout)
 	defer cancel()
+	login := authentication{attempt: transport.StartAttempt(ctx, transport.ProtocolSSH)}
+	defer func() { login.attempt.End(ctx, err) }()
 
-	client, root, err := d.connect(ctx, t, a)
+	client, root, err := d.connect(ctx, t, a, &login)
 	if err != nil {
-		return nil, err
+		return transport.Connection{}, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = root.Close() })
 	s, err := d.open(root, client, w)
 	stopped := stop()
 	if err == nil && stopped && ctx.Err() == nil {
-		return s, nil
+		return transport.Connection{Stream: s, PasswordUsed: login.targetPassword}, nil
 	}
 	if s != nil {
 		_ = s.Close()
@@ -103,14 +109,16 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 	if ctx.Err() != nil {
 		err = transport.Classify("ssh: dial", ctx.Err())
 	}
-	return nil, transport.AfterAuthentication(err)
+	return transport.Connection{}, transport.AfterAuthentication(err)
 }
 
 // Connect authenticates a channel client using the same host-key, jump and
 // credential policy as Dial. The caller owns the returned connection and
 // must close it, including on cancellation after Connect returns.
 func (d *Dialer) Connect(ctx context.Context, t transport.Target, a transport.Auth) (*xssh.Client, io.Closer, error) {
-	c, root, err := d.connect(ctx, t, a)
+	login := authentication{attempt: transport.StartAttempt(ctx, transport.ProtocolSSH)}
+	c, root, err := d.connect(ctx, t, a, &login)
+	login.attempt.End(ctx, err)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -155,8 +163,8 @@ func newClient(conn net.Conn, addr string, cfg *xssh.ClientConfig) (*xssh.Client
 	return xssh.NewClient(cc, chans, reqs), nil
 }
 
-func (d *Dialer) config(ctx context.Context, addr string, a transport.Auth, offered *bool) (*xssh.ClientConfig, error) {
-	methods, err := authMethods(a, offered)
+func (d *Dialer) config(ctx context.Context, addr string, a transport.Auth, peer transport.Peer, login *authentication) (*xssh.ClientConfig, error) {
+	methods, err := login.methods(ctx, peer, a)
 	if err != nil {
 		return nil, err
 	}
@@ -175,58 +183,6 @@ func (d *Dialer) config(ctx context.Context, addr string, a transport.Auth, offe
 		cfg.MACs = slices.Concat(sup.MACs, ins.MACs)
 	}
 	return cfg, nil
-}
-
-func authMethods(a transport.Auth, offered *bool) ([]xssh.AuthMethod, error) {
-	var methods []xssh.AuthMethod
-	if a.IdentityFile != "" {
-		key, err := os.ReadFile(a.IdentityFile)
-		if err != nil {
-			return nil, failure.Wrap(failure.CodeNoCreds, "ssh: identity", err)
-		}
-		var signer xssh.Signer
-		if a.Passphrase.Empty() {
-			signer, err = xssh.ParsePrivateKey(key)
-		} else {
-			signer, err = xssh.ParsePrivateKeyWithPassphrase(key, []byte(a.Passphrase.Reveal()))
-		}
-		if err != nil {
-			return nil, failure.Wrap(failure.CodeNoCreds, "ssh: identity", err)
-		}
-		methods = append(methods, xssh.PublicKeysCallback(func() ([]xssh.Signer, error) {
-			*offered = true
-			return []xssh.Signer{signer}, nil
-		}))
-	}
-	if !a.Password.Empty() {
-		// x/crypto calls authentication methods sequentially. Both methods
-		// draw from the same one-use password, fresh for each SSH peer.
-		var sent bool
-		password := func() (string, error) {
-			if sent {
-				return "", failure.New(failure.CodeAuth, "ssh: authenticate")
-			}
-			sent, *offered = true, true
-			return a.Password.Reveal(), nil
-		}
-		methods = append(methods, xssh.PasswordCallback(password), xssh.KeyboardInteractive(func(_, _ string, questions []string, echoes []bool) ([]string, error) {
-			if len(questions) == 0 {
-				return []string{}, nil // A server may send an informational message.
-			}
-			if len(questions) != 1 || len(echoes) != 1 || echoes[0] {
-				return nil, failure.New(failure.CodeAuth, "ssh: authenticate")
-			}
-			secret, err := password()
-			if err != nil {
-				return nil, err
-			}
-			return []string{secret}, nil
-		}))
-	}
-	if len(methods) == 0 {
-		return nil, failure.New(failure.CodeNoCreds, "ssh: no credentials")
-	}
-	return methods, nil
 }
 
 func classifyHandshake(err error) error {
@@ -317,16 +273,19 @@ func (s *stream) keepAlive(c *xssh.Client, every time.Duration) {
 }
 
 // connect opens an authenticated connection through the configured jump host.
-func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Auth) (*xssh.Client, net.Conn, error) {
+func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Auth, login *authentication) (*xssh.Client, net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.o.Timeout)
 	defer cancel()
-	first, firstAuth := t, a
+	if err := ctx.Err(); err != nil {
+		return nil, nil, transport.Classify("ssh: connect", err)
+	}
+	first, firstAuth, peer := t, a, transport.PeerTarget
 	if d.o.Jump != "" {
 		jump, user, err := parseJump(d.o.Jump)
 		if err != nil {
 			return nil, nil, err
 		}
-		first = jump
+		first, peer = jump, transport.PeerJump
 		if d.o.JumpAuth != nil {
 			firstAuth = *d.o.JumpAuth
 		}
@@ -335,14 +294,13 @@ func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Au
 		}
 	}
 
-	var offered bool
-	firstConfig, err := d.config(ctx, first.Address(22), firstAuth, &offered)
+	firstConfig, err := d.config(ctx, first.Address(22), firstAuth, peer, login)
 	if err != nil {
 		return nil, nil, err
 	}
 	var targetConfig *xssh.ClientConfig
 	if d.o.Jump != "" {
-		targetConfig, err = d.config(ctx, t.Address(22), a, &offered)
+		targetConfig, err = d.config(ctx, t.Address(22), a, transport.PeerTarget, login)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -360,6 +318,8 @@ func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Au
 		if err != nil {
 			return nil, err
 		}
+		// The first peer may accept SSH "none" before any callback.
+		login.noRetry = true
 		if targetConfig != nil {
 			remote, err := client.DialContext(ctx, "tcp", t.Address(22))
 			if err != nil {
@@ -376,9 +336,9 @@ func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Au
 	if err != nil || !stopped || ctx.Err() != nil {
 		_ = root.Close()
 		if ctx.Err() != nil {
-			err = transport.Classify("ssh: fetch", ctx.Err())
+			err = transport.Classify("ssh: connect", ctx.Err())
 		}
-		if offered {
+		if login.noRetry {
 			err = transport.AfterAuthentication(err)
 		}
 		return nil, nil, err

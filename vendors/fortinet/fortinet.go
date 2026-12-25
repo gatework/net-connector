@@ -10,14 +10,18 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+	detection  = family.Detection
+)
+
 // FortiOS is a FortiGate. FortiOS saves changes when a "config" block
 // ends, so it declares no Saver.
 type FortiOS struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 var _ driver.ConfigReader = FortiOS{}
@@ -41,14 +45,16 @@ func Grammar() terminal.Grammar {
 // New returns the FortiOS platform.
 func New() FortiOS {
 	return FortiOS{
-		Base:        driver.NewBase("fortinet", Grammar()),
-		ConfigRead:  family.ConfigRead{Command: family.Command("show full-configuration", 10*time.Minute)},
-		Verbs:       driver.Verbs{"get", "show"},
-		Fingerprint: driver.Fingerprint{Probe: "get system status", Output: regexp.MustCompile(`(?m)^Version:\s*Forti`)},
-		Matcher: driver.Matcher{Any: []driver.Matcher{
-			{Vendor: regexp.MustCompile(`\bfortigate\b`)},
-			{Vendor: regexp.MustCompile(`\bfortinet\b`), OS: regexp.MustCompile(`^fortios$`)},
-			{Vendor: regexp.MustCompile(`\bfortinet\b`), Model: regexp.MustCompile(`^(?:fortigate|fgt)\s*\d`)},
-		}},
+		platform: family.NewPlatform(
+			driver.MustNewBase("fortinet", Grammar()),
+			driver.Matcher{Any: []driver.Matcher{
+				{Vendor: regexp.MustCompile(`\bfortigate\b`)},
+				{Vendor: regexp.MustCompile(`\bfortinet\b`), OS: regexp.MustCompile(`^fortios$`)},
+				{Vendor: regexp.MustCompile(`\bfortinet\b`), Model: regexp.MustCompile(`^(?:fortigate|fgt)\s*\d`)},
+			}},
+			family.Reads{Verbs: driver.Verbs{"get", "show"}},
+		),
+		configRead: family.ReadCommand(family.Command("show full-configuration", 10*time.Minute), ""),
+		detection:  family.Detect("get system status", regexp.MustCompile(`(?m)^Version:\s*Forti`)),
 	}
 }

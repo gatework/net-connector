@@ -1,21 +1,23 @@
 // Package vendors assembles the built-in platform registry.
 //
-//	key           type               capabilities
-//	h3c_wireless  h3c.Wireless       config, save, export
-//	h3c           h3c.Switch         config, save, export
-//	cisco_nxos    cisco.NXOS         config, save, export, checkpoint
-//	cisco_ios     cisco.IOS          config, save, export
-//	radware       radware.Alteon     config, login state
-//	palo_alto     paloalto.PANOS     config (guarded), commit, login state
-//	huawei        huawei.VRP         config, save, export
-//	hillstone     hillstone.StoneOS  config, save, login state
-//	centec        centec.CNOS        config, save
-//	topsec        topsec.TOS         config
-//	fortinet      fortinet.FortiOS   config
-//	juniper       juniper.Junos      config, commit, candidate, confirm
+// All platforms support configuration reads, identity classification and a
+// read-only command policy. The remaining capabilities are listed in
+// classification order. HA state comes from the login banner on Alteon and
+// from the initial and subsequent prompts on PAN-OS and StoneOS.
 //
-// Every platform except radware and topsec also declares detect (a
-// driver.Fingerprint for connector.Dialer.Detect).
+//	key           type               additional capabilities
+//	h3c_wireless  h3c.Wireless       save, export, detect
+//	h3c           h3c.Switch         save, export, detect
+//	cisco_nxos    cisco.NXOS         save, export, checkpoint, detect
+//	cisco_ios     cisco.IOS          save, export, detect
+//	radware       radware.Alteon     export, login
+//	palo_alto     paloalto.PANOS     export, commit, login, detect
+//	huawei        huawei.VRP         save, export, detect
+//	hillstone     hillstone.StoneOS  save, export, login, detect
+//	centec        centec.CNOS        save, export, detect
+//	topsec        topsec.TOS         none
+//	fortinet      fortinet.FortiOS   export, detect
+//	juniper       juniper.Junos      export, commit, candidate, confirm_commit, detect
 //
 // Declared capabilities follow the dialogue evidence carried over from the
 // retired implementation; none is proven on real devices by unit tests.
@@ -40,7 +42,14 @@ import (
 // Builtin returns the built-in registry. The order is the inventory
 // classification priority: specific platforms (wireless controllers,
 // NX-OS) come before their general family.
-var Builtin = sync.OnceValue(func() *driver.Registry {
+func Builtin() *driver.Registry {
+	r := builtin()
+	return &r
+}
+
+// The catalog is built once and never exposed through a shared pointer.
+// Each caller owns its registry value. The immutable contents are shared.
+var builtin = sync.OnceValue(func() driver.Registry {
 	r, err := driver.NewRegistry(
 		h3c.NewWireless(), h3c.New(), cisco.NewNXOS(), cisco.NewIOS(), radware.New(),
 		paloalto.New(), huawei.New(), hillstone.New(), centec.New(), topsec.New(),
@@ -49,5 +58,5 @@ var Builtin = sync.OnceValue(func() *driver.Registry {
 	if err != nil {
 		panic(err)
 	}
-	return r
+	return *r
 })

@@ -10,11 +10,15 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+)
+
 // Alteon is a Radware Alteon load balancer.
 type Alteon struct {
-	driver.Base
-	family.ConfigRead
-	driver.Matcher
+	platform
+	configRead
 }
 
 var (
@@ -39,32 +43,58 @@ func Grammar() terminal.Grammar {
 	return g
 }
 
+const configQuery = "/cfg/dump"
+
 // New returns the Alteon platform.
 func New() Alteon {
 	return Alteon{
-		Base:       driver.NewBase("radware", Grammar()),
-		ConfigRead: family.Read("/cfg/dump").Ending(family.TrailerAlteon),
-		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\bradware\b`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("radware", Grammar()),
+			driver.Matcher{Vendor: regexp.MustCompile(`\bradware\b`)},
+			menuQueries(),
+		),
+		configRead: family.Read(configQuery, family.TrailerAlteon),
 	}
 }
 
-var readMenu = regexp.MustCompile(`^/(?:info|stats)(?:/[A-Za-z0-9_.-]+)*/?$`)
-
-// ReadOnly accepts the /info and /stats menus and /cfg/dump.
-func (Alteon) ReadOnly(command string) bool {
-	c := strings.TrimSpace(command)
-	return c == "/cfg/dump" || readMenu.MatchString(c)
+// A menu prefix alone cannot establish that a command only reads.
+func menuQueries() family.Reads {
+	return family.Reads{
+		Exact: []string{
+			configQuery,
+			"/info/link", "/info/port", "/info/transceiver",
+			"/info/l2/trunk", "/info/l2/fdb", "/info/l2/fdb/dump",
+			"/info/l3/ip", "/info/l3/ha", "/info/l3/route/dump",
+			"/info/l3/arp", "/info/l3/arp/dump", "/info/l3/bgp", "/info/l3/bgp/summary",
+			"/info/l3/ospf", "/info/l3/ospf/nbr",
+			"/info/sys/general", "/info/sys/temp", "/info/sys/fan", "/info/sys/ps",
+			"/info/sys/log", "/info/sys/time", "/stats/sys/ntp",
+			"/stats/mp/cpu", "/stats/sp", "/stats/sp/allcpu", "/stats/sp/allmem",
+		},
+		Pattern: regexp.MustCompile(`^/stats/port [1-9][0-9]*/if$`),
+	}
 }
 
-var haState = regexp.MustCompile(`(?im)^\s*HA\s+State:\s*(\S+)`)
+var haState = regexp.MustCompile(`(?im)^[ \t]*HA[ \t]+State:[ \t]*([^\r\n]*)`)
 
-// AfterLogin reads the HA state from the login banner; only the active
-// member is writable.
+// AfterLogin reads the HA state from the banner. Only an active member
+// or a standalone device can be changed.
 func (Alteon) AfterLogin(banner, _ string) (driver.LoginState, error) {
-	st := driver.LoginState{Writable: true}
-	if m := haState.FindStringSubmatch(banner); m != nil {
-		st.Role = strings.ToLower(m[1])
-		st.Writable = st.Role == "active" || st.Role == "master"
+	states := haState.FindAllStringSubmatch(banner, 2)
+	switch len(states) {
+	case 0:
+		return driver.LoginState{Writable: true}, nil
+	case 2:
+		// Multiple declarations cannot establish a single active role.
+		return driver.LoginState{Role: "unknown"}, nil
 	}
-	return st, nil
+	name := strings.ToLower(strings.TrimSpace(states[0][1]))
+	switch name {
+	case "active", "master":
+		return driver.LoginState{Role: name, Writable: true}, nil
+	case "standby", "backup", "passive":
+		return driver.LoginState{Role: name}, nil
+	default:
+		return driver.LoginState{Role: "unknown"}, nil
+	}
 }

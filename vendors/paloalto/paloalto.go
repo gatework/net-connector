@@ -12,24 +12,29 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform  = family.Platform
+	detection = family.Detection
+)
+
 // PANOS is a PAN-OS firewall.
 type PANOS struct {
-	driver.Base
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	detection
 }
 
 var (
-	_ driver.Committer      = PANOS{}
-	_ driver.ConfigReader   = PANOS{}
-	_ driver.LoginInspector = PANOS{}
+	_ driver.Committer       = PANOS{}
+	_ driver.ConfigReader    = PANOS{}
+	_ driver.LoginInspector  = PANOS{}
+	_ driver.PromptInspector = PANOS{}
 )
 
 // configTimeout bounds "show" of a large rule base.
 const configTimeout = 10 * time.Minute
 
-const role = `(?:\((?P<role>[^)\r\n]+)\))?`
+const roleMarker = `\((?P<role>[^()\r\n]*)\)`
+const role = `(?:` + roleMarker + `)?`
 
 // Grammar is the PAN-OS dialect: "admin@fw(active)>" and "#".
 func Grammar() terminal.Grammar {
@@ -55,24 +60,40 @@ func Grammar() terminal.Grammar {
 // New returns the PAN-OS platform.
 func New() PANOS {
 	return PANOS{
-		Base:        driver.NewBase("palo_alto", Grammar()),
-		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`palo\s*alto|paloalto`)},
-		Fingerprint: driver.Fingerprint{Probe: "show system info", Output: regexp.MustCompile(`(?m)^model:\s*PA-|^sw-version:\s*\d`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("palo_alto", Grammar()),
+			driver.Matcher{Vendor: regexp.MustCompile(`palo\s*alto|paloalto`)},
+			family.Reads{Verbs: driver.Verbs{"show", "ping", "traceroute"}},
+		),
+		detection: family.Detect("show system info", regexp.MustCompile(`(?m)^model:\s*PA-|^sw-version:\s*\d`)),
 	}
 }
 
-var roleRe = regexp.MustCompile(`\(([^)\r\n]+)\)[>#]\s*$`)
+var roleRe = regexp.MustCompile(roleMarker + `[>#][ \t]*$`)
 
-// AfterLogin reads the HA state from the prompt; a passive or suspended
-// member must not be changed.
-func (PANOS) AfterLogin(_, prompt string) (driver.LoginState, error) {
-	st := driver.LoginState{Writable: true}
-	if m := roleRe.FindStringSubmatch(prompt); m != nil {
-		st.Role = strings.ToLower(m[1])
-		st.Writable = st.Role == "active" || st.Role == "active-primary" || st.Role == "active-secondary"
+// AfterLogin treats an unmarked initial prompt as a standalone firewall.
+func (p PANOS) AfterLogin(_, prompt string) (driver.LoginState, error) {
+	if state, ok := p.InspectPrompt(prompt); ok {
+		return state, nil
 	}
-	return st, nil
+	return driver.LoginState{Writable: true}, nil
+}
+
+// InspectPrompt recognizes HA roles in operational and configuration prompts.
+func (PANOS) InspectPrompt(prompt string) (driver.LoginState, bool) {
+	m := roleRe.FindStringSubmatch(prompt)
+	if m == nil {
+		return driver.LoginState{}, false
+	}
+	name := strings.ToLower(m[1])
+	switch name {
+	case "active", "active-primary", "active-secondary":
+		return driver.LoginState{Role: name, Writable: true}, true
+	case "passive", "standby", "suspended", "non-functional":
+		return driver.LoginState{Role: name}, true
+	default:
+		return driver.LoginState{Role: "unknown"}, true
+	}
 }
 
 // CommitProcedure loads body in configuration mode and commits. PAN-OS

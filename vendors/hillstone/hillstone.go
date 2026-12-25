@@ -10,29 +10,41 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+	detection  = family.Detection
+)
+
 // StoneOS is a Hillstone firewall.
 type StoneOS struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
-	driver.Fingerprint
+	platform
+	configRead
+	detection
 }
 
 var (
-	_ driver.Saver          = StoneOS{}
-	_ driver.ConfigReader   = StoneOS{}
-	_ driver.LoginInspector = StoneOS{}
+	_ driver.Saver           = StoneOS{}
+	_ driver.ConfigReader    = StoneOS{}
+	_ driver.LoginInspector  = StoneOS{}
+	_ driver.PromptInspector = StoneOS{}
 )
 
-// role is the HA marker: M(aster), B(ackup), F(ault).
-const role = `(?:\((?P<role>[MBF])\))?`
+const (
+	// M, B and F identify master, backup and fault. Capture other literal
+	// markers too so that unknown roles cannot be treated as standalone.
+	roleMarker = `\((?P<role>[^()\r\n]*)\)`
+	role       = `(?:` + roleMarker + `)?`
+	config     = `\(config\)#`
+	configSub  = `\(config-[^()\r\n]+\)#`
+	configMode = `(?:` + config + `|` + configSub + `)`
+)
 
 // Grammar is the StoneOS dialect.
 func Grammar() terminal.Grammar {
 	g := family.Grammar([]terminal.Prompt{
-		{Mode: terminal.ModeConfigSub, Expr: terminal.Host + role + `\(config-[^)\r\n]+\)#`},
-		{Mode: terminal.ModeConfig, Expr: terminal.Host + role + `\(config\)#`},
+		{Mode: terminal.ModeConfigSub, Expr: terminal.Host + role + configSub},
+		{Mode: terminal.ModeConfig, Expr: terminal.Host + role + config},
 		{Mode: terminal.ModePrivileged, Expr: terminal.Host + role + `#`},
 		{Mode: terminal.ModeUser, Expr: terminal.Host + role + `[>$]`},
 	}, append(family.CaretErrors(),
@@ -48,11 +60,13 @@ func Grammar() terminal.Grammar {
 // New returns the StoneOS platform.
 func New() StoneOS {
 	return StoneOS{
-		Base:        driver.NewBase("hillstone", Grammar()),
-		ConfigRead:  family.Read("show configuration running").Ending(family.TrailerStoneOS),
-		Verbs:       driver.Verbs{"show", "ping", "traceroute"},
-		Matcher:     driver.Matcher{Vendor: regexp.MustCompile(`\bhillstone\b`)},
-		Fingerprint: driver.Fingerprint{Probe: "show version", Output: regexp.MustCompile(`Hillstone Networks|\bStoneOS\b`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("hillstone", Grammar()),
+			driver.Matcher{Vendor: regexp.MustCompile(`\bhillstone\b`)},
+			family.Reads{Verbs: driver.Verbs{"show", "ping", "traceroute"}},
+		),
+		configRead: family.Read("show configuration running", family.TrailerStoneOS),
+		detection:  family.Detect("show version", regexp.MustCompile(`Hillstone Networks|\bStoneOS\b`)),
 	}
 }
 
@@ -69,15 +83,33 @@ func (StoneOS) SaveProcedure() terminal.Procedure {
 	}
 }
 
-var roleRe = regexp.MustCompile(`\(([MBF])\)(?:\([^)]*\))?[#>$]\s*$`)
+// A bare configuration suffix takes precedence over the generic marker at
+// the same position. With two suffixes the earlier HA marker wins.
+var roleRe = regexp.MustCompile(`(?:(` + configMode + `)|` + roleMarker + `(?:` + configMode + `|[#>$]))[ \t]*$`)
 
-// AfterLogin reads the HA role from the prompt; a backup or faulty member
-// must not be changed.
-func (StoneOS) AfterLogin(_, prompt string) (driver.LoginState, error) {
-	st := driver.LoginState{Writable: true}
-	if m := roleRe.FindStringSubmatch(prompt); m != nil {
-		st.Role = map[string]string{"M": "master", "B": "backup", "F": "fault"}[m[1]]
-		st.Writable = m[1] == "M"
+// AfterLogin treats an unmarked initial prompt as a standalone firewall.
+func (p StoneOS) AfterLogin(_, prompt string) (driver.LoginState, error) {
+	if state, ok := p.InspectPrompt(prompt); ok {
+		return state, nil
 	}
-	return st, nil
+	return driver.LoginState{Writable: true}, nil
+}
+
+// InspectPrompt distinguishes an HA marker from a configuration mode suffix.
+// An unfamiliar marker blocks writes, even before entering a configuration mode.
+func (StoneOS) InspectPrompt(prompt string) (driver.LoginState, bool) {
+	m := roleRe.FindStringSubmatch(prompt)
+	if m == nil || m[1] != "" {
+		return driver.LoginState{}, false
+	}
+	switch m[2] {
+	case "M":
+		return driver.LoginState{Role: "master", Writable: true}, true
+	case "B":
+		return driver.LoginState{Role: "backup"}, true
+	case "F":
+		return driver.LoginState{Role: "fault"}, true
+	default:
+		return driver.LoginState{Role: "unknown"}, true
+	}
 }

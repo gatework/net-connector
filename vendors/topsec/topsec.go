@@ -9,12 +9,15 @@ import (
 	"github.com/gatework/net-connector/vendors/internal/family"
 )
 
+type (
+	platform   = family.Platform
+	configRead = family.ConfigRead
+)
+
 // TOS is a Topsec firewall.
 type TOS struct {
-	driver.Base
-	family.ConfigRead
-	driver.Verbs
-	driver.Matcher
+	platform
+	configRead
 }
 
 var _ driver.ConfigReader = TOS{}
@@ -35,9 +38,11 @@ func Grammar() terminal.Grammar {
 // New returns the Topsec platform.
 func New() TOS {
 	return TOS{
-		Base:       driver.NewBase("topsec", Grammar()),
-		ConfigRead: family.Read("show-running nostop"),
-		Verbs:      driver.Verbs{"show", "show-running"},
-		Matcher:    driver.Matcher{Vendor: regexp.MustCompile(`\btopsec\b`)},
+		platform: family.NewPlatform(
+			driver.MustNewBase("topsec", Grammar()),
+			driver.Matcher{Vendor: regexp.MustCompile(`\btopsec\b`)},
+			family.Reads{Verbs: driver.Verbs{"show", "show-running"}},
+		),
+		configRead: family.Read("show-running nostop", ""),
 	}
 }

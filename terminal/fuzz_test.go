@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // FuzzResponse feeds arbitrary device bytes through decoding, rendering and
@@ -23,6 +25,17 @@ func FuzzResponse(f *testing.F) {
 	s := &Session{c: c}
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		r := s.response(Command{Text: "show version"}, string(raw), "sw1#")
+		// Differential check against the simple full-copy renderer, including
+		// ANSI escapes, CRLF normalization and empty trailing lines.
+		text, _ := decode(string(raw))
+		text = ansi.Strip(strings.ReplaceAll(text, "\x00", ""))
+		lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+		for i, line := range lines {
+			lines[i] = cook(line)
+		}
+		if want := strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\nsw1#"; r.Raw != want {
+			t.Fatalf("rendered %q, want %q", r.Raw, want)
+		}
 		for _, l := range append(r.Body, r.Raw) {
 			if !utf8.ValidString(l) {
 				t.Fatalf("invalid UTF-8: %q", l)

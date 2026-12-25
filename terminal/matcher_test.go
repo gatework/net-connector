@@ -56,6 +56,28 @@ func TestRunMatchesAcrossLongLinesAndReadBoundaries(t *testing.T) {
 	}
 }
 
+func TestGrammarValidatesAutomaticActions(t *testing.T) {
+	t.Parallel()
+	for name, edit := range map[string]func(*terminal.Grammar){
+		"preparation": func(g *terminal.Grammar) { g.Preparation = []string{"valid", "two\nlines"} },
+		"logout":      func(g *terminal.Grammar) { g.Logout = "two\nlines" },
+		"enter":       func(g *terminal.Grammar) { g.Config.Enter = "two\nlines" },
+		"leave":       func(g *terminal.Grammar) { g.Config.Leave = "two\nlines" },
+		"pager":       func(g *terminal.Grammar) { g.Pager[0].Risk = terminal.RiskDisruptive },
+		"banner":      func(g *terminal.Grammar) { g.Login.Banner[0].Risk = terminal.RiskDisruptive },
+		"expired":     func(g *terminal.Grammar) { g.Login.Expired[0].Risk = terminal.RiskDisruptive },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := grammar()
+			edit(&g)
+			if err := g.Validate(); err == nil {
+				t.Fatal("accepted invalid automatic action")
+			}
+		})
+	}
+}
+
 func TestGrammarRejectsEmptyStreamMatches(t *testing.T) {
 	t.Parallel()
 	prompts := []terminal.Prompt{{Mode: terminal.ModeUser, Expr: terminal.Host + ">"}}
@@ -67,5 +89,26 @@ func TestGrammarRejectsEmptyStreamMatches(t *testing.T) {
 		if err := g.Validate(); err == nil {
 			t.Error("accepted a stream pattern that can match empty input")
 		}
+	}
+}
+
+func TestRuleAlternativesMatchOnlyAtEnd(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t, steps(
+		connectortest.Reply("show log\n", "show log\r\nproceed or cancel was logged\r\nsw1#"),
+		connectortest.Reply("query\n", "query\r\nproceed  "),
+		connectortest.Reply("N\n", "\r\ndone\r\nsw1#"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rules := []terminal.Rule{{Name: "decline", Pattern: "(?im)proceed|continue", Reply: terminal.Answer("N")}}
+	r, err := s.Run(t.Context(), terminal.Command{Text: "show log", Rules: rules})
+	if err != nil || len(r.Answered) != 0 || r.Text() != "proceed or cancel was logged" {
+		t.Fatalf("ordinary output: answers = %v, body = %q, error = %v", r.Answered, r.Text(), err)
+	}
+	r, err = s.Run(t.Context(), terminal.Command{Text: "query", Rules: rules})
+	if err != nil || !slices.Equal(r.Answered, []string{"decline"}) {
+		t.Fatalf("pending question: answers = %v, error = %v", r.Answered, err)
 	}
 }

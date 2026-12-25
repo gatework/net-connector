@@ -1,0 +1,356 @@
+package terminal
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/gatework/expect"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/secret"
+)
+
+// stopError ends an Expect loop from a handler; err says why.
+type stopError struct{ err error }
+
+func (e *stopError) Error() string { return e.err.Error() }
+func (e *stopError) Unwrap() error { return e.err }
+
+func stop(code failure.Code, reason Reason) (expect.Action, error) {
+	return expect.Return, &stopError{failure.New(code, "terminal").Because(string(reason))}
+}
+
+// within counts an answer of rl and reports whether its limit allows it.
+func within(rl Rule, answered map[string]int) bool {
+	if rl.Limit < 0 {
+		return true // Only a pager can be unlimited.
+	}
+	answered[rl.Name]++
+	return answered[rl.Name] <= max(1, rl.Limit)
+}
+
+func (c Credentials) value(which Secret) string {
+	switch which {
+	case SecretUsername:
+		return c.Username
+	case SecretPassword:
+		return c.Password.Reveal()
+	case SecretEnable:
+		return c.Enable.Reveal()
+	case NoSecret:
+		return ""
+	}
+	return ""
+}
+
+func (s *Session) reply(ctx context.Context, text string, raw bool) error {
+	if raw {
+		_, err := s.x.Send(ctx, text)
+		return err
+	}
+	_, err := s.x.SendLine(ctx, text)
+	return err
+}
+
+// run shares one deadline across mode transitions, writes and replies.
+// Commands, procedure steps and script steps arrive with compiled rules.
+func (s *Session) run(ctx context.Context, cmd Command, until ...expect.Case) (Response, error) {
+	timeout := cmd.Timeout
+	if timeout <= 0 {
+		timeout = s.o.Timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if cmd.Mode != ModeAny {
+		if err := s.enter(ctx, cmd.Mode); err != nil {
+			return Response{}, err
+		}
+	}
+	return s.command(ctx, cmd, until)
+}
+
+func maskIf(cmd Command) string {
+	if cmd.Sensitive {
+		return secret.Mask
+	}
+	return cmd.Text
+}
+
+func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case) (Response, error) {
+	x := &exchange{s: s, cmd: cmd, counts: map[string]int{}}
+	cases := s.promptCases()
+	handlers := x.cases(slices.Concat(cmd.Rules, s.c.g.Rules))
+	opts := []expect.MatchOption{expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput)}
+	if len(until) > 0 {
+		// A requested dialogue stop takes precedence over automatic replies,
+		// even if the grammar's question pattern starts earlier.
+		cases = slices.Concat(until, cases)
+		opts = append(opts, expect.WithRules(handlers...))
+	} else {
+		cases = append(cases, handlers...)
+	}
+	if cmd.Idle > 0 {
+		opts = append(opts, expect.WithIdleTimeout(cmd.Idle))
+	}
+	for _, rule := range cmd.Rules {
+		if !rule.Reply.Value.Empty() {
+			if err := s.x.Redact(rule.Reply.Value.Reveal()); err != nil {
+				return Response{}, s.fail("terminal: redact", err)
+			}
+		}
+	}
+	r, pending, err := s.sendAndWait(ctx, cmd, cases, opts...)
+	if err != nil {
+		return pending, err
+	}
+	s.question = ""
+	if r.CaseIndex < len(until) {
+		s.question = Reason(r.Name)
+		s.emit(ctx, Event{Kind: Question})
+	} else {
+		r.CaseIndex -= len(until)
+		if err := s.arrive(ctx, r); err != nil {
+			return pending, pending.unanswered(s.fail("terminal: command", err))
+		}
+	}
+	// The recorder masks credentials independently. Cover command results
+	// too, including a session password echoed by a device.
+	secrets := x.sent
+	for _, rule := range cmd.Rules {
+		if !rule.Reply.Value.Empty() {
+			secrets = append(secrets, rule.Reply.Value)
+		}
+	}
+	raw := secret.NewRedactor(0, secrets...).Redact(r.Output)
+	prompt := r.Match
+	if s.question != "" {
+		prompt = ""
+	}
+	resp := s.response(cmd, raw, prompt)
+	if s.question != "" {
+		resp.Prompt = ""
+		resp.Notices = append(resp.Notices, Issue{Reason: s.question, Line: len(resp.Body)})
+	}
+	resp.WriteReceipt = pending.WriteReceipt
+	resp.Answered, resp.Duration = x.answered, pending.Duration
+	return resp, nil
+}
+
+// The terminal owns the receive lease for the operation. Keep the initial
+// write separate from writes made by response handlers during the wait.
+func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.Case, opts ...expect.MatchOption) (expect.Result, Response, error) {
+	if cmd.Sensitive {
+		if err := s.x.Redact(cmd.Text); err != nil {
+			return expect.Result{}, Response{}, s.fail("terminal: redact", err)
+		}
+	}
+	if s.c.g.EchoSync && !cmd.Sensitive {
+		opts = append(opts, expect.WithEcho())
+	} else {
+		s.discardStale(ctx)
+	}
+	start := s.o.Now()
+	r, err := s.x.Exchange(ctx, cmd.Text, cases, opts...)
+	pending := Response{Command: maskIf(cmd), Verdict: Unanswered, Duration: s.o.Now().Sub(start),
+		WriteReceipt: WriteReceipt{Started: start.UTC(), Written: r.Written, Sent: r.Sent}}
+	if err != nil {
+		if !r.Sent {
+			if _, admitted := errors.AsType[*expect.WriteError](err); !admitted {
+				if ctx.Err() != nil && s.x.Err() == nil {
+					return expect.Result{}, Response{}, classify("terminal: send", err)
+				}
+				return expect.Result{}, Response{}, s.fail("terminal: send", err)
+			}
+			return r, pending, pending.unanswered(s.fail("terminal: send", err))
+		}
+		err = pending.unanswered(s.failed(ctx, err))
+	}
+	return r, pending, err
+}
+
+func (r Response) unanswered(err error) error {
+	return &CommandError{WriteReceipt: r.WriteReceipt, Cause: err}
+}
+
+// abort cancels a pending question or output and waits briefly for the
+// prompt so the session stays usable. It reports whether the prompt came
+// back.
+func (s *Session) abort(ctx context.Context) (ok bool) {
+	s.emit(ctx, Event{Kind: Abort})
+	defer func() {
+		ev := Event{Kind: Resync}
+		if !ok {
+			ev.Failure = failure.CodeClosed
+		}
+		s.emit(ctx, ev)
+	}()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	key := s.c.g.Abort
+	if key == "" {
+		key = "\x03"
+	}
+	if _, err := s.x.Send(ctx, key); err != nil {
+		return false
+	}
+	r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(expect.NoTimeout))
+	return err == nil && s.arrive(ctx, r) == nil
+}
+
+// resync aborts and keeps err; a failed abort breaks the session.
+func (s *Session) resync(ctx context.Context, err error) error {
+	s.question = ""
+	if !s.abort(ctx) {
+		s.broken.Store(true)
+		_ = s.Close()
+	}
+	return err
+}
+
+// anything matches all pending input.
+var anything = expect.MustCompile(`(?s).+`)
+
+// discardStale drops input that arrived after the last prompt and before
+// the next command: late output, asynchronous messages or a prompt left
+// behind. Matched against the next command, it would answer it and put
+// every later response one command behind.
+func (s *Session) discardStale(ctx context.Context) {
+	r, err := s.x.Poll(ctx, []expect.Case{{Name: "stale", Pattern: anything}})
+	if err == nil && r.Match != "" {
+		s.o.Logger.DebugContext(ctx, "terminal: discarded stale input", "bytes", len(r.Match))
+	}
+}
+
+// fail classifies an expect error and breaks the session: after it the
+// conversation state is unknown.
+func (s *Session) fail(op string, err error) error {
+	s.question = ""
+	s.broken.Store(true)
+	_ = s.Close()
+	return classify(op, err)
+}
+
+// classify maps an expect error to a failure code.
+func classify(op string, err error) error {
+	if _, ok := errors.AsType[*failure.Error](err); ok {
+		return err
+	}
+	var code failure.Code
+	switch {
+	case errors.Is(err, context.Canceled):
+		code = failure.CodeCancelled
+	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded), errors.Is(err, expect.ErrTimeout), errors.Is(err, expect.ErrIdleTimeout):
+		code = failure.CodeTimeout
+	case errors.Is(err, expect.ErrBufferLimit), errors.Is(err, expect.ErrOutputLimit):
+		code = failure.CodeLimit
+	case errors.Is(err, expect.ErrClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrClosedPipe):
+		code = failure.CodeClosed
+	default:
+		if _, ok := errors.AsType[*expect.WriteError](err); ok {
+			code = failure.CodeClosed
+		} else {
+			code = failure.CodeInternal
+		}
+	}
+	return failure.Wrap(code, op, err)
+}
+
+// failed classifies a failed command and resynchronizes the session when
+// the device may still be waiting on a question or streaming output.
+func (s *Session) failed(ctx context.Context, err error) error {
+	if errors.Is(err, expect.ErrIdleTimeout) {
+		return s.resync(ctx, failure.Wrap(failure.CodeInteraction, "terminal: command", err).Because(string(ReasonStalled)))
+	}
+	if errors.Is(err, expect.ErrOutputLimit) {
+		return s.resync(ctx, failure.Wrap(failure.CodeLimit, "terminal: response", err))
+	}
+	if code := failure.Primary(err); code == failure.CodeInteraction || code == failure.CodeLimit {
+		return s.resync(ctx, classify("terminal: command", err))
+	}
+	return s.fail("terminal: command", err)
+}
+
+// exchange tracks the questions answered during one command.
+type exchange struct {
+	s        *Session
+	cmd      Command
+	answered []string
+	counts   map[string]int
+	sent     []secret.Secret
+}
+
+// pager answers a pager prompt.
+func (x *exchange) pager(rl Rule) expect.Handler {
+	return func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
+		if !within(rl, x.counts) {
+			return stop(failure.CodeInteraction, ReasonUnanswered)
+		}
+		x.s.emit(ctx, Event{Kind: Page})
+		return expect.Continue, x.s.reply(ctx, rl.Reply.Text, rl.Reply.Raw)
+	}
+}
+
+// Alternative prompts may have different rule names for the same credential.
+func (x *exchange) answer(r Reply) (text string, ok bool) {
+	v := r.Value
+	if r.Secret != NoSecret {
+		v = secret.New(x.s.creds.value(r.Secret))
+	} else if v.Empty() {
+		return r.Text, true
+	}
+	if v.Empty() || slices.Contains(x.sent, v) || validateText("credential", v.Reveal()) != nil {
+		return "", false
+	}
+	x.sent = append(x.sent, v)
+	return v.Reveal(), true
+}
+
+// rule answers a known question within its risk and limit.
+func (x *exchange) rule(rl Rule) expect.Handler {
+	return func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
+		x.s.emit(ctx, Event{Kind: Question, Risk: rl.Risk})
+		if rl.Risk > x.cmd.Allow {
+			return stop(failure.CodeInteraction, ReasonDisruptive)
+		}
+		if !within(rl, x.counts) {
+			return stop(failure.CodeInteraction, ReasonUnanswered)
+		}
+		text, ok := x.answer(rl.Reply)
+		if !ok {
+			return stop(failure.CodeInteraction, ReasonUnanswered)
+		}
+		if err := x.s.reply(ctx, text, rl.Reply.Raw); err != nil {
+			return expect.Continue, err
+		}
+		x.answered = append(x.answered, rl.Name)
+		sensitive := rl.Reply.Secret != NoSecret || !rl.Reply.Value.Empty()
+		x.s.emit(ctx, Event{Kind: ReplySent, Risk: rl.Risk, Sensitive: sensitive, Sent: true})
+		return expect.Continue, nil
+	}
+}
+
+// cases are, after the prompts: pagers, known questions, unknown
+// questions (abort) and end of stream.
+func (x *exchange) cases(rules []Rule) []expect.Case {
+	var cases []expect.Case
+	for _, rl := range x.s.c.g.Pager {
+		cases = append(cases, expect.Case{Pattern: rl.matcher, Omit: true, Limit: expect.Unlimited, Handler: x.pager(rl)})
+	}
+	for _, rl := range rules {
+		cases = append(cases, expect.Case{Pattern: rl.matcher, Limit: expect.Unlimited, Handler: x.rule(rl)})
+	}
+	for _, re := range x.s.c.questions {
+		cases = append(cases, expect.Case{Pattern: re, Handler: func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
+			x.s.emit(ctx, Event{Kind: Question, Failure: failure.CodeInteraction})
+			return stop(failure.CodeInteraction, ReasonUnanswered)
+		}})
+	}
+	return append(cases, expect.Case{Pattern: expect.EOF(), Handler: peerEOF})
+}
+
+func peerEOF(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+	return expect.Return, io.EOF
+}

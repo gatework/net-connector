@@ -3,7 +3,6 @@ package terminal
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -46,11 +45,32 @@ type Edge struct {
 // edge is a compiled Edge.
 type edge struct {
 	Edge
-	pass   []*regexp.Regexp
+	pass   []expect.Pattern
 	failed []Signature
 	// loose edges come from the Privilege and Config fields: they only
 	// promise to enter or leave configuration, not an exact mode.
 	loose bool
+}
+
+func compileEdge(e Edge) (edge, error) {
+	if e.Secret > SecretEnable {
+		return edge{}, fmt.Errorf("terminal: edge %s→%s: unknown credential", e.From, e.To)
+	}
+	if e.Secret == NoSecret {
+		e.Secret = SecretEnable
+	}
+	if err := validateLine(e.Send); err != nil {
+		return edge{}, fmt.Errorf("terminal: edge %s→%s: %w", e.From, e.To, err)
+	}
+	pass, err := compileStreamPatterns(e.Password)
+	if err != nil {
+		return edge{}, err
+	}
+	failed, err := compileSigs(e.Failed)
+	if err != nil {
+		return edge{}, err
+	}
+	return edge{Edge: e, pass: pass, failed: failed}, nil
 }
 
 // modeOperational is the internal target "any non-configuring mode".
@@ -141,23 +161,27 @@ func compileGraph(g Grammar) (*graph, error) {
 		}
 		gr.specs[sp.Mode] = sp
 	}
+	var enable edge
+	if p := g.Privilege; p != nil {
+		var err error
+		enable, err = compileEdge(Edge{
+			From: p.From, To: ModePrivileged, Send: p.Command,
+			Secret: SecretEnable, Password: p.Password, Failed: p.Failed,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(g.Edges) == 0 {
-		gr.derive(g)
+		gr.derive(g, enable)
 		return gr, nil
 	}
 	for _, e := range g.Edges {
 		if !has(e.From) || e.To != "" && !has(e.To) || e.From == e.To {
 			return nil, fmt.Errorf("terminal: edge %s→%s needs two distinct modes with prompts", e.From, e.To)
 		}
-		if strings.TrimSpace(e.Send) == "" {
-			return nil, fmt.Errorf("terminal: edge %s→%s has no command", e.From, e.To)
-		}
-		ce := edge{Edge: e}
-		var err error
-		if ce.pass, err = compileAll(e.Password, tail); err != nil {
-			return nil, err
-		}
-		if ce.failed, err = compileSigs(e.Failed); err != nil {
+		ce, err := compileEdge(e)
+		if err != nil {
 			return nil, err
 		}
 		gr.edges = append(gr.edges, ce)
@@ -173,13 +197,11 @@ func compileGraph(g Grammar) (*graph, error) {
 // escalation from Privilege.From to privileged, Config.Enter from every
 // operational mode that needs no escalation, Config.Leave from every
 // configuring mode.
-func (gr *graph) derive(g Grammar) {
+func (gr *graph) derive(g Grammar, enable edge) {
 	gr.derived = true
 	p := g.Privilege
 	if p != nil {
-		pass, _ := compileAll(p.Password, tail) // validated by compile
-		failed, _ := compileSigs(p.Failed)
-		gr.edges = append(gr.edges, edge{Edge: Edge{From: p.From, To: ModePrivileged, Send: p.Command, Secret: SecretEnable}, pass: pass, failed: failed})
+		gr.edges = append(gr.edges, enable)
 		gr.dflt = ModePrivileged
 	}
 	for _, m := range gr.modes {
@@ -225,19 +247,21 @@ func (s *Session) enter(ctx context.Context, m Mode) error {
 }
 
 // cross takes one edge.
-func (s *Session) cross(ctx context.Context, e edge) error {
+func (s *Session) cross(ctx context.Context, e edge) (err error) {
+	if s.o.Observe != nil {
+		ev := Event{Kind: ModeStart, From: s.mode, To: e.To}
+		s.emit(ctx, ev)
+		defer func() {
+			ev.Kind, ev.Failure = ModeDone, failure.Primary(err)
+			s.emit(ctx, ev)
+		}()
+	}
 	if len(e.pass) > 0 {
-		return s.authorize(ctx, e)
-	}
-	r, err := s.run(ctx, Command{Text: e.Send})
-	if err != nil {
+		if err := s.authorize(ctx, e); err != nil {
+			return err
+		}
+	} else if err := s.move(ctx, e); err != nil {
 		return err
-	}
-	if !r.OK() {
-		return failure.New(failure.CodeRejected, "terminal: mode").Because(string(r.Reason()))
-	}
-	if sg, ok := matchAny(r.Text(), e.failed); ok {
-		return failure.New(failure.CodeRejected, "terminal: mode").Because(string(sg.Reason))
 	}
 	gr := s.c.graph
 	switch {
@@ -251,42 +275,58 @@ func (s *Session) cross(ctx context.Context, e edge) error {
 	return nil
 }
 
+func (s *Session) move(ctx context.Context, e edge) error {
+	ctx, cancel := context.WithTimeout(ctx, s.o.Timeout)
+	defer cancel()
+	r, err := s.exchange(ctx, Command{Text: e.Send}, nil)
+	if err != nil {
+		return err
+	}
+	if !r.OK() {
+		return failure.New(failure.CodeRejected, "terminal: mode").Because(string(r.Reason()))
+	}
+	for _, line := range r.Body {
+		if sg, ok := match(e.failed, line); ok {
+			return failure.New(failure.CodeRejected, "terminal: mode").Because(string(sg.Reason))
+		}
+	}
+	return nil
+}
+
 // authorize takes an edge that may ask for a password, sending the
 // credential at most once.
 func (s *Session) authorize(ctx context.Context, e edge) error {
-	secret := s.creds.Enable
-	switch e.Secret {
-	case SecretPassword:
-		secret = s.creds.Password
-	case SecretUsername, SecretEnable, NoSecret:
+	// An explicit disable followed by a new enable starts a separate
+	// privilege challenge. Selecting login credentials never renews them.
+	var privilegeSent bool
+	sent := &privilegeSent
+	if e.Secret == SecretPassword || e.Secret == SecretUsername {
+		sent = &s.offered[e.Secret]
 	}
-	sent := false
 	cases := s.promptCases()
 	for _, re := range e.pass {
 		// The password prompt is not output that can report a failure.
-		cases = append(cases, expect.Case{Pattern: pattern(re), Omit: true, Handler: func(ctx context.Context, x *expect.Session, _ expect.Result) (expect.Action, error) {
-			if sent || secret.Empty() {
+		cases = append(cases, expect.Case{Pattern: re, Omit: true, Handler: func(ctx context.Context, x *expect.Session, _ expect.Result) (expect.Action, error) {
+			s.emit(ctx, Event{Kind: EnablePrompt, Sensitive: true})
+			value := s.creds.value(e.Secret)
+			if *sent || value == "" {
 				return stop(failure.CodeAuth, ReasonEnableFailed)
 			}
-			sent = true
-			_, err := x.SendLine(ctx, secret.Reveal())
-			return expect.Continue, err
+			*sent = true
+			return sendCredential(ctx, x, value)
 		}})
 	}
-	if s.o.Guard != nil {
-		if err := s.o.Guard(ctx, Command{Text: e.Send, Mode: e.From}); err != nil {
-			return err
-		}
-	}
+	ctx, cancel := context.WithTimeout(ctx, s.o.Timeout)
+	defer cancel()
 	if _, err := s.x.SendLine(ctx, e.Send); err != nil {
 		return s.fail("terminal: enable", err)
 	}
-	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(s.o.Timeout), expect.WithOutput())
+	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(expect.NoTimeout), expect.WithOutput(), expect.WithOutputLimit(s.o.MaxOutput))
 	if err != nil {
 		return s.fail("terminal: enable", err)
 	}
-	if err := s.arrive(r); err != nil {
-		return err
+	if err := s.arrive(ctx, r); err != nil {
+		return s.fail("terminal: enable", err)
 	}
 	for _, line := range render(r.Output) {
 		if _, ok := match(e.failed, line); ok {

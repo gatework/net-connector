@@ -105,14 +105,76 @@ func TestGraphRefusals(t *testing.T) {
 	}
 }
 
+func TestGraphUsesSelectedCredential(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		secret terminal.Secret
+		want   string
+	}{
+		{name: "username", secret: terminal.SecretUsername, want: "admin"},
+		{name: "login password", secret: terminal.SecretPassword, want: "s3cret"},
+		{name: "enable password", secret: terminal.SecretEnable, want: "en4ble"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := tclGrammar()
+			g.Preparation = nil
+			g.Edges[0].Secret = tc.secret
+			s := graphSession(t, g, connectortest.Send("sw1>"),
+				connectortest.Reply("enable\n", "Password: "),
+				connectortest.Reply(tc.want+"\n", "\r\nsw1#"))
+			if err := s.Login(t.Context()); err != nil || s.Mode() != terminal.ModePrivileged {
+				t.Fatalf("login = %v, mode = %v", err, s.Mode())
+			}
+		})
+	}
+}
+
+func TestGraphChecksPasswordEdgeDestination(t *testing.T) {
+	t.Parallel()
+	s := graphSession(t, tclGrammar(),
+		connectortest.Send("sw1>"),
+		connectortest.Reply("enable\n", "enable\r\nPassword: "),
+		connectortest.Reply("en4ble\n", "\r\nsw1(config)#"),
+	)
+	err := s.Login(t.Context())
+	if code(err) != failure.CodeProtocol || failure.Reason(err) != "unexpected_mode" {
+		t.Fatalf("wrong landing after enable: %v", err)
+	}
+	if s.Mode() != terminal.ModeConfig {
+		t.Fatalf("mode = %v, want config", s.Mode())
+	}
+}
+
+func TestGraphChecksFailureOnEveryLine(t *testing.T) {
+	t.Parallel()
+	g := tclGrammar()
+	g.Edges[2].Failed = []terminal.Signature{terminal.Sig("busy", "^Session unavailable")}
+	s := graphSession(t, g, graphSteps(
+		connectortest.Reply("configure terminal\n", "configure terminal\r\nnotice\r\nSession unavailable\r\nsw1#"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Enter(t.Context(), terminal.ModeConfig)
+	if code(err) != failure.CodeRejected || failure.Reason(err) != "busy" {
+		t.Fatalf("mode transition: %v", err)
+	}
+}
+
 func TestGraphValidation(t *testing.T) {
 	t.Parallel()
 	for name, edit := range map[string]func(*terminal.Grammar){
+		"unknown credential": func(g *terminal.Grammar) { g.Edges[0].Secret = terminal.Secret(255) },
 		"edge to a mode without prompt": func(g *terminal.Grammar) {
 			g.Edges = append(g.Edges, terminal.Edge{From: terminal.ModePrivileged, To: "shell", Send: "start shell"})
 		},
 		"edge without command": func(g *terminal.Grammar) {
 			g.Edges = append(g.Edges, terminal.Edge{From: terminal.ModeUser, To: modeTcl})
+		},
+		"password pattern matches empty input": func(g *terminal.Grammar) {
+			g.Edges[0].Password = []string{"x*"}
 		},
 		"default without prompt": func(g *terminal.Grammar) { g.Default = "shell" },
 		"spec without prompt":    func(g *terminal.Grammar) { g.Modes = append(g.Modes, terminal.ModeSpec{Mode: "shell"}) },
@@ -122,5 +184,33 @@ func TestGraphValidation(t *testing.T) {
 		if err := g.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestGraphPasswordSharesAuthenticationBudget(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"ssh", "cli"} {
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			g := tclGrammar()
+			g.Preparation = nil
+			g.Edges[0].Secret = terminal.SecretPassword
+			c := creds()
+			c.PasswordUsed = source == "ssh"
+			dialog := []connectortest.Step{connectortest.Send("sw1>")}
+			if !c.PasswordUsed {
+				dialog = []connectortest.Step{connectortest.Send("Password: "), connectortest.Reply("s3cret\n", "\r\nsw1>")}
+			}
+			dialog = append(dialog, connectortest.Reply("enable\n", "Password: "))
+			stream, _ := connectortest.Start(t, dialog...)
+			s, err := terminal.New(stream, g, c, terminal.Options{Timeout: time.Second, PromptSettle: -1, Recorder: record.Disabled()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Login(t.Context()); code(err) != failure.CodeAuth || s.Healthy() {
+				t.Fatalf("second password challenge: %v healthy=%v", err, s.Healthy())
+			}
+		})
 	}
 }

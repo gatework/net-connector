@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -21,16 +22,12 @@ const (
 	OpConfirm          OpKind = "confirm"
 )
 
-// Candidate is an open private candidate configuration, in the manner of
-// NAPALM's load_merge_candidate/commit_config/discard_config: load lines,
-// then commit or discard. It ends with Commit, Discard or Close; closing an
-// uncommitted candidate discards it. It belongs to its Session and is not
-// safe for concurrent use.
+// Candidate owns the session's private configuration until it is committed,
+// discarded or closed. While it is open, ordinary session operations fail
+// with CodeBusy. Closing the session itself discards the candidate.
 type Candidate struct {
-	s      *Session
-	drv    driver.Candidate
-	loaded int
-	done   bool
+	s   *Session
+	drv driver.Candidate
 }
 
 // Commit is a committed candidate.
@@ -46,60 +43,87 @@ func (c Commit) Pending() bool { return !c.Deadline.IsZero() }
 
 // Candidate opens a private candidate. HA standbys and identity
 // mismatches refuse.
-func (s *Session) Candidate(ctx context.Context) (*Candidate, error) {
-	if err := s.acquireOperation(); err != nil {
+func (s *Session) Candidate(ctx context.Context) (result *Candidate, err error) {
+	ctx, done, err := s.acquire(ctx, OpCandidateOpen, false)
+	if err != nil {
 		return nil, err
 	}
-	defer s.operation.Unlock()
+	defer func() { done(err) }()
 
 	cd, ok := driver.As[driver.Candidate](s.drv)
 	if !ok {
 		return nil, failure.New(failure.CodeUnsupported, "connector: candidate")
 	}
+	c := &Candidate{s: s, drv: cd}
 	p := cd.OpenCandidate()
-	_, err := s.opReceipt(ctx, OpCandidateOpen, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
-		return s.t.Execute(ctx, p)
+	_, err = s.opReceipt(ctx, OpCandidateOpen, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+		if s.t.Configuring() {
+			return terminal.Receipt{}, failure.New(failure.CodeBusy, "connector: candidate").Because("already_configuring")
+		}
+		rec, err := s.t.Execute(ctx, p)
+		if err != nil {
+			return c.finish(rec, s.leave(ctx, err))
+		}
+		if !s.t.Configuring() {
+			return rec, candidateModeError()
+		}
+		s.candidate = c
+		return rec, nil
 	})
 	if err != nil {
-		return nil, s.leave(ctx, err)
-	}
-	return &Candidate{s: s, drv: cd}, nil
-}
-
-// Load merges lines into the candidate. A rejected line stops the load and
-// is returned as a CodeRejected error with the results so far; the
-// candidate stays open for Discard.
-func (c *Candidate) Load(ctx context.Context, lines ...change.Command) ([]LineResult, error) {
-	if err := c.s.acquireOperation(); err != nil {
 		return nil, err
 	}
-	defer c.s.operation.Unlock()
+	return c, nil
+}
+
+// Load validates all commands before merging lines into the candidate.
+// A device rejection stops the load and returns CodeRejected with the
+// results so far. The candidate stays open for Discard.
+func (c *Candidate) Load(ctx context.Context, lines ...change.Command) (result []LineResult, err error) {
+	if c.s.instrumented() {
+		lines = slices.Clone(lines)
+	}
+	ctx, done, err := c.s.acquire(ctx, OpCandidateLoad, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { done(err) }()
 
 	if err := c.open("connector: candidate load"); err != nil {
 		return nil, err
 	}
 	texts := make([]string, len(lines))
-	display := make([]string, len(lines))
 	for i, l := range lines {
-		texts[i], display[i] = l.Text, l.Display()
+		texts[i] = l.Text
 	}
-	cmds := c.drv.LoadCandidate(texts)
+	cmds := slices.Clone(c.drv.LoadCandidate(texts))
 	if len(cmds) != len(lines) {
 		return nil, failure.New(failure.CodeProtocol, "connector: candidate load")
 	}
+	display := make([]string, len(lines))
+	for i, line := range lines {
+		line.Sensitive = line.Sensitive || cmds[i].Sensitive
+		cmds[i].Sensitive = line.Sensitive
+		display[i] = line.Display()
+	}
 	var out []LineResult
-	err := c.s.op(ctx, OpCandidateLoad, display, true, func(ctx context.Context) error {
+	err = c.s.op(ctx, OpCandidateLoad, cmds, true, func(ctx context.Context) error {
 		for i, cmd := range cmds {
-			cmd.Sensitive = lines[i].Sensitive
 			r, err := c.s.t.Run(ctx, cmd)
 			out = appendLine(out, i, display[i], r, err)
+			if !c.s.t.Configuring() {
+				c.s.candidate = nil
+				return errors.Join(err, candidateModeError())
+			}
 			if err != nil {
+				if !c.s.t.Healthy() {
+					c.s.candidate = nil
+				}
 				return err
 			}
 			if !r.OK() {
 				return rejectedBecause(r.Reason())
 			}
-			c.loaded++
 		}
 		return nil
 	})
@@ -111,11 +135,12 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) ([]LineRe
 // confirms; verify the device (for example over a new session) first.
 // If cleanup fails after the commit was acknowledged, the result retains
 // the device evidence and any rollback deadline.
-func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (Commit, error) {
-	if err := c.s.acquireOperation(); err != nil {
+func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (result Commit, err error) {
+	ctx, done, err := c.s.acquire(ctx, OpCandidateCommit, true)
+	if err != nil {
 		return Commit{}, err
 	}
-	defer c.s.operation.Unlock()
+	defer func() { done(err) }()
 
 	if err := c.open("connector: candidate commit"); err != nil {
 		return Commit{}, err
@@ -127,51 +152,78 @@ func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (Commit,
 	if err != nil {
 		return Commit{}, failure.Wrap(failure.CodeInvalid, "connector: candidate commit", err)
 	}
-	c.done = true
-	rec, err := c.s.opReceipt(ctx, OpCandidateCommit, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
-		return c.s.executeCommit(ctx, p, o)
+	rec, err := c.s.opReceipt(ctx, OpCandidateCommit, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+		rec, err := c.s.executeCommit(ctx, p, o)
+		if err == nil || len(rec.Responses) > 0 {
+			err = c.s.leave(ctx, err)
+		}
+		return c.finish(rec, err)
 	})
-	out := Commit{Receipt: rec, Deadline: rec.Deadline}
-	if err != nil {
-		return out, c.s.leave(ctx, err)
-	}
-	return out, nil
+	return Commit{Receipt: rec, Deadline: rec.Deadline}, err
 }
 
 // Discard drops the candidate and ends it.
-func (c *Candidate) Discard(ctx context.Context) error {
-	if err := c.s.acquireOperation(); err != nil {
+func (c *Candidate) Discard(ctx context.Context) (err error) {
+	ctx, done, err := c.s.acquire(ctx, OpCandidateDiscard, true)
+	if err != nil {
+		// Closing the session already discards its private candidate.
+		if failure.Primary(err) == failure.CodeClosed {
+			return nil
+		}
 		return err
 	}
-	defer c.s.operation.Unlock()
+	defer func() { done(err) }()
 
-	if c.done {
+	if c.s.candidate != c {
 		return nil
 	}
-	c.done = true
 	p := c.drv.DiscardCandidate()
-	_, err := c.s.opReceipt(ctx, OpCandidateDiscard, texts(p.Steps...), false, func(ctx context.Context) (terminal.Receipt, error) {
-		return c.s.t.Execute(ctx, p)
+	_, err = c.s.opReceipt(ctx, OpCandidateDiscard, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+		return c.finish(c.s.t.Execute(ctx, p))
 	})
-	return c.s.leave(ctx, err)
+	return err
 }
 
 // Close discards the candidate unless it was committed or discarded.
 func (c *Candidate) Close(ctx context.Context) error { return c.Discard(ctx) }
 
 func (c *Candidate) open(op string) error {
-	if c.done {
+	if c.s.candidate != c {
 		return failure.New(failure.CodeInvalid, op).Because("candidate_closed")
 	}
 	return nil
 }
 
+// finish releases ownership after a terminal procedure. If no step was
+// sent and the candidate is still usable, it remains open. When cleanup
+// cannot prove that we left, closing the stream drops the private candidate.
+func (c *Candidate) finish(rec terminal.Receipt, err error) (terminal.Receipt, error) {
+	s := c.s
+	inCandidate := s.t.Configuring() && s.t.Healthy()
+	if err != nil && len(rec.Responses) == 0 && inCandidate {
+		return rec, err
+	}
+	s.candidate = nil
+	if inCandidate {
+		if err == nil {
+			err = candidateModeError()
+		}
+		err = errors.Join(err, closeError(s.t.Close()))
+	}
+	return rec, err
+}
+
+func candidateModeError() error {
+	return failure.New(failure.CodeProtocol, "connector: candidate").Because("candidate_mode")
+}
+
 // ConfirmCommit confirms a pending commit made with CommitOptions.Confirm.
-func (s *Session) ConfirmCommit(ctx context.Context) (terminal.Receipt, error) {
-	if err := s.acquireOperation(); err != nil {
+func (s *Session) ConfirmCommit(ctx context.Context) (result terminal.Receipt, err error) {
+	ctx, done, err := s.acquire(ctx, OpConfirm, false)
+	if err != nil {
 		return terminal.Receipt{}, err
 	}
-	defer s.operation.Unlock()
+	defer func() { done(err) }()
 
 	if err := s.guardWrite("connector: confirm"); err != nil {
 		return terminal.Receipt{}, err
@@ -181,21 +233,26 @@ func (s *Session) ConfirmCommit(ctx context.Context) (terminal.Receipt, error) {
 		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: confirm")
 	}
 	p := cf.ConfirmProcedure()
-	rec, err := s.opReceipt(ctx, OpConfirm, texts(p.Steps...), true, func(ctx context.Context) (terminal.Receipt, error) {
-		return s.t.Execute(ctx, p)
+	return s.opReceipt(ctx, OpConfirm, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+		rec, err := s.t.Execute(ctx, p)
+		if err == nil || rec.Evidence == "commit_ok" {
+			s.pending.Store(nil)
+		}
+		if err != nil && len(rec.Responses) > 0 {
+			err = s.leave(ctx, err)
+		}
+		return rec, err
 	})
-	if err == nil || rec.Evidence == "commit_ok" {
-		s.pending = time.Time{}
-	}
-	if err != nil {
-		return rec, s.leave(ctx, err)
-	}
-	return rec, nil
 }
 
 // PendingCommit returns when a commit this session made rolls back unless
 // confirmed.
-func (s *Session) PendingCommit() (time.Time, bool) { return s.pending, !s.pending.IsZero() }
+func (s *Session) PendingCommit() (time.Time, bool) {
+	if deadline := s.pending.Load(); deadline != nil {
+		return *deadline, true
+	}
+	return time.Time{}, false
+}
 
 func (s *Session) checkCommitOptions(o driver.CommitOptions) error {
 	if o.Confirm < 0 {
@@ -217,17 +274,15 @@ func (s *Session) executeCommit(ctx context.Context, p terminal.Procedure, o dri
 		if parseErr != nil || minutes <= 0 || minutes > int((1<<63-1)/time.Minute) {
 			return rec, errors.Join(err, failure.New(failure.CodeUnconfirmed, "connector: commit").Because("confirm_minutes"))
 		}
-		rec.Deadline = rec.SentAt.Add(time.Duration(minutes) * time.Minute)
-		s.pending = rec.Deadline
+		deadline := rec.SentAt.Add(time.Duration(minutes) * time.Minute)
+		s.pending.Store(&deadline)
+		rec.Deadline = deadline
 	}
 	return rec, err
 }
 
-// leave returns to a non-configuration mode after a failed candidate
-// operation, so the session stays usable.
+// leave returns a synchronized session to operational mode, preserving
+// both the operation error and any cleanup failure.
 func (s *Session) leave(ctx context.Context, err error) error {
-	if s.t.Configuring() && s.t.Healthy() {
-		return errors.Join(err, s.t.Leave(ctx))
-	}
-	return err
+	return errors.Join(err, s.restore(ctx))
 }

@@ -35,6 +35,11 @@ func TestInvalid(t *testing.T) {
 		"control characters":     "name: x\nsteps: [{send: \"a\\u0003\"}]",
 		"until on last step":     "name: x\nsteps: [{send: a, until: ['\\?']}]",
 		"bad fail regexp":        "name: x\nsteps: [{send: a, fail: ['(']}]",
+		"another document":       "name: x\nsteps: [{send: a}]\n---\nname: y\nsteps: [{send: b}]",
+		"broken trailing YAML":   "name: x\nsteps: [{send: a}]\n---\n[",
+		"unbounded reply":        "name: x\nsteps: [{send: a, answers: [{name: c, match: 'x', reply: Y, limit: -1}]}]",
+		"multiline reply":        "name: x\nsteps: [{send: a, answers: [{name: c, match: 'x', reply: \"Y\\nmore\"}]}]",
+		"repeated credential":    "name: x\nsteps: [{send: a, answers: [{name: c, match: 'x', secret: password, limit: 2}]}]",
 	} {
 		if _, err := script.Parse([]byte(doc)); !errors.Is(err, script.ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
@@ -42,6 +47,19 @@ func TestInvalid(t *testing.T) {
 	}
 	if _, err := script.Parse([]byte("name: x\nsteps: [{send: reboot, allow: disruptive, answers: [{name: c, match: '\\[Y/N\\]', reply: Y, risk: disruptive}]}]")); err != nil {
 		t.Errorf("allowed disruptive answer: %v", err)
+	}
+}
+
+func TestFileScriptOwnsVars(t *testing.T) {
+	t.Parallel()
+	f := script.File{Name: "probe", Vars: map[string]string{"what": "clock"}, Steps: []script.Step{{Send: "show {{.what}}"}}}
+	sc, err := f.Script()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Vars["what"] = "other"
+	if sc.Vars["what"] != "clock" {
+		t.Fatal("parsed script still references the input variables")
 	}
 }
 

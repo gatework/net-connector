@@ -20,6 +20,17 @@ type Recording interface {
 	io.Closer
 }
 
+// RecordWith adapts an application's concrete session opener. A nil opener
+// disables recording without constructing a tap.
+func RecordWith[T Recording](open func(label string) (T, error)) Recorder {
+	if open == nil {
+		return nil
+	}
+	return func(label string) (Recording, error) {
+		return recordingResult(open(label))
+	}
+}
+
 func openRecording(open Recorder, label string) (Recording, error) {
 	var rec Recording
 	err := recordingCall(func() error {
@@ -27,6 +38,12 @@ func openRecording(open Recorder, label string) (Recording, error) {
 		rec, err = open(label)
 		return err
 	})
+	return recordingResult(rec, err)
+}
+
+// A concrete opener may return a typed nil. Keep the interface nil on
+// failure and expose only the stable code in the formatted error.
+func recordingResult(rec Recording, err error) (Recording, error) {
 	if err != nil {
 		return nil, failure.Wrap(failure.CodeInternal, "terminal: open recording", err)
 	}

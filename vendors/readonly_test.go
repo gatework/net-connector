@@ -4,9 +4,8 @@ import (
 	"testing"
 
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/describe"
-	"github.com/gatework/netops/neighbor"
 )
 
 func readPolicy(t *testing.T, key string) driver.ReadOnly {
@@ -24,8 +23,8 @@ func readPolicy(t *testing.T, key string) driver.ReadOnly {
 
 func TestProfileReads(t *testing.T) {
 	t.Parallel()
-	for _, platform := range describe.Platforms() {
-		profile, err := describe.Lookup(platform)
+	for _, platform := range profiles.DescriptionPlatforms() {
+		profile, err := profiles.Description(platform)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -36,8 +35,8 @@ func TestProfileReads(t *testing.T) {
 			}
 		}
 	}
-	for _, platform := range neighbor.Platforms() {
-		probe, ok := neighbor.Lookup(platform)
+	for _, platform := range profiles.NeighborPlatforms() {
+		probe, ok := profiles.Neighbor(platform)
 		if !ok || !readPolicy(t, platform).ReadOnly(probe.Command) {
 			t.Errorf("%s rejected neighbor probe %q", platform, probe.Command)
 		}

@@ -45,8 +45,8 @@ type Session struct {
 }
 
 var (
-	_ ops.Session      = (*Session)(nil)
-	_ ops.ConfigReader = (*Session)(nil)
+	_ ops.Session        = (*Session)(nil)
+	_ ops.ConfigCapturer = (*Session)(nil)
 )
 
 // Device returns the device.

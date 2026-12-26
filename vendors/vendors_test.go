@@ -6,10 +6,10 @@ import (
 	"testing"
 
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/facts"
 )
 
 func TestClassify(t *testing.T) {
@@ -153,14 +153,14 @@ func TestReadOnly(t *testing.T) {
 func TestFactsCommandsAreReadOnly(t *testing.T) {
 	t.Parallel()
 	r := vendors.Builtin()
-	for _, platform := range facts.Platforms() {
+	for _, platform := range profiles.FactsPlatforms() {
 		d, err := r.Lookup(platform)
 		if err != nil {
 			t.Errorf("facts probe for unknown platform %s", platform)
 			continue
 		}
 		ro, ok := driver.As[driver.ReadOnly](d)
-		p, _ := facts.Lookup(platform)
+		p, _ := profiles.Facts(platform)
 		for _, cmd := range p.Commands {
 			if !ok || !ro.ReadOnly(cmd) {
 				t.Errorf("%s: facts command %q is not read-only", platform, cmd)

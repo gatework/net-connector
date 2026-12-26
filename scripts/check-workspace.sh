@@ -6,7 +6,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/gatework-cli.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
-modules="netops net-connector baseline fabric firemon swtele wireless bam-cli netops-cli motor"
+modules="expect netops net-connector baseline fabric firemon swtele wireless bam-cli netops-cli motor"
 (
     cd "$work"
     unset GOWORK
@@ -24,7 +24,6 @@ if [ "$#" -gt 0 ]; then
     "$@"
     exit
 fi
-export EXPECT_RECORD=off
 for name in $modules; do
     echo "Testing $name"
     go -C "$root/$name" test -mod=readonly -race -shuffle=on -count=1 ./...

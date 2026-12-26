@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
@@ -67,7 +66,7 @@ func TestLogoutLeavesConfiguration(t *testing.T) {
 		connectortest.Reply("end\n", "end\r\nsw1#"),
 		connectortest.Hangup("exit\n"),
 	)...)
-	s, err := terminal.New(stream, g, creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled()})
+	s, err := terminal.New(stream, g, creds(), terminal.Options{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

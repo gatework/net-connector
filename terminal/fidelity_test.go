@@ -7,7 +7,6 @@ import (
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
@@ -23,7 +22,7 @@ func TestRunPromptCutAtReadBoundary(t *testing.T) {
 		connectortest.Later(20*time.Millisecond, " is monitored by the NOC.\r\nsw1#"),
 		connectortest.Reply("show clock\n", "show clock\r\n10:00:00 UTC\r\nsw1#"),
 	)...)
-	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled(), PromptSettle: 200 * time.Millisecond})
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, PromptSettle: 200 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +77,7 @@ func TestRunEchoSync(t *testing.T) {
 		connectortest.Later(150*time.Millisecond, "\r\nsw1#"),
 		connectortest.Reply("show version\n", "show version\r\nCisco IOS Software\r\nsw1#"),
 	)...)
-	s, err := terminal.New(stream, g, creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled()})
+	s, err := terminal.New(stream, g, creds(), terminal.Options{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +131,7 @@ func TestRunCharsetGB18030(t *testing.T) {
 	stream, _ := connectortest.Start(t, steps(
 		connectortest.Reply("show clock\n", gb("show clock\r\n当前时间 10:00\r\nsw1#")),
 	)...)
-	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled(), Charset: simplifiedchinese.GB18030})
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, Charset: simplifiedchinese.GB18030})
 	if err != nil {
 		t.Fatal(err)
 	}

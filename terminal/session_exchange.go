@@ -116,7 +116,7 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 			return pending, pending.unanswered(s.fail("terminal: command", err))
 		}
 	}
-	// The recorder masks credentials independently. Cover command results
+	// The stream tap receives masked credentials. Cover command results
 	// too, including a session password echoed by a device.
 	secrets := x.sent
 	for _, rule := range cmd.Rules {

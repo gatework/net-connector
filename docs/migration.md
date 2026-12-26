@@ -1,4 +1,40 @@
-# 从 net-connector v0.21.0 迁移
+# net-connector 迁移指南
+
+## 应用接管会话录像
+
+`net-connector v0.23.0` 使用 `expect v0.9.0` 提供的 `WithTap` 和 `WithRedaction`。旧版环境变量不会自动创建文件或写入环境数据库。已有文件由应用保管。
+
+| 旧调用 | 新调用 |
+|---|---|
+| `record.Disabled()` | 省略 `Recorder` 字段。 |
+| `connector.RecorderFromEnv`、`record.New`、`*record.Recorder` | 由应用解析配置并实现 `terminal.Recorder`。将工厂传给 `connector.Options.Recorder`、`terminal.Options.Recorder` 或 `bootstrap.WithRecorder`。 |
+| `connectortest.Replay`、`CastSteps` | 由应用解码样本，再用 `connectortest.Start` 驱动脚本对端。 |
+
+工厂为每个会话创建独立对象。打开成功后，终端负责在最后一次脱敏交付后调用一次 `Close`。`Sent` 表示待发送文本。确认写入量时检查操作回执。应用在方法返回后仍需使用字节时先复制，并为存储 I/O 设置时限。
+
+```go
+func sessionOptions(open terminal.Recorder) connector.Options {
+    return connector.Options{Recorder: open}
+}
+
+func recordingPort(env nboot.Env, profile nboot.Environment, open terminal.Recorder) ops.Dialer {
+    return ncboot.EnvironmentPort(env, profile, ncboot.WithRecorder(open))
+}
+```
+
+`nboot` 指 `netops/bootstrap`，`ncboot` 指 `net-connector/bootstrap`。可运行的内存实现见 [terminal/replay_test.go](../terminal/replay_test.go)。
+
+同级项目的迁移检查点如下。按应用的留存要求决定是否注入实现。
+
+| 直接使用旧接口的项目 | 需要检查的调用 |
+|---|---|
+| `baseline`、`motor` | 删除显式禁用参数。 |
+| `netops-cli` | 删除禁用参数。将 `record.ErrConfig` 的处理移至应用配置入口。 |
+| `fabric`、`firemon` | 替换 `*record.Recorder` 与 `connector.RecorderFromEnv`，同步调整配置校验测试。 |
+| `wireless` | 更新引导配置中的录像器类型，调整显式禁用和无效配置的测试。 |
+| `swtele` | 测试中不再由拨号器报告 `record.ErrConfig`。 |
+
+## 从 net-connector v0.21.0 迁移
 
 `net-connector v0.22.0` 与 `netops v0.25.0` 配套使用。移除旧入口，保留 netops 的 `ops.Dialer`、`ops.Session`、`ops.ConfigReader`。升级前应核对所有直接或间接引用旧接口的模块。
 

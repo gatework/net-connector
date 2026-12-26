@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -9,22 +8,22 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport/ssh"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/environment"
 )
 
-// EnvironmentOption adds an application policy or observer to a profile.
+// EnvironmentOption adds application configuration to a profile.
 type EnvironmentOption func(*environmentOptions)
 
 type environmentOptions struct {
 	policies []connector.Policy
 	observe  connector.Observer
+	recorder terminal.Recorder
 }
 
 // WithPolicies appends vetoes in order. The input slice is copied immediately.
@@ -38,9 +37,13 @@ func WithObserver(observe connector.Observer) EnvironmentOption {
 	return func(o *environmentOptions) { o.observe = observe }
 }
 
-// FromEnvironment resolves credentials for online access. Sessions record
-// in the selected environment database unless
-// EXPECT_RECORD_DIR overrides it. EXPECT_RECORD=off disables recording.
+// WithRecorder opens a redacted recording for each device session.
+// The application owns recording policy. Passing nil disables recording.
+func WithRecorder(open terminal.Recorder) EnvironmentOption {
+	return func(o *environmentOptions) { o.recorder = open }
+}
+
+// FromEnvironment resolves credentials for online access.
 func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environment, opts ...EnvironmentOption) (*connector.Dialer, error) {
 	effective, err := env.LoadCredentials(ctx, env.ConfigPath(), profile.EnvFile, false)
 	if err != nil {
@@ -50,10 +53,6 @@ func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environme
 		}
 		return nil, failure.Wrap(code, "load environment credentials", err)
 	}
-	recorder, err := environmentRecorder(env, profile.Name, effective)
-	if err != nil {
-		return nil, err
-	}
 	var hooks environmentOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -61,28 +60,7 @@ func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environme
 		}
 	}
 	s := profile.SSH
-	return SSH(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Policy(s.HostKeyPolicy), Jump: s.Jump, Timeout: s.LoginTimeout, Legacy: s.Legacy}, s.ConnectRetries, connector.Options{Port: s.Port, Timeout: s.CommandTimeout, Recorder: recorder, Policies: hooks.policies, Observe: hooks.observe}, effective)
-}
-
-// Resolve the application's effective recording settings before constructing
-// the recorder: construction also applies retention to the selected directory.
-func environmentRecorder(env nboot.Env, name string, effective map[string]string) (*record.Recorder, error) {
-	cfg, err := record.ParseConfig(effective)
-	if err != nil {
-		return nil, err
-	}
-	env.Home = cmp.Or(env.Home, effective["HOME"])
-	cfg.Home = cmp.Or(effective["HOME"], env.Home)
-	if cfg.Enabled && cfg.Dir == "" {
-		env.App = cmp.Or(env.App, "net-connector")
-		name = cmp.Or(name, env.Environ["GATEWORK_ENVIRONMENT"], "default")
-		path, err := environment.Path(env.DataRoot(), name)
-		if err != nil {
-			return nil, failure.New(failure.CodeInvalid, "resolve environment recording directory")
-		}
-		cfg.OpenSink = environment.TranscriptSink(path, name, env.App, cfg.MaxAge)
-	}
-	return record.New(cfg)
+	return SSH(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Policy(s.HostKeyPolicy), Jump: s.Jump, Timeout: s.LoginTimeout, Legacy: s.Legacy}, s.ConnectRetries, connector.Options{Port: s.Port, Timeout: s.CommandTimeout, Recorder: hooks.recorder, Policies: hooks.policies, Observe: hooks.observe}, effective)
 }
 
 // EnvironmentPort opens runtime sessions for one network profile. Creating it

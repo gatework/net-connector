@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
@@ -89,7 +88,7 @@ func TestPagerHonorsLimit(t *testing.T) {
 				connectortest.Reply(" ", "\r\npage 2\r\n--More--"),
 				connectortest.Reply(tc.key, "\r\nsw1#"),
 				connectortest.Reply("next\n", "ok\r\nsw1#"))
-			s, err := terminal.New(stream, g, creds(), terminal.Options{Recorder: record.Disabled(), PromptSettle: -1})
+			s, err := terminal.New(stream, g, creds(), terminal.Options{PromptSettle: -1})
 			if err != nil {
 				t.Fatal(err)
 			}

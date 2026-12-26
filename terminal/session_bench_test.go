@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/vendors/cisco"
 )
@@ -47,7 +46,7 @@ func BenchmarkRun(b *testing.B) {
 				<-done
 			})
 			s, err := terminal.New(client, cisco.NewIOS().Grammar(), terminal.Credentials{}, terminal.Options{
-				Recorder: record.Disabled(), Timeout: 30 * time.Second,
+				Timeout: 30 * time.Second,
 			})
 			if err != nil {
 				b.Fatal(err)

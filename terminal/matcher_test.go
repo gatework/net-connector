@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 )
@@ -36,7 +35,7 @@ func TestRunMatchesAcrossLongLinesAndReadBoundaries(t *testing.T) {
 				connectortest.Reply("N\n", "\r\ndone"+ending+"bo"),
 				connectortest.Send("x>"),
 			)
-			s, err := terminal.New(stream, g, terminal.Credentials{}, terminal.Options{Recorder: record.Disabled()})
+			s, err := terminal.New(stream, g, terminal.Credentials{}, terminal.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}

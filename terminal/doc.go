@@ -20,6 +20,7 @@
 //   - Errors carry netops failure codes and stable reasons, never device
 //     output.
 //
-// Every session is recorded by the expect engine (Options.Recorder), with
-// credentials, sensitive command text and Grammar.Redact matches masked.
+// Recording defaults to off. When an application supplies Options.Recorder,
+// the session masks credentials, sensitive commands and Grammar.Redact
+// matches before forwarding text.
 package terminal

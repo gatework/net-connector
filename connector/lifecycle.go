@@ -87,7 +87,7 @@ func (s *Session) allowWrite() bool {
 	return !s.gate.closing.Load() || s.gate.cleaning.Load()
 }
 
-func (s *Session) close(ctx context.Context) error {
+func (s *Session) close(ctx context.Context) {
 	s.gate.mu.Lock()
 	s.gate.closing.Store(true)
 	active := s.gate.active
@@ -98,8 +98,14 @@ func (s *Session) close(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
 	defer cancel()
 	ctx = s.start(ctx, OpLogout)
-	s.emit(ctx, Event{Kind: SessionClosing})
 	var drain error
+	// Preserve the close result for all callers even if logout exits early.
+	defer func() {
+		s.closeErr = errors.Join(drain, s.disconnect(ctx))
+		s.finish(ctx, s.closeErr)
+		s.emit(ctx, outcome(SessionClosed, s.closeErr))
+	}()
+	s.emit(ctx, Event{Kind: SessionClosing})
 	if active != nil {
 		select {
 		case <-active.done:
@@ -116,14 +122,21 @@ func (s *Session) close(ctx context.Context) error {
 			s.emit(ctx, outcome(LogoutFinished, err))
 		}
 	}
-	err := errors.Join(drain, closeError(s.t.Close()))
+}
+
+// disconnect closes a terminal if login reached that point and returns
+// the device slot held by a login, a detection probe or a live session.
+func (s *Session) disconnect(ctx context.Context) error {
 	if s.release != nil {
-		s.release()
-		s.emit(ctx, Event{Kind: SlotReleased})
+		defer func() {
+			s.release()
+			s.emit(ctx, Event{Kind: SlotReleased})
+		}()
 	}
-	s.finish(ctx, err)
-	s.emit(ctx, outcome(SessionClosed, err))
-	return err
+	if s.t == nil {
+		return nil
+	}
+	return closeError(s.t.Close())
 }
 
 // restore is bounded even if the caller has gone away. A synchronized

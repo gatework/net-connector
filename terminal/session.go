@@ -18,7 +18,6 @@ import (
 	"golang.org/x/text/encoding"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/secret"
 )
@@ -41,10 +40,9 @@ type Options struct {
 	MaxOutput int
 	// Logger receives lifecycle events, never device output.
 	Logger *slog.Logger
-	// Recorder keeps the session transcript; nil records with the
-	// EXPECT_RECORD_* environment defaults (on, under ~/.local/share/gatework/expect), and
-	// record.Disabled() records nothing.
-	Recorder *record.Recorder
+	// Recorder receives redacted traffic when provided. A nil factory
+	// disables recording.
+	Recorder Recorder
 	// Label names the device in transcripts and log attributes.
 	Label string
 	// Now is the clock; nil uses time.Now.
@@ -75,6 +73,7 @@ type Options struct {
 // read-only state queries may run alongside an operation.
 type Session struct {
 	x     *expect.Session
+	close func() error
 	c     *compiled
 	o     Options
 	creds Credentials
@@ -108,7 +107,7 @@ type modePrompt struct {
 // New takes ownership of stream on success. It validates the grammar and
 // configures redaction before the expect reader can consume device output.
 func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*Session, error) {
-	if nilStream(stream) {
+	if nilCloser(stream) {
 		return nil, failure.New(failure.CodeInternal, "terminal: session").Because(string(ReasonNilStream))
 	}
 	c, err := g.Clone().compile()
@@ -133,70 +132,20 @@ func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*S
 	case o.PromptSettle < 0:
 		o.PromptSettle = 0
 	}
-	ending := g.LineEnding
-	if ending == "" {
-		ending = "\n"
-	}
-	// Leave room for prompts and pager markers excluded from the output.
-	const overhead = 64 << 10
-	bufferLimit := min(o.MaxOutput, math.MaxInt-overhead) + overhead
-	opts := []expect.SessionOption{
-		expect.WithLineEnding(ending), expect.WithBufferLimit(bufferLimit), expect.WithRemoveNulls(true),
-		expect.WithLogger(o.Logger), expect.WithLabel(o.Label), expect.WithWindow(g.LineWidth(), 24),
-		// Prompts, pagers and questions are matched on the text a screen
-		// shows, not on colors and cursor commands; transcripts stay raw.
-		expect.WithTerminalFilter(),
-	}
-	if o.Charset != nil {
-		opts = append(opts, expect.WithCharset(o.Charset))
-	}
-	if o.Recorder != nil {
-		opts = append(opts, expect.WithRecorder(o.Recorder))
-	}
 	s := &Session{c: c, o: o, creds: creds}
 	s.offered[SecretPassword] = creds.PasswordUsed
 	if err := s.pin(""); err != nil {
 		return nil, err
 	}
-	input := &sessionStream{ReadWriteCloser: stream, ready: make(chan struct{}), allowWrite: o.AllowWrite}
-	x, err := expect.NewSession(input, opts...)
-	if err != nil {
-		return nil, failure.Wrap(failure.CodeInternal, "terminal: session", err)
+	if err := s.start(stream); err != nil {
+		return nil, err
 	}
-	err = registerRedaction(x, c.redact, creds)
-	input.active = err == nil
-	close(input.ready)
-	if err != nil {
-		return nil, errors.Join(failure.Wrap(failure.CodeInternal, "terminal: redact", err), x.Close())
-	}
-	s.x = x
 	return s, nil
 }
 
-func registerRedaction(x *expect.Session, patterns []*regexp.Regexp, creds Credentials) error {
-	for _, re := range patterns {
-		if err := x.RedactPattern(re); err != nil {
-			return err
-		}
-	}
-	var secrets []string
-	for _, v := range []string{creds.Password.Reveal(), creds.Enable.Reveal()} {
-		if v != "" {
-			secrets = append(secrets, v)
-		}
-	}
-	if len(secrets) > 0 {
-		return x.Redact(secrets...)
-	}
-	return nil
-}
-
-// sessionStream keeps read-ahead behind redaction setup. When setup fails,
-// closing expect releases its pump without closing the caller's stream.
+// sessionStream enforces the write guard and filters ordinary disconnects.
 type sessionStream struct {
 	io.ReadWriteCloser
-	ready      chan struct{}
-	active     bool
 	allowWrite func() bool
 }
 
@@ -207,18 +156,7 @@ func (s *sessionStream) Write(p []byte) (int, error) {
 	return s.ReadWriteCloser.Write(p)
 }
 
-func (s *sessionStream) Read(p []byte) (int, error) {
-	<-s.ready
-	if !s.active {
-		return 0, io.ErrClosedPipe
-	}
-	return s.ReadWriteCloser.Read(p)
-}
-
 func (s *sessionStream) Close() error {
-	if !s.active {
-		return nil
-	}
 	// Filter only transport failures, before expect joins them with
 	// transcript failures that may carry the same disconnect errors.
 	err := s.ReadWriteCloser.Close()
@@ -262,8 +200,8 @@ func (s *sessionStream) SetWriteDeadline(t time.Time) error {
 	return errors.ErrUnsupported
 }
 
-func nilStream(stream io.ReadWriteCloser) bool {
-	v := reflect.ValueOf(stream)
+func nilCloser(c io.Closer) bool {
+	v := reflect.ValueOf(c)
 	switch v.Kind() { //nolint:exhaustive // only nil-capable stream types are relevant
 	case reflect.Invalid:
 		return true
@@ -274,9 +212,9 @@ func nilStream(stream io.ReadWriteCloser) bool {
 	}
 }
 
-// Close ends the session and closes the stream. It does not log out; see
-// Logout.
-func (s *Session) Close() error { return s.x.Close() }
+// Close ends the session and closes the stream and any recording once.
+// Call Logout first to end the remote login.
+func (s *Session) Close() error { return s.close() }
 
 // logoutWait bounds how long Logout waits for the device to hang up.
 const logoutWait = 3 * time.Second
@@ -404,6 +342,57 @@ func (s *Session) Healthy() bool { return !s.broken.Load() && s.x.Err() == nil }
 // closed or failed, or the session was closed. A pool can select on it to
 // drop a dead session without sending anything.
 func (s *Session) Done() <-chan struct{} { return s.x.Done() }
+
+func (s *Session) start(stream io.ReadWriteCloser) error {
+	ending := s.c.g.LineEnding
+	if ending == "" {
+		ending = "\n"
+	}
+	var secrets []string
+	for _, value := range []secret.Secret{s.creds.Password, s.creds.Enable} {
+		if !value.Empty() {
+			secrets = append(secrets, value.Reveal())
+		}
+	}
+	// Leave room for prompts and pager markers excluded from the output.
+	const overhead = 64 << 10
+	bufferLimit := min(s.o.MaxOutput, math.MaxInt-overhead) + overhead
+	opts := []expect.SessionOption{
+		expect.WithLineEnding(ending), expect.WithBufferLimit(bufferLimit), expect.WithRemoveNulls(true),
+		expect.WithLogger(s.o.Logger), expect.WithLabel(s.o.Label),
+		expect.WithRedaction(secrets, s.c.redact...),
+		// Prompts, pagers and questions are matched on the text a screen
+		// shows. The tap can still see redacted terminal control sequences.
+		expect.WithTerminalFilter(),
+	}
+	if s.o.Charset != nil {
+		opts = append(opts, expect.WithCharset(s.o.Charset))
+	}
+	var rec Recording
+	if open := s.o.Recorder; open != nil {
+		s.o.Recorder = nil
+		var err error
+		rec, err = openRecording(open, s.o.Label)
+		if err != nil {
+			return err
+		}
+		opts = append(opts, expect.WithTap(rec))
+	}
+	input := &sessionStream{ReadWriteCloser: stream, allowWrite: s.o.AllowWrite}
+	x, err := expect.NewSession(input, opts...)
+	if err != nil {
+		return errors.Join(failure.Wrap(failure.CodeInternal, "terminal: session", err), closeRecording(rec))
+	}
+	s.x = x
+	s.close = x.Close
+	if rec != nil {
+		s.close = sync.OnceValue(func() error {
+			// Close delivers the last redacted bytes to the recording.
+			return errors.Join(x.Close(), closeRecording(rec))
+		})
+	}
+	return nil
+}
 
 // pin compiles the prompts for host ("" means any hostname).
 func (s *Session) pin(host string) error {

@@ -2,14 +2,12 @@ package connector_test
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
@@ -40,7 +38,6 @@ func dialer(t *testing.T, scripts ...[]step) *connector.Dialer {
 		Credentials: credential.Static{Username: "admin", Password: secret.New("s3cret"), EnablePassword: secret.New("en4ble")},
 		Transport:   connectortest.NewDialer(t, scripts...),
 		Timeout:     2 * time.Second,
-		Recorder:    record.Disabled(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -50,16 +47,12 @@ func dialer(t *testing.T, scripts ...[]step) *connector.Dialer {
 
 func TestNewDialerFromEnv(t *testing.T) {
 	t.Parallel()
-	opts := connector.Options{Registry: vendors.Builtin(), Transport: connectortest.NewDialer(t), Recorder: record.Disabled()}
+	opts := connector.Options{Registry: vendors.Builtin(), Transport: connectortest.NewDialer(t)}
 	env := map[string]string{"EXPECT_RECORD": "invalid", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "test"}
 	d, err := connector.NewDialerFromEnv(opts, env)
 	delete(env, "NC_DEVICE_USERNAME")
 	if err != nil || !d.CanConnect(t.Context(), dev("cisco_nxos")) {
-		t.Fatalf("explicit recorder and environment credentials: %v", err)
-	}
-	opts.Recorder = nil
-	if _, err := connector.NewDialerFromEnv(opts, env); !errors.Is(err, record.ErrConfig) {
-		t.Fatalf("invalid environment: %v", err)
+		t.Fatalf("environment credentials with unrelated recording settings: %v", err)
 	}
 }
 
@@ -378,7 +371,7 @@ func TestDialChecksRoleBeforeSitePreparation(t *testing.T) {
 			send("SG-6000(B)# "), reply("terminal length 0\n", "\r\nSG-6000(B)# "), connectortest.Hangup("exit\n"),
 		}),
 		Preparation: map[string][]string{"hillstone": {"configure"}},
-		Timeout:     time.Second, Recorder: record.Disabled(),
+		Timeout:     time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -404,7 +397,7 @@ func TestStandbyCheckpointAndRollback(t *testing.T) {
 		Registry: reg, Credentials: credential.Static{Username: "test", Password: secret.New("test")},
 		Transport: connectortest.NewDialer(t, []step{
 			send("leaf#"), reply("terminal length 0\n", "\r\nleaf#"), reply("terminal width 511\n", "\r\nleaf#"), connectortest.Hangup("exit\n"),
-		}), Timeout: time.Second, Recorder: record.Disabled(),
+		}), Timeout: time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -495,7 +488,7 @@ func TestDialFailures(t *testing.T) {
 	if _, err := d.Dial(t.Context(), dev("acme")); code(err) != failure.CodeUnsupported {
 		t.Errorf("unknown platform: %v", err)
 	}
-	nd, _ := connector.NewDialer(connector.Options{Registry: vendors.Builtin(), Credentials: credential.Chain{}, Transport: connectortest.NewDialer(t), Recorder: record.Disabled()})
+	nd, _ := connector.NewDialer(connector.Options{Registry: vendors.Builtin(), Credentials: credential.Chain{}, Transport: connectortest.NewDialer(t)})
 	if _, err := nd.Dial(t.Context(), dev("h3c")); code(err) != failure.CodeNoCreds {
 		t.Errorf("no credentials: %v", err)
 	}

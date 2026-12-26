@@ -7,7 +7,6 @@ import (
 	"testing/synctest"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
@@ -35,7 +34,7 @@ func TestLoginBoundsEntireBanner(t *testing.T) {
 				connectortest.Reply("s3cret\n", last+"sw1#"))
 			g := grammar()
 			g.Preparation = nil
-			s, err := terminal.New(stream, g, creds(), terminal.Options{Recorder: record.Disabled(), MaxOutput: tc.limit})
+			s, err := terminal.New(stream, g, creds(), terminal.Options{MaxOutput: tc.limit})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +66,7 @@ func TestLoginRejectsMultilineCredentialsBeforeSending(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				stream, _ := connectortest.Start(t, tc.script...)
-				s, err := terminal.New(stream, grammar(), tc.creds, terminal.Options{Recorder: record.Disabled()})
+				s, err := terminal.New(stream, grammar(), tc.creds, terminal.Options{})
 				if err != nil {
 					t.Fatal(err)
 				}

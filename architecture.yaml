@@ -40,6 +40,10 @@ rules:
            github.com/gatework/go-expect/...]
     transitive: true
 
+  - name: applications own recording formats and storage
+    packages: [./...]
+    deny: [github.com/gatework/expect/record, github.com/gatework/netops/store/environment]
+
   - name: transport moves bytes only
     packages: [./transport, ./transport/...]
     deny: [./terminal, ./driver, ./vendors, ./vendors/..., ./connector, github.com/gatework/expect/...]

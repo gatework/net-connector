@@ -9,7 +9,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
@@ -60,10 +59,9 @@ type Options struct {
 	// Receiver receives device uploads for TFTP backups, normally a
 	// transfer/tftp.Server; nil disables Backup ViaTFTP.
 	Receiver transfer.Receiver
-	// Recorder keeps a transcript per session, labelled with the device;
-	// nil uses the EXPECT_RECORD_* environment defaults (on, under
-	// ~/.local/share/gatework/expect) and record.Disabled() turns recording off.
-	Recorder *record.Recorder
+	// Recorder opens one application-owned destination per session.
+	// Nil disables recording.
+	Recorder terminal.Recorder
 	Now      func() time.Time
 }
 
@@ -135,12 +133,17 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session,
 	if err := d.connect(ctx, s, drv.Grammar()); err != nil {
 		return nil, err
 	}
+	defer func() {
+		if session == nil {
+			err = errors.Join(err, s.CloseContext(ctx))
+		}
+	}()
 	if err := d.initialize(ctx, s); err != nil {
-		return nil, errors.Join(err, s.CloseContext(ctx))
+		return nil, err
 	}
 	s.emit(ctx, Event{Kind: SessionReady, Role: safeRole(s.State().Role), Writable: s.State().Writable && !s.identityMismatch})
 	if err := ctx.Err(); err != nil {
-		return nil, errors.Join(err, s.CloseContext(ctx))
+		return nil, err
 	}
 	return s, nil
 }
@@ -169,24 +172,33 @@ func (d *Dialer) newSession(dev device.Device) *Session {
 	return s
 }
 
-func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) error {
+func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (err error) {
 	s.emit(ctx, Event{Kind: SlotWaiting})
-	release, err := d.slots.acquire(ctx, s.dev.Mgmt)
+	s.release, err = d.slots.acquire(ctx, s.dev.Mgmt)
 	if err != nil {
 		return err
 	}
-	s.emit(ctx, Event{Kind: SlotAcquired})
-	if err = s.check(ctx, Check{Phase: CheckOperation}); err == nil {
-		conn := d.transport(s.dev.Clone())
-		if err = d.login(ctx, s, conn, g); err == nil {
-			s.release = release
-			s.fetch = d.fetcher(s.dev, conn)
-			return nil
+	// A tap may end the login goroutine with runtime.Goexit. Transfer
+	// ownership of the slot and terminal only after login returns.
+	connected := false
+	defer func() {
+		if !connected {
+			if closeErr := s.disconnect(ctx); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
 		}
+	}()
+	s.emit(ctx, Event{Kind: SlotAcquired})
+	if err := s.check(ctx, Check{Phase: CheckOperation}); err != nil {
+		return err
 	}
-	release()
-	s.emit(ctx, Event{Kind: SlotReleased})
-	return err
+	conn := d.transport(s.dev.Clone())
+	if err := d.login(ctx, s, conn, g); err != nil {
+		return err
+	}
+	s.fetch = d.fetcher(s.dev, conn)
+	connected = true
+	return nil
 }
 
 func (d *Dialer) initialize(ctx context.Context, s *Session) error {
@@ -275,10 +287,7 @@ func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g 
 		return errors.Join(err, closeError(link.Stream.Close()))
 	}
 	s.t = t
-	if err := t.Login(ctx); err != nil {
-		return errors.Join(err, closeError(t.Close()))
-	}
-	return nil
+	return t.Login(ctx)
 }
 
 type port struct{ d *Dialer }

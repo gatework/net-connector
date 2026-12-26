@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
@@ -70,7 +69,6 @@ func tftpDialer(t *testing.T, rcv transfer.Receiver, script []step) *connector.D
 		Credentials: credential.Static{Username: "admin", Password: secret.New("s3cret"), EnablePassword: secret.New("en4ble")},
 		Transport:   connectortest.NewDialer(t, script),
 		Timeout:     2 * time.Second,
-		Recorder:    record.Disabled(),
 		Receiver:    rcv,
 	})
 	if err != nil {

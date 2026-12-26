@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
@@ -41,7 +40,6 @@ func options(t *testing.T, tr transport.Dialer) connector.Options {
 		Credentials: credential.Static{Username: "admin", Password: secret.New("s3cret")},
 		Transport:   tr,
 		Timeout:     2 * time.Second,
-		Recorder:    record.Disabled(),
 	}
 }
 
@@ -226,12 +224,11 @@ type closeFaultStream struct {
 
 func (s closeFaultStream) Close() error { return errors.Join(s.ReadWriteCloser.Close(), s.cause) }
 
-type closeFaultSink struct {
-	io.Writer
-	cause error
-}
+type closeFaultSink struct{ cause error }
 
-func (s closeFaultSink) Close() error { return s.cause }
+func (closeFaultSink) Received([]byte) error { return nil }
+func (closeFaultSink) Sent([]byte) error     { return nil }
+func (s closeFaultSink) Close() error        { return s.cause }
 
 func TestOpenRequiredRecorderClose(t *testing.T) {
 	t.Parallel()
@@ -249,16 +246,12 @@ func TestOpenRequiredRecorderClose(t *testing.T) {
 			script := append(append([]step{}, h3cLogin...), connectortest.Hangup("quit\n"))
 			o := options(t, closeFaultDialer{connectortest.NewDialer(t, script), tt.transport})
 			sinkErr := fmt.Errorf("private sink: %w", tt.sink)
-			recorder, err := record.New(record.Config{
-				Enabled: true, Required: true, Formats: []record.Format{record.FormatLog},
-				OpenSink: func(_, _, _ string, _ time.Time) (io.WriteCloser, error) {
-					return closeFaultSink{io.Discard, sinkErr}, nil
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
+			o.Recorder = func(label string) (terminal.Recording, error) {
+				if label != dev("h3c").Label() {
+					t.Fatalf("unexpected recording label %q", label)
+				}
+				return closeFaultSink{sinkErr}, nil
 			}
-			o.Recorder = recorder
 			d, err := connector.NewDialer(o)
 			if err != nil {
 				t.Fatal(err)

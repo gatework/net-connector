@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
@@ -105,7 +104,7 @@ func BenchmarkProcedure(b *testing.B) {
 				}
 			}()
 			b.Cleanup(func() { client.Close(); <-done })
-			s, err := terminal.New(client, platform.Grammar(), terminal.Credentials{}, terminal.Options{Recorder: record.Disabled()})
+			s, err := terminal.New(client, platform.Grammar(), terminal.Credentials{}, terminal.Options{})
 			if err != nil {
 				b.Fatal(err)
 			}

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/vendors"
@@ -22,7 +21,7 @@ func BenchmarkPreflight(b *testing.B) {
 		for _, enabled := range []bool{false, true} {
 			b.Run(fmt.Sprintf("lines=%d/callbacks=%t", size, enabled), func(b *testing.B) {
 				steps := append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n"))
-				o := connector.Options{Registry: vendors.Builtin(), Transport: connectortest.NewDialer(b, steps), Credentials: credential.Static{Username: "operator", Password: secret.New("fixture")}, Recorder: record.Disabled()}
+				o := connector.Options{Registry: vendors.Builtin(), Transport: connectortest.NewDialer(b, steps), Credentials: credential.Static{Username: "operator", Password: secret.New("fixture")}}
 				if enabled {
 					o.Observe = func(context.Context, connector.Event) {}
 					o.Policies = []connector.Policy{func(context.Context, connector.Check) error { return nil }}

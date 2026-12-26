@@ -14,7 +14,7 @@ func TestEnvironmentPortSnapshotsSettings(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	env := nboot.Env{Home: dir, Environ: map[string]string{
-		"EXPECT_RECORD": "off", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture",
+		"NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture",
 	}}
 	profile := nboot.Environment{EnvFile: filepath.Join(dir, "credentials")}
 	port := bootstrap.EnvironmentPort(env, profile)

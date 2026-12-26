@@ -33,12 +33,12 @@ func (d *Dialer) Detect(ctx context.Context, dev device.Device) (platform string
 	if err := d.connect(ctx, s, g); err != nil {
 		return "", err
 	}
-	platform, err = s.detect(ctx, drivers)
-	closeErr := closeError(s.t.Close())
-	s.release()
-	s.emit(ctx, Event{Kind: SlotReleased})
-	s.emit(ctx, outcome(SessionClosed, closeErr))
-	return platform, errors.Join(err, closeErr)
+	defer func() {
+		closeErr := s.disconnect(ctx)
+		s.emit(ctx, outcome(SessionClosed, closeErr))
+		err = errors.Join(err, closeErr)
+	}()
+	return s.detect(ctx, drivers)
 }
 
 func (s *Session) detect(ctx context.Context, drivers []driver.Driver) (string, error) {

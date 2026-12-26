@@ -75,7 +75,7 @@ func (s *Session) Close() error { return s.CloseContext(context.Background()) }
 // when ctx is already done. All callers receive the same close result.
 // A failed logout is observed separately. The slot is released once.
 func (s *Session) CloseContext(ctx context.Context) error {
-	s.closeOnce.Do(func() { s.closeErr = s.close(ctx) })
+	s.closeOnce.Do(func() { s.close(ctx) })
 	return s.closeErr
 }
 

@@ -8,7 +8,6 @@ import (
 	"math"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -17,7 +16,6 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
@@ -71,7 +69,7 @@ func creds() terminal.Credentials {
 func session(t *testing.T, script ...connectortest.Step) (*terminal.Session, *connectortest.Device) {
 	t.Helper()
 	stream, dev := connectortest.Start(t, script...)
-	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled()})
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +111,7 @@ func TestNewMaxOutputDoesNotOverflow(t *testing.T) {
 	g := grammar()
 	g.Preparation = nil
 	s, err := terminal.New(stream, g, creds(), terminal.Options{
-		Recorder: record.Disabled(), MaxOutput: math.MaxInt, PromptSettle: -1,
+		MaxOutput: math.MaxInt, PromptSettle: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -129,17 +127,13 @@ func TestNewMaxOutputDoesNotOverflow(t *testing.T) {
 
 func TestTranscriptRedactsFromFirstRead(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	recorder, err := record.New(record.Config{Enabled: true, Dir: dir, Formats: []record.Format{record.FormatLog}, Required: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	var rec memoryRecording
 	g := grammar()
 	g.Redact = []string{`password cipher (\S+)`}
 	script := steps()
 	script[0].Send = "password cipher startup-secret\r\nlogin secret s3cret" + script[0].Send
 	stream, _ := connectortest.Start(t, script...)
-	s, err := terminal.New(stream, g, creds(), terminal.Options{Recorder: recorder, Label: "sw1"})
+	s, err := terminal.New(stream, g, creds(), terminal.Options{Recorder: rec.open, Label: "sw1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,15 +144,10 @@ func TestTranscriptRedactsFromFirstRead(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "*", "sw1*.log"))
-	if err != nil || len(files) != 1 {
-		t.Fatalf("transcript files = %v, error = %v", files, err)
+	if rec.label != "sw1" || rec.closes != 1 {
+		t.Fatalf("recording label %q, closes %d", rec.label, rec.closes)
 	}
-	data, err := os.ReadFile(files[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	log := string(data)
+	log := rec.text()
 	if !strings.Contains(log, "password cipher ") || !strings.Contains(log, "login secret ") {
 		t.Fatal("transcript omitted the startup output")
 	}
@@ -173,18 +162,12 @@ func TestSensitiveCommandRecording(t *testing.T) {
 	t.Parallel()
 	const marker = "fixture-ticket-7295"
 	const text = "description " + marker
-	dir := t.TempDir()
-	rec, err := record.New(record.Config{
-		Enabled: true, Dir: dir, Formats: []record.Format{record.FormatLog, record.FormatCast}, Required: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	var rec memoryRecording
 	stream, _ := connectortest.Start(t, steps(
 		connectortest.Reply(text+"\n", "description fixture-ti"),
 		connectortest.Send("cket-7295\r\naccepted\r\nsw1#"),
 	)...)
-	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Recorder: rec, Label: "sw1"})
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Recorder: rec.open, Label: "sw1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,15 +190,8 @@ func TestSensitiveCommandRecording(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, ext := range []string{"log", "cast"} {
-		files, err := filepath.Glob(filepath.Join(dir, "*", "*."+ext))
-		if err != nil || len(files) != 1 {
-			t.Fatalf("missing %s transcript: %v", ext, err)
-		}
-		data, err := os.ReadFile(files[0])
-		if err != nil || strings.Contains(string(data), marker) || !strings.Contains(string(data), "accepted") {
-			t.Errorf("%s transcript did not protect the sensitive exchange: %v", ext, err)
-		}
+	if log := rec.text(); strings.Contains(log, marker) || !strings.Contains(log, "accepted") || !strings.Contains(log, expect.Mask) {
+		t.Fatal("recording did not protect the sensitive exchange")
 	}
 }
 
@@ -278,7 +254,7 @@ func TestCommandTimeoutIncludesAllPages(t *testing.T) {
 		}()
 		g := grammar()
 		g.Preparation = nil
-		s, err := terminal.New(c, g, creds(), terminal.Options{Recorder: record.Disabled()})
+		s, err := terminal.New(c, g, creds(), terminal.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -305,7 +281,7 @@ func TestWriteDeadlineRetiresSession(t *testing.T) {
 	defer peer.Close()
 	g := grammar()
 	g.Preparation = nil
-	s, err := terminal.New(deadlineWriter{client}, g, creds(), terminal.Options{Recorder: record.Disabled()})
+	s, err := terminal.New(deadlineWriter{client}, g, creds(), terminal.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +316,7 @@ func TestBlockedAbortRetiresSession(t *testing.T) {
 		defer peer.Close()
 		g := grammar()
 		g.Preparation = nil
-		s, err := terminal.New(client, g, creds(), terminal.Options{Recorder: record.Disabled()})
+		s, err := terminal.New(client, g, creds(), terminal.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -741,7 +717,7 @@ func TestRunOutputLimit(t *testing.T) {
 		connectortest.Reply("\x03", "\r\nsw1#"),
 		connectortest.Reply("show clock\n", "show clock\r\n08:00:00 UTC\r\nsw1#"),
 	)...)
-	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled(), MaxOutput: 200})
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Timeout: 2 * time.Second, MaxOutput: 200})
 	if err != nil {
 		t.Fatal(err)
 	}

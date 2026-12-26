@@ -3,7 +3,6 @@ package bootstrap_test
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,11 +18,11 @@ import (
 
 	"github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/terminal"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/environment"
 )
 
 func TestDialerRetriesWithCurrentContext(t *testing.T) {
@@ -30,7 +30,7 @@ func TestDialerRetriesWithCurrentContext(t *testing.T) {
 	dir := t.TempDir()
 	profile := nboot.Environment{EnvFile: filepath.Join(dir, "credentials")}
 	env := nboot.Env{Home: dir, Environ: map[string]string{
-		"EXPECT_RECORD": "off", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture",
+		"NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture",
 	}}
 	port := bootstrap.EnvironmentPort(env, profile)
 	// An unsupported platform reaches the registry only after successful
@@ -56,7 +56,33 @@ func TestDialerRetriesWithCurrentContext(t *testing.T) {
 	}
 }
 
-func TestFromEnvironmentRecordingDestination(t *testing.T) {
+type recording struct {
+	label          string
+	received, sent strings.Builder
+	closes         int
+}
+
+func (r *recording) Received(p []byte) error {
+	r.received.Write(p)
+	return nil
+}
+
+func (r *recording) Sent(p []byte) error {
+	r.sent.Write(p)
+	return nil
+}
+
+func (r *recording) Close() error {
+	r.closes++
+	return nil
+}
+
+func (r *recording) open(label string) (terminal.Recording, error) {
+	r.label = label
+	return r, nil
+}
+
+func TestFromEnvironmentExplicitRecorder(t *testing.T) {
 	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -83,38 +109,37 @@ func TestFromEnvironmentRecordingDestination(t *testing.T) {
 	t.Cleanup(func() { _ = server.Close() })
 	addr := netip.MustParseAddrPort(ln.Addr().String())
 	for _, tc := range []struct {
-		app, network, fileDir, processDir, record string
+		name          string
+		inject, reset bool
 	}{
-		{"baseline", "prod", "", "", "on"},
-		{"wireless", "prod", "", "", "on"},
-		{"wireless", "lab", "", "", "on"},
-		{"baseline", "lab", "~/from-file", "", "on"},
-		{"baseline", "lab", "~/from-file", "~/override", "on"},
-		{"wireless", "lab", "", "", "off"},
+		{"default", false, false},
+		{"injected", true, false},
+		{"reset", true, true},
 	} {
-		t.Run(tc.app+"/"+tc.network+"/"+tc.record, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			home := t.TempDir()
-			env := nboot.Env{App: tc.app, Home: home, Environ: map[string]string{
-				"GATEWORK_DATA_HOME": filepath.Join(home, "data"), "EXPECT_RECORD_FORMATS": "log",
-				"EXPECT_RECORD": tc.record, "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture",
+			data := filepath.Join(home, "data")
+			env := nboot.Env{Home: home, Environ: map[string]string{
+				"GATEWORK_DATA_HOME": data, "EXPECT_RECORD": "on", "EXPECT_RECORD_FORMATS": "invalid",
+				"NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture",
 			}}
-			profile := nboot.Environment{Name: tc.network, EnvFile: filepath.Join(home, "credentials"),
+			profile := nboot.Environment{Name: "lab", EnvFile: filepath.Join(home, "credentials"),
 				SSH: nboot.SSHSettings{KnownHosts: filepath.Join(home, "known_hosts"), HostKeyPolicy: "accept-new", Port: int(addr.Port())}}
-			if err := os.WriteFile(profile.EnvFile, []byte("EXPECT_RECORD_DIR="+tc.fileDir+"\n"), 0600); err != nil {
+			if err := os.WriteFile(profile.EnvFile, []byte("EXPECT_RECORD_DIR=~/ignored\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			want := filepath.Join(env.ToolDir(tc.network), "recordings")
-			if tc.fileDir != "" {
-				want = filepath.Join(home, "from-file")
+			var rec recording
+			var opts []bootstrap.EnvironmentOption
+			if tc.inject {
+				opts = append(opts, bootstrap.WithRecorder(rec.open))
 			}
-			if tc.processDir != "" {
-				env.Environ["EXPECT_RECORD_DIR"] = tc.processDir
-				want = filepath.Join(home, "override")
+			if tc.reset {
+				opts = append(opts, bootstrap.WithRecorder(nil))
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			dialer, err := bootstrap.FromEnvironment(ctx, env, profile)
+			dialer, err := bootstrap.FromEnvironment(ctx, env, profile, opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,26 +148,17 @@ func TestFromEnvironmentRecordingDestination(t *testing.T) {
 			if opErr != nil || closeErr != nil {
 				t.Fatal(opErr, closeErr)
 			}
-			if tc.fileDir == "" && tc.processDir == "" {
-				dbPath := filepath.Join(env.DataRoot(), tc.network+".sqlite")
-				if tc.record == "off" {
-					if _, statErr := os.Stat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
-						t.Fatalf("disabled recording opened %s: %v", dbPath, statErr)
-					}
-				} else {
-					var count int
-					err := environment.Read(ctx, dbPath, func(db *sql.DB) error {
-						return db.QueryRowContext(ctx, "SELECT count(*) FROM private_transcripts WHERE module=? AND format='log' AND sha256 IS NOT NULL", tc.app).Scan(&count)
-					})
-					if err != nil || count != 1 {
-						t.Fatalf("completed database recordings: %d, %v", count, err)
-					}
+			for _, path := range []string{filepath.Join(data, "lab.sqlite"), filepath.Join(home, "ignored")} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("recording touched %s: %v", path, err)
 				}
-				return
 			}
-			files, err := filepath.Glob(filepath.Join(want, "*", "*.log"))
-			if err != nil || (tc.record == "on" && len(files) != 1) || (tc.record == "off" && len(files) != 0) {
-				t.Fatalf("record=%s files under %s: %v, %v", tc.record, want, files, err)
+			if tc.inject && !tc.reset {
+				if rec.label != d.Label() || rec.closes != 1 || !strings.Contains(rec.received.String(), "<core-1>") || !strings.Contains(rec.sent.String(), "quit") {
+					t.Fatal("missing or incomplete application recording")
+				}
+			} else if rec.closes != 0 || rec.label != "" {
+				t.Fatal("unexpected recording")
 			}
 		})
 	}
@@ -155,7 +171,7 @@ func TestEnvironmentPortInstallsObserversAndPolicies(t *testing.T) {
 	if err := os.WriteFile(profile.EnvFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := nboot.Env{Home: dir, Environ: map[string]string{"EXPECT_RECORD": "off", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture"}}
+	env := nboot.Env{Home: dir, Environ: map[string]string{"NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "fixture"}}
 	blocked := errors.New("blocked before dial")
 	policies := []connector.Policy{func(context.Context, connector.Check) error { return blocked }}
 	var denials int

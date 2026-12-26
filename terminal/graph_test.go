@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/failure"
@@ -40,7 +39,7 @@ func tclGrammar() terminal.Grammar {
 func graphSession(t *testing.T, g terminal.Grammar, script ...connectortest.Step) *terminal.Session {
 	t.Helper()
 	stream, _ := connectortest.Start(t, script...)
-	s, err := terminal.New(stream, g, creds(), terminal.Options{Timeout: 2 * time.Second, Recorder: record.Disabled()})
+	s, err := terminal.New(stream, g, creds(), terminal.Options{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +202,7 @@ func TestGraphPasswordSharesAuthenticationBudget(t *testing.T) {
 			}
 			dialog = append(dialog, connectortest.Reply("enable\n", "Password: "))
 			stream, _ := connectortest.Start(t, dialog...)
-			s, err := terminal.New(stream, g, c, terminal.Options{Timeout: time.Second, PromptSettle: -1, Recorder: record.Disabled()})
+			s, err := terminal.New(stream, g, c, terminal.Options{Timeout: time.Second, PromptSettle: -1})
 			if err != nil {
 				t.Fatal(err)
 			}

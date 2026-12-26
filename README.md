@@ -105,12 +105,16 @@ d, err := connector.NewDialer(opts)
 
 Junos 在排他配置模式中读取最新提交记录，再发送候选配置。如果设备已有待确认提交，`Commit` 返回 `rejected / commit_already_pending`。最新记录无法识别时返回 `unconfirmed`。调用 `Commit` 时，`driver.CommitOptions{Confirm: 5}` 表示保留五分钟回滚窗口。返回的 `Receipt.Evidence` 为 `commit_pending`，`Values["minutes"]` 为设备回显的分钟数。调用方验证变更后，在窗口内调用 `Session.ConfirmCommit(ctx)`，并检查其错误和 `commit_ok` 回执。
 
+## 应用录像
+
+默认不录像。需要回溯交互时，应用通过 `connector.Options.Recorder` 或 `bootstrap.WithRecorder` 为每个会话创建独立实现。`terminal.Recording` 只接收脱敏后的收发数据，会话刷新尾部后关闭它。存储位置、格式、时间限制和过期清理由应用管理。见[迁移说明](docs/migration.md#应用接管会话录像)。
+
 ## 跨仓联调
 
 [审查记录](docs/review.md)列出问题优先级、代码位置、回归用例、基准数据和实机验证范围。
 
-同级检出 netops、net-connector、八个直接下游和 net-mcp 后，用 `./scripts/check-workspace.sh` 执行离线联调。只验证一个包可执行 `./scripts/check-workspace.sh go test -race ../baseline/internal/bootstrap`。脚本在临时目录生成独立的 `go.work`，退出时删除。正式依赖由各仓的 `GOWORK=off make check` 单独验证。
+同级检出 expect、netops、net-connector、八个直接下游和 net-mcp 后，用 `./scripts/check-workspace.sh` 执行离线联调。只验证一个包可执行 `./scripts/check-workspace.sh go test -race ../baseline/internal/bootstrap`。脚本在临时目录生成独立的 `go.work`，退出时删除。正式依赖由各仓的 `GOWORK=off make check` 单独验证。
 
 ## 依赖
 
-expect（流匹配、会话录像与脱敏）、netops（领域模型与端口）、golang.org/x/crypto/ssh、skeema/knownhosts、golang.org/x/text + saintfish/chardet（编码）、charmbracelet/x/ansi（控制序列）、pin/tftp/v3（TFTP 接收）、pkg/sftp（SFTP 拉取）、go.yaml.in/yaml/v3（脚本）、google/renameio（原子落盘）。测试使用 gliderlabs/ssh 与 goleak。
+expect（流匹配、应答与脱敏）、netops（领域模型与端口）、golang.org/x/crypto/ssh、skeema/knownhosts、golang.org/x/text + saintfish/chardet（编码）、charmbracelet/x/ansi（控制序列）、pin/tftp/v3（TFTP 接收）、pkg/sftp（SFTP 拉取）、go.yaml.in/yaml/v3（脚本）、google/renameio（原子落盘）。测试使用 gliderlabs/ssh 与 goleak。

@@ -15,7 +15,7 @@
 | `vendors/*` | 各厂商家族：方言组装、规程构造、HA 角色解析、清单识别 | `driver`、`terminal`、`vendors/internal/family` |
 | `connector` | `Dialer` 配置凭据、选定会话的传输和目标，负责登录与并发准入。`Session` 实现 `ops.Session`，持有设备操作权限和当前候选配置的所有权。 | 以上全部（除具体厂商与传输实现） |
 
-`bootstrap` 组装环境凭据、会话录像和拨号端口。清单、缓存、配置归档和多设备调度由 netops 或具体应用持有。`netops/collection` 通过 `ops.Dialer` 获取会话，在 `ops.ConfigCapturer` 可用时读取带设备证据的配置。
+`bootstrap` 组装环境凭据、可选应用钩子和拨号端口。清单、缓存、配置归档和多设备调度由 netops 或具体应用持有。`netops/collection` 通过 `ops.Dialer` 获取会话，在 `ops.ConfigCapturer` 可用时读取带设备证据的配置。
 
 ## 交互模型
 
@@ -31,9 +31,13 @@
 
 ## 会话录像
 
-会话录像默认开启。通过 `bootstrap.FromEnvironment` 创建的会话将录像写入所选环境的私有数据库，默认路径为 `~/.local/share/gatework/<环境>.sqlite`。`GATEWORK_DATA_HOME` 可指定数据目录。直接使用 `connector.NewDialerFromEnv` 时，录像默认写入 `~/.local/share/gatework/expect`。两种入口均支持通过 `EXPECT_RECORD_DIR` 指定录像文件目录，或通过 `EXPECT_RECORD=off` 关闭录像。调用方也可通过 `connector.Options.Recorder` 提供自定义记录器或 `record.Disabled()`。
+默认不录像。应用可通过 `bootstrap.WithRecorder` 或 `connector.Options.Recorder` 提供 `terminal.Recorder`。终端为每次会话调用工厂并取得独立的 `terminal.Recording`。先校验语法、安装首包脱敏配置，再启动读泵。若会话构造失败，终端释放已经取得的录像对象，传输仍归调用方。正常关闭先刷新脱敏尾部，再关闭录像对象，错误链保留各个失败原因。
 
-凭据、标记为 `Sensitive` 的完整命令及其原样回显、`Grammar.Redact` 匹配的配置密文在录像中遮蔽。敏感命令的响应隐藏命令并省略 `Raw`。测试必须显式关闭录像。
+工厂打开和关闭的异常转为不含回调原文的错误。登录、准备、探测或退出期间若应用通过 `runtime.Goexit` 结束当前调用，连接和设备名额仍然释放。同一目标在 `PerDevice=1` 下能再次拨号（`TestRecorder_AbortedLifecycle`、`TestRecorder_SendGoexit`）。
+
+应用决定是否启用录像、写入何处、采用什么格式和保存多久。工厂可能并发调用。每个接收器的方法按交互顺序串行调用，需快速返回，不得重入会话。传入的字节只读，跨调用使用前自行复制。返回错误使会话退役，容许丢失的应用需在自身实现内处理错误。
+
+凭据、标记为 `Sensitive` 的完整命令及其原样回显、`Grammar.Redact` 匹配的配置密文在录像中遮蔽。敏感命令的响应隐藏命令并省略 `Raw`。测试使用内存接收器。
 
 ## 安全不变量
 

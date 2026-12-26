@@ -2,6 +2,13 @@
 
 ## 未发布
 
+## v0.23.0（2026-12-25）
+
+- 采用 `expect v0.9.0`，移除录像存储引入的 SQLite 间接依赖。
+- 破坏性变更。默认不再录制会话，移除 `connector.RecorderFromEnv`、内置 cast 回放和对 `expect/record` 的依赖。应用显式注入 `terminal.Recorder`。见[录像迁移](docs/migration.md#应用接管会话录像)。
+- 在读取设备首包前注册凭据与配置密文规则。关闭会话时先交付脱敏尾部，再关闭应用提供的接收器。
+- 应用录像回调发生 panic 或提前退出时，释放传输和设备连接名额，保留可检查的失败原因。
+
 ## v0.22.0（2026-12-25）
 
 - 升级传输依赖到 `golang.org/x/net v0.64.0` 和 `golang.org/x/crypto v0.60.0`，清理配置采集迁出后不再需要的数据库间接依赖。
@@ -122,6 +129,9 @@
 
 
 ## 未发布
+
+- 破坏性变更。默认不再录制会话，移除 `connector.RecorderFromEnv`、内置 cast 回放和对 `expect/record` 的依赖。应用显式注入 `terminal.Recorder`。见[录像迁移](docs/migration.md#应用接管会话录像)。
+- 在读取设备首包前注册凭据与配置密文规则。关闭会话时先交付脱敏尾部，再关闭应用提供的接收器。
 
 ## v0.11.0（2026-11-30）
 

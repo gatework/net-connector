@@ -69,6 +69,9 @@ func (p Procedure) compile() (Procedure, error) {
 			return fail(err)
 		}
 	}
+	if err := validateCaptureOrder(p.Steps); err != nil {
+		return fail(err)
+	}
 	signatures, err := (StepEvidence{p.Success, p.Failure}).compile()
 	if err != nil {
 		return fail(err)
@@ -108,13 +111,26 @@ func (e StepEvidence) compile() (StepEvidence, error) {
 	return e, err
 }
 
+func (p Procedure) prepare(gr *graph) (Procedure, error) {
+	p, err := p.compile()
+	if err != nil {
+		return Procedure{}, failure.Wrap(failure.CodeInvalid, "terminal: procedure", err)
+	}
+	for _, cmd := range p.Steps {
+		if err := gr.validateModes(cmd); err != nil {
+			return Procedure{}, err
+		}
+	}
+	return p, nil
+}
+
 // Execute runs the steps in order and returns a receipt only on affirmative evidence.
 // A later cleanup failure preserves the affirmative receipt. An unanswered
 // command is included only if its own write entered the transport.
 func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err error) {
-	p, err = p.compile()
+	p, err = p.prepare(s.c.graph)
 	if err != nil {
-		return Receipt{}, failure.Wrap(failure.CodeInvalid, "terminal: procedure", err)
+		return Receipt{}, err
 	}
 	release, err := s.acquire()
 	if err != nil {
@@ -124,6 +140,7 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 	rec.Procedure = p.Name
 	var all strings.Builder
 	hasLines := false
+	var landingErr error
 	var evidence Reason
 	var values map[string]string
 	caps := newCaptures(p.Steps)
@@ -136,8 +153,9 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 	}()
 	for i, cmd := range p.Steps {
 		if cmd.Text, err = caps.expand(cmd.Text); err != nil {
-			return rec, failure.Wrap(failure.CodeInvalid, "terminal: "+p.Name, err)
+			return rec, failure.Wrap(failure.CodeUnconfirmed, "terminal: "+p.Name, err).Because(string(ReasonNoCapture))
 		}
+		forgetOutputs(caps.values, cmd.Capture)
 		r, err := s.run(ctx, cmd)
 		if err == nil || r.Verdict == Unanswered {
 			rec.Responses = append(rec.Responses, r)
@@ -161,16 +179,24 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 			rec.Evidence, rec.SentAt, rec.AcknowledgedAt = reason, r.Started, r.Started.Add(r.Duration)
 			values = captured
 		}
+		// Keep the already observed positive proof even when the mode
+		// changed. No later step may silently open another candidate.
+		if landingErr = s.checkMode(cmd.ExpectMode); landingErr != nil && i != len(p.Steps)-1 {
+			return rec, landingErr
+		}
 	}
 	if len(p.Success) > 0 {
 		evidence, values = findEvidence(p.Success, all.String())
 		if evidence == "" {
+			if landingErr != nil {
+				return rec, landingErr
+			}
 			return rec, p.unconfirmed()
 		}
 		last := rec.Responses[len(rec.Responses)-1]
 		rec.Evidence, rec.SentAt, rec.AcknowledgedAt = evidence, rec.Responses[0].Started, last.Started.Add(last.Duration)
 	}
-	return rec, nil
+	return rec, landingErr
 }
 
 // Cross-step success requires the complete transcript. Otherwise the

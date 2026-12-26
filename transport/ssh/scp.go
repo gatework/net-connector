@@ -2,6 +2,7 @@ package ssh
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"regexp"
 	"strconv"
@@ -43,8 +44,19 @@ func scpFetch(c *xssh.Client, path string, w io.Writer, limit int64) (int64, err
 	if err := sess.Start("scp -f " + path); err != nil {
 		return 0, failure.Wrap(failure.CodeUnsupported, "ssh: scp", err).Because("no_scp")
 	}
-	r := bufio.NewReader(out)
-	ack := func() error { _, err := in.Write([]byte{0}); return err }
+	defer in.Close()
+	return scpReceive(out, in, w, limit)
+}
+
+func scpReceive(out io.Reader, in, w io.Writer, limit int64) (int64, error) {
+	r := bufio.NewReaderSize(out, scpControlLimit)
+	ack := func() error {
+		n, err := in.Write([]byte{0})
+		if err == nil && n != 1 {
+			return io.ErrShortWrite
+		}
+		return err
+	}
 	if err := ack(); err != nil {
 		return 0, failure.Wrap(failure.CodeUnsupported, "ssh: scp", err).Because("no_scp")
 	}
@@ -69,9 +81,25 @@ func scpFetch(c *xssh.Client, path string, w io.Writer, limit int64) (int64, err
 	if err := scpStatus(r); err != nil {
 		return n, err
 	}
-	_ = ack()
-	_ = in.Close()
+	if err := ack(); err != nil {
+		return n, failure.Wrap(failure.CodeIncomplete, "ssh: scp", err).Because("transfer_failed")
+	}
 	return n, nil
+}
+
+// Control records are independent of the payload limit. Do not accumulate
+// fragments while waiting for an unterminated header or refusal.
+const scpControlLimit = 4 << 10
+
+func scpLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) || len(line) > scpControlLimit {
+		return "", failure.New(failure.CodeLimit, "ssh: scp").Because("control_line_too_long")
+	}
+	if err != nil {
+		return "", failure.Wrap(failure.CodeIncomplete, "ssh: scp", err).Because("transfer_failed")
+	}
+	return string(line), nil
 }
 
 // scpHeader reads the file header and returns the size. A first read that
@@ -81,9 +109,9 @@ func scpHeader(r *bufio.Reader) (int64, error) {
 	if err != nil {
 		return 0, failure.Wrap(failure.CodeUnsupported, "ssh: scp", err).Because("no_scp")
 	}
-	line, err := r.ReadString('\n')
+	line, err := scpLine(r)
 	if err != nil {
-		return 0, failure.Wrap(failure.CodeIncomplete, "ssh: scp", err).Because("transfer_failed")
+		return 0, err
 	}
 	switch b {
 	case 'C':
@@ -112,7 +140,13 @@ func scpStatus(r *bufio.Reader) error {
 	if b == 0 {
 		return nil
 	}
-	line, _ := r.ReadString('\n')
+	if b != 1 && b != 2 {
+		return failure.New(failure.CodeProtocol, "ssh: scp").Because("bad_status")
+	}
+	line, err := scpLine(r)
+	if err != nil {
+		return err
+	}
 	return scpRefusal(line)
 }
 

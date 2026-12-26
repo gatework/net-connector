@@ -9,15 +9,37 @@ import (
 	"github.com/gatework/netops/failure"
 )
 
-// checkIdentity compares the prompt's hostname with the inventory name.
-// Prompts may truncate long hostnames, so a prompt host that is a prefix
-// of the name matches.
+// A prefix alone cannot distinguish leaf1 from leaf10. A documented
+// prompt limit needs independent evidence on the same authenticated link.
+func (s *Session) matchesIdentity() bool {
+	host, name := s.t.Host(), s.dev.Name
+	if host == "" || name == "" {
+		return false
+	}
+	if strings.EqualFold(host, name) {
+		return true
+	}
+	rule, ok := driver.As[driver.PromptTruncation](s.drv)
+	if !ok {
+		return false
+	}
+	width, signature := rule.PromptTruncation()
+	if width != len(host) || len(name) <= width || !strings.EqualFold(name[:width], host) || signature == nil {
+		return false
+	}
+	index := signature.SubexpIndex("host")
+	if index < 1 {
+		return false
+	}
+	matches := signature.FindAllStringSubmatch(s.t.Banner(), 2)
+	return len(matches) == 1 && strings.EqualFold(matches[0][index], name)
+}
+
 func (s *Session) checkIdentity(ctx context.Context, p IdentityPolicy) {
-	host, name := strings.ToLower(s.t.Host()), strings.ToLower(s.dev.Name)
-	if p == IdentityOff || host == "" || name == "" || strings.HasPrefix(name, host) {
+	if p == IdentityOff || s.matchesIdentity() {
 		return
 	}
-	s.log.WarnContext(ctx, "connector: device hostname differs from inventory", "platform", s.drv.Platform())
+	s.log.WarnContext(ctx, "connector: device hostname unconfirmed", "platform", s.drv.Platform())
 	s.identityMismatch = p == IdentityEnforce
 }
 
@@ -69,6 +91,15 @@ func (s *Session) refreshRole(ctx context.Context) {
 	if observed {
 		s.updateRole(ctx, next)
 	}
+}
+
+// The policy already ran. Re-evaluate only built-in guards on the newly
+// observed role and do not interrupt read-only or logout traffic.
+func (s *Session) recheckRole(ctx context.Context) error {
+	if op := current(ctx); op != nil && op.write {
+		return s.allowed(ctx, true)
+	}
+	return nil
 }
 
 func (s *Session) updateRole(ctx context.Context, next driver.LoginState) {

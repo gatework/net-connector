@@ -135,34 +135,74 @@ func (sc Script) Validate() error {
 	return err
 }
 
-// PlannedCommands validates all steps and resolves the business commands
-// known before the first response. Dialogue continuations and commands
-// requiring a future capture are not independent static requests.
-func (sc Script) PlannedCommands() ([]Command, error) {
+// ScriptPlan is an immutable compiled dialogue. Each run gets its own
+// variables, capture bindings and step results. Its zero value is invalid.
+type ScriptPlan struct {
+	name  string
+	vars  map[string]string
+	steps []compiledStep
+}
+
+// Compile validates the entire dialogue and binds commands that do not
+// depend on device output. Answers belong to the preceding question.
+func (sc Script) Compile() (ScriptPlan, error) {
 	steps, err := sc.compile()
 	if err != nil {
-		return nil, err
+		return ScriptPlan{}, err
 	}
 	known := maps.Clone(sc.Vars)
-	out := make([]Command, 0, len(steps))
-	for i, st := range steps {
-		if i == 0 || len(steps[i-1].Until) == 0 {
-			if text, err := expandVars(st.Send, known); err == nil {
-				out = append(out, Command{Text: text, Sensitive: st.Sensitive, Mode: st.Mode, Allow: st.Allow})
-			}
+	for i := range steps {
+		st := &steps[i]
+		if i == 0 || len(steps[i-1].until) == 0 {
+			// A missing variable here can only be a future capture. The
+			// syntactic pass has already checked every placeholder.
+			st.static, _ = expandVars(st.Send, known)
 		}
-		for _, sig := range st.Capture {
-			for _, name := range sig.re.SubexpNames() {
-				delete(known, name)
+		forgetOutputs(known, st.Capture)
+	}
+	return ScriptPlan{name: sc.Name, vars: maps.Clone(sc.Vars), steps: steps}, nil
+}
+
+// Checks returns masked, statically known business commands in source order.
+// Dynamic commands are checked after their captures become available.
+func (p ScriptPlan) Checks() []CommandCheck {
+	checks := make([]CommandCheck, 0, len(p.steps))
+	for i, st := range p.steps {
+		if st.static != "" {
+			cmd := st.command(st.static)
+			checks = append(checks, CommandCheck{Step: i + 1, Text: maskIf(cmd), Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Allow})
+		}
+	}
+	return checks
+}
+
+// ValidateCommands passes private copies of known commands, including
+// sensitive text, to a trusted validator. Use Checks for external policy.
+func (p ScriptPlan) ValidateCommands(validate func(Command) error) error {
+	if len(p.steps) == 0 || validate == nil {
+		return failure.New(failure.CodeInvalid, "terminal: script")
+	}
+	for _, st := range p.steps {
+		if st.static != "" {
+			if err := validate(st.command(st.static).Clone()); err != nil {
+				return err
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 type compiledStep struct {
 	ScriptStep
-	until []expect.Case
+	until  []expect.Case
+	static string
+}
+
+func (st compiledStep) command(text string) Command {
+	return Command{
+		Text: text, Sensitive: st.Sensitive, Rules: st.Rules, Allow: st.Allow,
+		Mode: st.Mode, Timeout: st.Timeout, Idle: st.Idle, Fail: st.Fail,
+	}
 }
 
 // Compile every pattern before sending the first command, including those
@@ -188,14 +228,10 @@ func (sc Script) compile() ([]compiledStep, error) {
 			return nil, fmt.Errorf("terminal: script %s step %d: %w", sc.Name, i+1, err)
 		}
 		steps[i] = step
-		for _, sig := range step.Capture {
-			for _, name := range sig.re.SubexpNames() {
-				if name != "" {
-					// A future capture is a nonempty safe word. Validate
-					// its actual value again when running this step.
-					known[name] = "x"
-				}
-			}
+		for name := range captureNames(step.Capture) {
+			// A future capture is a nonempty safe word. Its actual
+			// value must still be validated during execution.
+			known[name] = "x"
 		}
 	}
 	return steps, nil
@@ -235,6 +271,7 @@ func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
 		}
 		until[i] = expect.Case{Name: string(sig.Reason), Pattern: p}
 	}
+	st.Until = slices.Clone(st.Until)
 	return compiledStep{ScriptStep: st, until: until}, nil
 }
 
@@ -242,10 +279,19 @@ func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
 // for the first step that failed without Continue, or for a session
 // failure. Failed counts the steps that failed.
 func (s *Session) RunScript(ctx context.Context, sc Script) (ScriptResult, error) {
-	res := ScriptResult{Name: sc.Name, Vars: maps.Clone(sc.Vars)}
-	steps, err := sc.compile()
+	plan, err := sc.Compile()
 	if err != nil {
-		return res, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
+		return ScriptResult{Name: sc.Name}, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
+	}
+	return s.RunScriptPlan(ctx, plan)
+}
+
+// RunScriptPlan executes a previously compiled dialogue. The caller may
+// reuse the plan concurrently on other sessions.
+func (s *Session) RunScriptPlan(ctx context.Context, plan ScriptPlan) (ScriptResult, error) {
+	res := ScriptResult{Name: plan.name, Vars: maps.Clone(plan.vars)}
+	if len(plan.steps) == 0 {
+		return res, failure.New(failure.CodeInvalid, "terminal: script")
 	}
 	if res.Vars == nil {
 		res.Vars = map[string]string{}
@@ -255,7 +301,14 @@ func (s *Session) RunScript(ctx context.Context, sc Script) (ScriptResult, error
 		return res, err
 	}
 	defer release()
-	for i, st := range steps {
+	defer func() { s.scriptStep = 0 }()
+	for _, st := range plan.steps {
+		if !s.c.graph.supports(st.Mode) {
+			return res, failure.New(failure.CodeUnsupported, "terminal: mode").Because("unknown_mode")
+		}
+	}
+	for i, st := range plan.steps {
+		s.scriptStep = i + 1
 		sr, err := s.step(ctx, i, st, res.Vars)
 		if sr.Name != "" {
 			res.Steps = append(res.Steps, sr)
@@ -277,18 +330,25 @@ func (s *Session) step(ctx context.Context, i int, st compiledStep, vars map[str
 	if name == "" {
 		name = fmt.Sprintf("step%d", i+1)
 	}
+	sr := StepResult{Name: name}
 	text, err := expandVars(st.Send, vars)
+	forgetOutputs(vars, st.Capture)
 	if err != nil {
-		return StepResult{}, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
+		sr.Failure, sr.Reason = failure.CodeUnconfirmed, ReasonNoCapture
+		return sr, failure.New(sr.Failure, "terminal: script").Because(string(sr.Reason))
 	}
 	if err := validateLine(text); err != nil {
-		return StepResult{}, failure.Wrap(failure.CodeInvalid, "terminal: script", err)
+		sr.Failure = failure.CodeInvalid
+		return sr, failure.Wrap(sr.Failure, "terminal: script", err)
 	}
-	cmd := Command{
-		Text: text, Sensitive: st.Sensitive, Rules: st.Rules, Allow: st.Allow,
-		Mode: st.Mode, Timeout: st.Timeout, Idle: st.Idle, Fail: st.Fail,
+	cmd := st.command(text)
+	sr.Command = maskIf(cmd)
+	if s.question == "" && s.o.ValidateCommand != nil {
+		if err := s.o.ValidateCommand(ctx, cmd.Clone()); err != nil {
+			sr.Failure, sr.Reason = failure.Primary(err), Reason(failure.Reason(err))
+			return sr, err
+		}
 	}
-	sr := StepResult{Name: name, Command: maskIf(cmd)}
 	r, err := s.run(ctx, cmd, st.until...)
 	sr.Response = r
 	if err != nil {

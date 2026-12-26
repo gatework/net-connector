@@ -268,15 +268,17 @@ func TestTimeoutAfterCredentialStopsRetries(t *testing.T) {
 			return false
 		}
 	})
-	d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew, Timeout: 400 * time.Millisecond})
+	// The deadline also covers key exchange. Allow time for the loopback
+	// handshake under -race so that the blocked password callback times out.
+	d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew, Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
 	r := transport.Retrying{Dialer: counting{d, &calls}, Retries: 1, Backoff: time.Millisecond}
 	_, err = r.Dial(t.Context(), target(srv.addr), auth, transport.Window{})
-	if failure.Primary(err) != failure.CodeTimeout || calls.Load() != 1 || submissions.Load() != 1 {
-		t.Errorf("error = %v, dials = %d, submissions = %d", err, calls.Load(), submissions.Load())
+	if failure.Primary(err) != failure.CodeTimeout || transport.Retryable(err) || calls.Load() != 1 || submissions.Load() != 1 {
+		t.Errorf("error = %v, retryable = %t, dials = %d, submissions = %d", err, transport.Retryable(err), calls.Load(), submissions.Load())
 	}
 }
 

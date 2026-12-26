@@ -278,6 +278,9 @@ func (s *Server) receive(filename string, wt io.WriterTo) error {
 	s.remove(t)
 	t.finish(rec, err)
 	s.mu.Unlock()
+	if err := t.discardReleased(); err != nil {
+		return err
+	}
 	if failure.Primary(t.err) == failure.CodeLimit {
 		return errTooBig
 	}
@@ -350,103 +353,4 @@ func (l *limited) Write(p []byte) (int, error) {
 	l.left -= int64(n)
 	l.err = err
 	return n, err
-}
-
-// ticket is one reservation.
-type ticket struct {
-	s          *Server
-	name       string
-	spool      string
-	peer       netip.Addr
-	expires    time.Time
-	claimed    bool // guarded by s.mu
-	committing bool // guarded by s.mu
-
-	once sync.Once
-	done chan struct{}
-	rec  transfer.Receipt
-	err  error
-}
-
-func (t *ticket) File() string { return t.name }
-
-// Wait blocks until the upload completes, ctx ends or the reservation
-// expires. A commit in progress can publish a receipt after a timeout.
-// A later Wait returns that receipt once published.
-func (t *ticket) Wait(ctx context.Context) (transfer.Receipt, error) {
-	// Once published, a receipt belongs to the caller even if its wait
-	// context has since expired.
-	select {
-	case <-t.done:
-		return t.rec, t.err
-	default:
-	}
-	timer := time.NewTimer(t.expires.Sub(t.s.o.Now()))
-	defer timer.Stop()
-	var waitErr error
-	select {
-	case <-t.done:
-		return t.rec, t.err
-	case <-ctx.Done():
-		code := failure.CodeCancelled
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			code = failure.CodeTimeout
-		}
-		waitErr = failure.Wrap(code, "tftp: wait", ctx.Err())
-	case <-timer.C:
-		t.abort(failure.New(failure.CodeTimeout, "tftp: reservation expired"))
-		waitErr = failure.New(failure.CodeTimeout, "tftp: wait")
-	}
-	// Prefer a result published concurrently with expiry or cancellation.
-	// Once commit starts, abort cannot finish the ticket for us.
-	select {
-	case <-t.done:
-		return t.rec, t.err
-	default:
-		return transfer.Receipt{}, waitErr
-	}
-}
-
-// Cancel stops an upload until it starts committing the verified file.
-func (t *ticket) Cancel() {
-	t.abort(failure.New(failure.CodeCancelled, "tftp: reservation cancelled"))
-}
-
-func (t *ticket) abort(err error) {
-	t.s.mu.Lock()
-	defer t.s.mu.Unlock()
-	if t.committing {
-		return
-	}
-	// An in-flight upload has its own private spool and cannot publish
-	// after cancellation. Its eventual cleanup checks the ticket identity.
-	t.s.remove(t)
-	t.finish(transfer.Receipt{}, err)
-}
-
-// beginCommit orders cancellation and publication under the same lock.
-// The filesystem sync and rename then run without blocking other tickets.
-func (t *ticket) beginCommit() error {
-	t.s.mu.Lock()
-	defer t.s.mu.Unlock()
-	select {
-	case <-t.done:
-		return t.err
-	default:
-	}
-	if t.s.closed {
-		return failure.New(failure.CodeClosed, "tftp: server closed")
-	}
-	if !t.s.o.Now().Before(t.expires) {
-		return failure.New(failure.CodeTimeout, "tftp: reservation expired")
-	}
-	t.committing = true
-	return nil
-}
-
-func (t *ticket) finish(rec transfer.Receipt, err error) {
-	t.once.Do(func() {
-		t.rec, t.err = rec, err
-		close(t.done)
-	})
 }

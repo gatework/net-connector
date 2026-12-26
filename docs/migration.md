@@ -1,5 +1,39 @@
 # net-connector 迁移指南
 
+## 从 v0.23.0 升级到 v0.24.0
+
+使用 `expect v0.10.0` 和 `netops v0.26.0`。应用继续通过工厂注入录像。`connector.NewDialerFromEnv` 仍可用。使用 `bootstrap.EnvironmentPort` 时，普通连接可共享拨号器，经 `WithCredentialFile` 固定部署凭据的调用单独组装且不录像。
+
+| 原调用或做法 | 新入口 |
+| --- | --- |
+| 环境构造后自行核对提示符 | 构造时传入 `bootstrap.WithIdentity(connector.IdentityEnforce)`。 |
+| 自行包装驱动或复制厂商实现以匹配别名 | `Registry.WithAliases` 返回新注册表，保留原有能力。 |
+| 应用解析终端语法或构造 `terminal.Response` | `driver.ReadConfigPlan(d)` 提供有序的 `Commands()` 和单步归档核验 `Verify(command, prompt, body)`。多步读取需运行完整过程。内建平台无提示符的旧资料仍可用 `bootstrap.CleanConfig`。 |
+
+启用强制身份校验后，先检查清单设备名和提示符主机名是否一致。身份无法证明时仍可读取，变更会被拒绝。详情见[设计说明](design.md)。
+
+### 本轮调用方切换
+
+`ops.Dialer`、`ops.Session`、`ops.ConfigReader` 不变。新增字段的结构体应采用具名字段构造。
+
+| 旧用法 | 迁移与约束 |
+| --- | --- |
+| 在策略、观察回调中读取 `ctx.Value` 或原始取消原因 | 在调用前使用 `connector.WithCorrelationID`，从 `Check`、`Event` 取 `CorrelationID`。仅允许 1 至 64 位 ASCII 字母、数字、点、下划线和连字符。其他值清空。每个会话与操作还有独立的 ID |
+| `Script.PlannedCommands()` | 先 `plan, err := sc.Compile()`，用 `plan.Checks()` 查看已遮蔽的静态命令和原始步骤号，用 `RunScriptPlan` 执行。外部策略不能绑定接收原文的 `ValidateCommands`。使用连接器时继续调用 `Session.RunScript` |
+| 对零值 `Response` 调用 `OK()` | 现在返回 false。收到响应也要检查返回错误，尤其是 `ExpectMode` 落点异常 |
+| 用 `Write`、`Run`、脚本或候选正文发送锁、提交、退出等控制命令 | 候选平台仅允许驱动确认的普通读取走原始入口，不支持 `Until` 续答。私有候选使用 `Load`、`Commit`、`Discard`。Junos 正文仅允许 set、delete、activate、deactivate，PAN-OS 仅允许 set、delete。未配对引号、控制字符、分号、管道、与号、尖括号、反斜杠、反引号及花括号均拒绝 |
+| `ConfirmCommit(ctx)`、驱动 `ConfirmProcedure()` | 使用 `proof, ok := s.PendingProof()` 保存原提交证明，复核设备后调用 `s.ConfirmCommit(ctx, proof)`。驱动 `ConfirmProcedure(commitID)` 必须能按 ID 条件确认且回显同一 ID。旧的时间、账号与倒计时不足以构造证明。内建 Junos 只支持普通提交，不要自动降级 |
+| `Apply` 或 `Commit` 直接操作 PAN-OS | 先 `PreflightSharedCommit` 和 `PreflightSharedLocks`。业务侧管理审批、配置版本与归属，`LockShared` 接受 `driver.SharedLock`，`CommitShared` 接受 `[]change.Command`。连接器无法替调用方确认双锁。发现失锁或不明结果时停止，禁止重放 |
+| 只检查 `Saved`、`RolledBack`、`Commit` | 同时检查 `err`、`NeedsReview()`、`CheckpointStage`、`SaveStage`、`RollbackStage`、`CommitStage`。空指针表示无该阶段回执。已证明的效果即使清理报错也要保留 |
+| `transport.FetcherOf(d)` | 使用 `transport.Dial(ctx, d, target, auth, window)` 返回的 `Connection.Fetcher`，或由自定义拨号器显式设置。禁止回退到未拨通的端点 |
+| 备份报错后直接忽略返回对象 | 先检查 `Backup.SaveStage`。可恢复 TFTP 通过 `WaitReceipt(ctx)` 领取迟到文件或 `ReleaseReceipt()` 放弃。仅在当前进程中有效。已交接的文件包含校验失败时的 `Received.Path`，清理由调用方负责，重复领取同一路径不产生新文件 |
+
+### 升级顺序
+
+1. 固定上述正式版本与本模块 v0.24.0，先编译所有使用公开接口的包。传输、脚本、策略与候选接口的迁移应在同一应用版本完成。
+2. 检查现有待确认提交，在原有流程内核实归属并完成处置。不能用历史倒计时生成证明。检查 PAN-OS 双锁持有者和候选差异后再恢复写入。
+3. 调用方先做只读对照，再演练写入中断、部分成功与回执迟到。独立构建使用 `GOWORK=off make check`，与跨仓联测分开记录。
+
 ## 应用接管会话录像
 
 `net-connector v0.23.0` 使用 `expect v0.9.0` 提供的 `WithTap` 和 `WithRedaction`。旧版环境变量不会自动创建文件或写入环境数据库。已有文件由应用保管。
@@ -54,7 +88,7 @@ GOWORK=off go get github.com/gatework/netops@v0.25.0 github.com/gatework/net-con
 | 自定义 `transport.Dialer.Dial` 直接返回流 | 返回 `transport.Connection{Stream: stream, PasswordUsed: used}`。只有目标登录密码已交付时设置 `used`。失败时释放资源，认证后错误用 `transport.AfterAuthentication` 包装。 |
 | `terminal.Options.Guard` 取得完整命令，`Observe` 无上下文 | 使用 `func(context.Context, terminal.CommandCheck) error` 和 `func(context.Context, terminal.Event)`。协议应答不进入策略。自建终端需传入 `terminal.Credentials.PasswordUsed`。 |
 | 直接修改内建厂商对象的嵌入字段 | 通过厂商构造函数或 `vendors.Builtin().Lookup` 获取驱动。用 `driver.Override` 编辑独立语法副本，用 `driver.As[T]` 查询可选能力。 |
-| 用 `Show` 执行锁定、变更或未知命令 | 将变更送至 `Write`、`Apply` 或受守卫的 `Run`。确认读命令有驱动规则及对话证据，再加入读取清单。未经确认的读取会返回 `not_read_only`，写保护可能更早拒绝。 |
+| 用 `Show` 执行锁定、变更或未知命令 | 运行配置平台通过 `Write`、`Apply` 或受守卫的 `Run` 变更。候选平台使用上文的专用事务入口。确认读命令有驱动规则及对话证据，再加入读取清单。未经确认的读取会返回 `not_read_only`，写保护可能更早拒绝。 |
 | `bootstrap.OpenConfigurations(ctx, env, profile)` | `collection.OpenConfigurations(ctx, env, profile, ncboot.EnvironmentPort(env, profile))`。类型改为 `*collection.Configurations`，访问清单用 `Inventory()`。仅离线读可传 nil 拨号器。 |
 | `Configurations.Collect` 依赖具体会话，或自行断言 `ConfigCapture` | 回调参数改为 `ops.Session`，附加证据用 `ReadAnnotated`。调用 `ops.CaptureConfig(ctx, s)` 获取校验后的文本和原始采集证据。能力缺失直接报告不支持。 |
 
@@ -81,7 +115,7 @@ for _, d := range source.Inventory().All() {
 - 用 `Session.Preflight` 预审独立的 `Write` 调用及可选检查点、保存。先申请业务锁再调用 `Apply` 的流程，改为先调用 `PreflightApply`。两者均不发送设备字节。实际操作重复核验，不能把预审成功当作长期授权。
 - `apply.Run` 在实时基线检查后对可选 `apply.WritePreparer` 传入命令副本。演练和已满足的计划跳过该阶段。`ops.Deploy` 对实现 `ops.Preflighter` 的会话在创建检查点前执行预审。
 - 敏感行须由生产方标记 `Sensitive`。策略看见 `secret.Mask`。候选整体提交接口仅接受普通字符串，带敏感标记的整批候选提交会被拒绝。不要清掉标记继续发送。
-- 对 `ApplyReport` 使用 `Accepted()`、`Rejected`、`Unanswered()` 和 `Commit`。发送后断线时结合写入回执和最终配置复查。已收到待确认提交证据时保留 `Deadline`，另行校验后才调用 `ConfirmCommit`。
+- 对 `ApplyReport` 使用 `Accepted()`、`Rejected`、`Unanswered()` 和 `Commit`。发送后断线时结合写入回执和最终配置复查。取得待确认提交的完整 `CommitProof` 后，另行校验再调用 `ConfirmCommit(ctx, proof)`。
 - 事件处理须并发安全、迅速返回。跨 goroutine 到达顺序以同一会话的 `Sequence` 为准。禁止从回调重入该会话。观察默认关闭，无新增事件持久化。详见 [ADR 0004](adr/0004-lifecycle.md)。
 
 ## 按仓库切换
@@ -94,10 +128,10 @@ for _, d := range source.Inventory().All() {
 | fabric | 使用共享配置源，在创建检查点前核对整批命令和保存，真正下发时复核。 |
 | firemon | 配置、版本和 HA 角色来自同一会话。运行配置预审包含保存。原有候选隔离要求继续有效。 |
 | bam-cli | 从传输结果接管流，继续由调用方关闭。 |
-| baseline | 配置源迁移。PAN-OS 加锁与解锁走显式敏感写入，检查锁所有权，并在申请锁前预审真实提交。 |
+| baseline | 配置源迁移。PAN-OS 加锁与解锁走 `LockShared`，检查双锁所有权，并在申请锁前预审真实提交。 |
 | swtele | 统一使用 `ops.CaptureConfig`，保留部分采集结果。 |
 | netops-cli | 整批脚本标为敏感，预审先于首条写入意图，部署后仍做配置回读。 |
-| motor | 通过连接器执行整批脚本，直接使用终端的写入证据。读取回执也检查驱动权限。 |
+| motor | 通过连接器执行整批脚本，直接使用终端的写入证据。读取回执也检查驱动权限。未能证明共享候选隔离时仅评估，拒绝下发。 |
 | net-mcp | 间接依赖构建检查，无源码变更。 |
 
 ## 验证与发布顺序
@@ -112,7 +146,7 @@ GOWORK=off make check
 GOWORK=off make fuzz
 ```
 
-1. 先验证 netops 和 net-connector 各自的固定依赖，联调所有新源码。多模块工作区的测试不能代替单模块架构检查。
-2. 获得发布授权后先发布 netops，再让 net-connector 固定该正式版本并发布。保留已有 expect 正式依赖。每个模块都运行 `go mod tidy` 与 `GOWORK=off make check`。
-3. 同一升级窗口先更新 wireless、fabric、firemon、bam-cli，再更新依赖它们的 baseline、swtele、motor，然后更新 netops-cli 和间接依赖 net-mcp。用真实已发布版本更新依赖，发布分支不保留本地替换。
+1. 先验证上游各自的固定依赖，联调所有新源码。多模块工作区的测试不能代替单模块架构检查。
+2. 本版沿用 netops v0.26.0。先发布 expect v0.10.0，再让 net-connector 固定该正式版本并发布。每个模块都运行 `go mod tidy` 与 `GOWORK=off make check`。
+3. 各应用按实际导入的包验证兼容性。先迁移仍依赖旧录像接口的包，再统一升级依赖它们的聚合工具。用真实已发布版本更新依赖，发布分支不保留本地替换。
 4. 每一层用 `GOWORK=off go list -m all` 核对最终选择的版本。出现不一致时暂停切换，回退整套依赖与二进制。已下发的变更按执行记录和设备回读处理，不能因软件回退而重放命令。

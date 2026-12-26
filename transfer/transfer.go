@@ -37,6 +37,19 @@ type Reservation interface {
 	Cancel()
 }
 
+// RecoverableReservation allows the owner to settle an upload that passed
+// its commit point before Cancel. Wait can be retried after cancellation or
+// timeout. Successful Wait transfers ownership of the file to the caller.
+// Release abandons an unclaimed file, even if it has yet to be published.
+// Wait and Release are safe to race. A delivered file is never removed by
+// Release. Other receivers must dispose of undelivered uploads themselves.
+//
+//nolint:iface // optional handoff between the TFTP receiver and connector.Backup
+type RecoverableReservation interface {
+	Reservation
+	Release() error
+}
+
 // Receiver receives device uploads.
 type Receiver interface {
 	// Address is the server address as the devices reach it.

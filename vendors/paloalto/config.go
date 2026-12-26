@@ -10,26 +10,19 @@ import (
 
 const configBodyStep = 3
 
-// configSteps read the running configuration in set format. "show" in
-// configuration mode prints the candidate, so it is only the running
-// configuration when "show config diff" is empty before and after it.
-var configSteps = []string{
-	"set cli config-output-format set",
-	"show config diff",
-	"configure",
-	"show",
-	"exit",
-	"show config diff",
-}
-
-// ConfigSteps returns the guarded set-format read.
+// ConfigSteps reads the running configuration in set format. "show" in
+// configuration mode prints the candidate, so both operational diffs
+// must be empty. A mode drift invalidates the read at that step.
 func (PANOS) ConfigSteps() []terminal.Command {
-	out := make([]terminal.Command, len(configSteps))
-	for i, c := range configSteps {
-		out[i] = terminal.Command{Text: c}
+	const op, config = terminal.ModePrivileged, terminal.ModeConfig
+	return []terminal.Command{
+		{Text: "set cli config-output-format set", Mode: op, RequireMode: op, ExpectMode: op},
+		{Text: "show config diff", Mode: op, RequireMode: op, ExpectMode: op},
+		{Text: "configure", Mode: op, RequireMode: op, ExpectMode: config},
+		{Text: "show", Timeout: configTimeout, Mode: config, RequireMode: config, ExpectMode: config},
+		{Text: "exit", Mode: config, RequireMode: config, ExpectMode: op},
+		{Text: "show config diff", Mode: op, RequireMode: op, ExpectMode: op},
 	}
-	out[configBodyStep].Timeout = configTimeout
-	return out
 }
 
 // ConfigBodyStep identifies the candidate response guarded by the two diffs.
@@ -41,8 +34,8 @@ var ErrUncommitted = fmt.Errorf("%w: candidate has uncommitted changes", driver.
 
 // CleanConfig requires both diffs to be empty and the body of "show" to be
 // complete set commands.
-func (PANOS) CleanConfig(rs []terminal.Response) (string, error) {
-	if len(rs) != len(configSteps) {
+func (p PANOS) CleanConfig(rs []terminal.Response) (string, error) {
+	if len(rs) != len(p.ConfigSteps()) {
 		return "", fmt.Errorf("%w: configuration read has %d responses", driver.ErrUnsupported, len(rs))
 	}
 	for _, i := range []int{1, 5} {

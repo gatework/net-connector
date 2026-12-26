@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
+	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/vendors"
@@ -104,19 +106,77 @@ func TestNewDialer_RejectsUnknownIdentityPolicy(t *testing.T) {
 	}
 }
 
-// A truncated prompt hostname matches the inventory name.
-func TestIdentityPrefix(t *testing.T) {
+type abbreviatedHost struct{ driver.Driver }
+
+func (abbreviatedHost) PromptTruncation() (int, *regexp.Regexp) {
+	return 6, regexp.MustCompile(`(?m)^System: (?P<host>[^\s]+)\r?$`)
+}
+
+func TestIdentityEnforcePromptEvidence(t *testing.T) {
 	t.Parallel()
-	o := options(t, connectortest.NewDialer(t, append(append([]step{}, h3cLogin...),
-		reply("clock protocol none\n", "clock protocol none\r\n<core-1>"), connectortest.Hangup("quit\n"))))
+	for _, tc := range []struct {
+		test, request, banner string
+		declared, allowed     bool
+	}{
+		{"exact", "CORE-1", "", false, true},
+		{"longer number", "core-10", "", false, false},
+		{"unconfirmed prefix", "core-1.dc1", "", false, false},
+		{"empty inventory", "", "", false, false},
+		{"no platform rule", "core-1.dc1", "System: core-1.dc1\r\n", false, false},
+		{"no banner proof", "core-1.dc1", "", true, false},
+		{"wrong identity", "core-1.dc1", "System: core-1.dc2\r\n", true, false},
+		{"ambiguous", "core-1.dc1", "System: core-1.dc1\r\nSystem: core-1.dc2\r\n", true, false},
+		{"corroborated", "CORE-1.dc1", "System: core-1.dc1\r\n", true, true},
+	} {
+		t.Run(tc.test, func(t *testing.T) {
+			t.Parallel()
+			script := []step{send(tc.banner + "<core-1>"), reply("screen-length disable\n", "\r\n<core-1>")}
+			if tc.allowed {
+				script = append(script, reply("clock protocol none\n", "\r\n<core-1>"))
+			}
+			script = append(script, connectortest.Hangup("quit\n"))
+			o := options(t, connectortest.NewDialer(t, script))
+			o.Identity = connector.IdentityEnforce
+			if tc.declared {
+				base, err := o.Registry.Lookup("h3c")
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.Registry, err = driver.NewRegistry(abbreviatedHost{base})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			d, err := connector.NewDialer(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dv := dev("h3c")
+			dv.Name = tc.request
+			opErr, closeErr := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
+				return s.Write(ctx, change.Command{Text: "clock protocol none"})
+			})
+			if closeErr != nil || tc.allowed && opErr != nil || !tc.allowed && failure.Reason(opErr) != "identity_mismatch" {
+				t.Fatal(opErr, closeErr)
+			}
+		})
+	}
+}
+
+func TestIdentityEnforceHostlessPrompt(t *testing.T) {
+	t.Parallel()
+	o := options(t, connectortest.NewDialer(t, []step{send(">> Main# ")}))
 	o.Identity = connector.IdentityEnforce
-	d, _ := connector.NewDialer(o)
-	dv := dev("h3c")
-	dv.Name = "CORE-1.dc1.example.net"
+	d, err := connector.NewDialer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dv := dev("radware")
+	dv.Name = "lb"
 	opErr, closeErr := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
-		return s.Write(ctx, change.Command{Text: "clock protocol none"})
+		return s.Write(ctx, change.Command{Text: "change"})
 	})
-	if code(opErr) == failure.CodeDrifted || closeErr != nil {
+	if closeErr != nil || failure.Reason(opErr) != "identity_mismatch" {
 		t.Fatal(opErr, closeErr)
 	}
 }

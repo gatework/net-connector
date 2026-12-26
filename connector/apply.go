@@ -37,7 +37,7 @@ type ConfigSet struct {
 	Save bool
 	// Checkpoint names a checkpoint to take before the first line.
 	Checkpoint string
-	// Commit configures candidate platforms (Junos, PAN-OS).
+	// Commit configures private candidate platforms. Shared candidates require CommitShared.
 	Commit driver.CommitOptions
 }
 
@@ -54,6 +54,12 @@ type LineResult struct {
 
 // ApplyReport is what Apply did.
 type ApplyReport struct {
+	// Procedure summaries retain evidence even if a later stage fails.
+	CheckpointStage *StageResult `json:"checkpoint_stage,omitempty"`
+	RollbackStage   *StageResult `json:"rollback_stage,omitempty"`
+	SaveStage       *StageResult `json:"save_stage,omitempty"`
+	CommitStage     *StageResult `json:"commit_stage,omitempty"`
+
 	// Lines are the lines sent, in order; lines after a stop are absent.
 	// Candidate platforms report no lines: the commit is atomic.
 	Lines      []LineResult `json:"lines,omitempty"`
@@ -81,10 +87,33 @@ func (r ApplyReport) Accepted() int {
 
 // Unanswered reports a command whose write entered the transport without a device verdict.
 func (r ApplyReport) Unanswered() bool {
+	for _, stage := range r.stages() {
+		if stage != nil && stage.Unanswered {
+			return true
+		}
+	}
 	if r.Commit != nil && slices.ContainsFunc(r.Commit.Responses, func(x terminal.Response) bool { return x.Verdict == terminal.Unanswered }) {
 		return true
 	}
 	return slices.ContainsFunc(r.Lines, func(l LineResult) bool { return l.Verdict == terminal.Unanswered })
+}
+
+// NeedsReview reports uncertain writes, missing proof or a pending commit.
+// Always inspect the returned error and individual results for known failures.
+func (r ApplyReport) NeedsReview() bool {
+	if r.Unanswered() || !r.Deadline.IsZero() {
+		return true
+	}
+	for _, stage := range r.stages() {
+		if stage != nil && stage.NeedsReview() {
+			return true
+		}
+	}
+	return false
+}
+
+func (r ApplyReport) stages() [4]*StageResult {
+	return [4]*StageResult{r.CheckpointStage, r.SaveStage, r.RollbackStage, r.CommitStage}
 }
 
 // Apply validates the entire block before taking a checkpoint or sending
@@ -107,14 +136,19 @@ func (s *Session) Apply(ctx context.Context, set ConfigSet) (result ApplyReport,
 		return ApplyReport{}, err
 	}
 	if plan.commit != nil {
-		rec, err := s.runCommit(ctx, *plan.commit, set.Commit)
+		rec, err := s.commitPlan(ctx, plan.commit, set.Commit)
 		current(ctx).confirmed, current(ctx).pending = rec.Evidence != "", !rec.Deadline.IsZero()
 		return candidateReport(rec, err), err
 	}
-	return s.applyRunning(ctx, set)
+	return s.applyRunning(ctx, plan)
 }
 
-type applyPlan struct{ commit *terminal.Procedure }
+type applyPlan struct {
+	runningPlan
+
+	set    ConfigSet
+	commit *procedurePlan
+}
 
 // Both PreflightApply and Apply check this exact plan before any mutation.
 // A nil procedure denotes a platform with a running configuration.
@@ -123,78 +157,89 @@ func (s *Session) prepareApply(ctx context.Context, set ConfigSet) (applyPlan, e
 	if err := s.allowed(ctx, true); err != nil {
 		return applyPlan{}, err
 	}
-	plan, err := s.validateSet(set)
-	if err != nil {
+	cm, commits := driver.As[driver.Committer](s.drv)
+	if err := s.validateSet(set, commits); err != nil {
 		return applyPlan{}, err
 	}
-	mode := terminal.ModeAny
-	if plan.commit == nil {
-		mode = terminal.ModeConfigSub
-	}
-	if err := s.plan(ctx, changeLines(set.Lines, mode)); err != nil {
-		return applyPlan{}, err
-	}
-	if plan.commit != nil {
-		return plan, s.planProcedure(ctx, OpCommit, *plan.commit, true)
-	}
-	if err := s.planExtras(ctx, set.Checkpoint, set.Save); err != nil {
-		return applyPlan{}, err
-	}
-	if set.OnError == RollbackOnError {
-		cp, _ := driver.As[driver.Checkpointer](s.drv)
-		rollback, err := cp.RollbackProcedure(set.Checkpoint)
+	plan := applyPlan{set: set}
+	if commits {
+		p, err := s.buildCommit(cm, set)
 		if err != nil {
-			return applyPlan{}, failure.Wrap(failure.CodeInvalid, "connector: rollback", err)
+			return applyPlan{}, err
 		}
-		return applyPlan{}, s.planProcedure(ctx, OpRollback, rollback, true)
+		// Detach any driver-owned slices before even the outer policy runs.
+		p = freeze(p)
+		if err := s.plan(ctx, changeLines(set.Lines, terminal.ModeAny)); err != nil {
+			return applyPlan{}, err
+		}
+		plan.commit, err = s.reviewProcedure(ctx, OpCommit, p, true)
+		return plan, err
 	}
-	return applyPlan{}, nil
+	if err := s.plan(ctx, changeLines(set.Lines, terminal.ModeConfigSub)); err != nil {
+		return applyPlan{}, err
+	}
+	var err error
+	plan.runningPlan, err = s.planExtras(ctx, set.Checkpoint, set.Save)
+	if err == nil && set.OnError == RollbackOnError {
+		plan.rollback, err = s.planCheckpoint(ctx, OpRollback, set.Checkpoint)
+	}
+	return plan, err
 }
 
-func (s *Session) validateSet(set ConfigSet) (applyPlan, error) {
+func (s *Session) validateSet(set ConfigSet, commits bool) error {
 	if len(set.Lines) == 0 {
-		return applyPlan{}, failure.New(failure.CodeInvalid, "connector: apply").Because("empty")
+		return failure.New(failure.CodeInvalid, "connector: apply").Because("empty")
 	}
 	if set.OnError > RollbackOnError || set.Commit.Confirm < 0 {
-		return applyPlan{}, failure.New(failure.CodeInvalid, "connector: apply").Because("invalid_options")
+		return failure.New(failure.CodeInvalid, "connector: apply").Because("invalid_options")
 	}
-	cm, commits := driver.As[driver.Committer](s.drv)
+
 	if set.OnError == RollbackOnError && (commits || set.Checkpoint == "" || !s.CanCheckpoint()) {
-		return applyPlan{}, failure.New(failure.CodeUnsupported, "connector: apply").Because("rollback_needs_checkpoint")
+		return failure.New(failure.CodeUnsupported, "connector: apply").Because("rollback_needs_checkpoint")
 	}
 	if !commits {
-		if set.Commit != (driver.CommitOptions{}) {
-			return applyPlan{}, failure.New(failure.CodeUnsupported, "connector: apply").Because("commit_options")
+		if s.candidatePlatform {
+			return candidateControl()
 		}
-		return applyPlan{}, nil
+		if set.Commit != (driver.CommitOptions{}) {
+			return failure.New(failure.CodeUnsupported, "connector: apply").Because("commit_options")
+		}
+		return nil
 	}
 	if set.Checkpoint != "" {
-		return applyPlan{}, failure.New(failure.CodeUnsupported, "connector: apply").Because("candidate_checkpoint")
+		return failure.New(failure.CodeUnsupported, "connector: apply").Because("candidate_checkpoint")
 	}
 	if set.OnError == ContinueOnError {
-		return applyPlan{}, failure.New(failure.CodeUnsupported, "connector: apply").Because("candidate_is_atomic")
+		return failure.New(failure.CodeUnsupported, "connector: apply").Because("candidate_is_atomic")
 	}
-	if err := s.checkCommitOptions(set.Commit); err != nil {
-		return applyPlan{}, err
-	}
+	return s.checkCommitOptions(set.Commit)
+}
+
+func (s *Session) buildCommit(cm driver.Committer, set ConfigSet) (terminal.Procedure, error) {
 	body := make([]string, len(set.Lines))
 	for i, l := range set.Lines {
 		if l.Sensitive {
-			return applyPlan{}, failure.New(failure.CodeUnsupported, "connector: apply").Because("sensitive_commit")
+			return terminal.Procedure{}, failure.New(failure.CodeUnsupported, "connector: apply").Because("sensitive_commit")
 		}
 		body[i] = l.Text
 	}
+	if err := s.checkCommitBody(body); err != nil {
+		return terminal.Procedure{}, err
+	}
 	p, err := cm.CommitProcedure(body, set.Commit)
 	if err != nil {
-		return applyPlan{}, failure.Wrap(failure.CodeInvalid, "connector: commit", err)
+		return terminal.Procedure{}, failure.Wrap(failure.CodeInvalid, "connector: commit", err)
 	}
-	return applyPlan{commit: &p}, nil
+	return p, nil
 }
 
-func (s *Session) applyRunning(ctx context.Context, set ConfigSet) (ApplyReport, error) {
+func (s *Session) applyRunning(ctx context.Context, plan applyPlan) (ApplyReport, error) {
+	set := plan.set
 	var rep ApplyReport
-	if set.Checkpoint != "" {
-		if err := s.checkpoint(ctx, OpCheckpoint, set.Checkpoint, driver.Checkpointer.CheckpointProcedure); err != nil {
+	if plan.checkpoint != nil {
+		stage, err := s.executeStage(ctx, plan.checkpoint)
+		rep.CheckpointStage = &stage
+		if err != nil {
 			return rep, err
 		}
 		rep.Checkpoint = set.Checkpoint
@@ -202,20 +247,22 @@ func (s *Session) applyRunning(ctx context.Context, set ConfigSet) (ApplyReport,
 	first, err := s.applyLines(ctx, set, &rep)
 	err = s.leave(ctx, err)
 	if first != "" {
-		if err == nil && set.OnError == RollbackOnError {
-			err = s.checkpoint(ctx, OpRollback, set.Checkpoint, driver.Checkpointer.RollbackProcedure)
-			rep.RolledBack = err == nil
+		if err == nil && plan.rollback != nil {
+			var stage StageResult
+			stage, err = s.executeStage(ctx, plan.rollback)
+			rep.RollbackStage = &stage
+			rep.RolledBack = stage.Status == StageConfirmed
 		}
 		return rep, errors.Join(rejectedBecause(first), err)
 	}
 	if err != nil {
 		return rep, err
 	}
-	if set.Save {
-		if err := s.save(ctx); err != nil {
-			return rep, err
-		}
-		rep.Saved = true
+	if plan.save != nil {
+		stage, err := s.executeStage(ctx, plan.save)
+		rep.SaveStage = &stage
+		rep.Saved = stage.Status == StageConfirmed
+		return rep, err
 	}
 	return rep, nil
 }
@@ -247,7 +294,7 @@ func (s *Session) applyLines(ctx context.Context, set ConfigSet, rep *ApplyRepor
 }
 
 func appendLine(lines []LineResult, index int, display string, r terminal.Response, err error) []LineResult {
-	if err != nil && r.Verdict != terminal.Unanswered {
+	if r.Command == "" {
 		return lines
 	}
 	return append(lines, LineResult{WriteReceipt: r.WriteReceipt, Line: index + 1, Command: display,
@@ -259,48 +306,13 @@ func candidateReport(rec terminal.Receipt, err error) ApplyReport {
 	if rec.Procedure != "" {
 		rep.Commit = &rec
 	}
-	rep.Saved = err == nil || rec.Evidence == "commit_ok" || rec.Evidence == "commit_pending"
+	stage := stageOf(rec, err)
+	rep.CommitStage = &stage
+	rep.Saved = stage.Status == StageConfirmed || stage.Status == StagePending
 	rep.Deadline = rec.Deadline
 	return rep
 }
 
 func rejectedBecause(r terminal.Reason) error {
 	return failure.New(failure.CodeRejected, "connector: apply").Because(string(r))
-}
-
-// RunScript runs an interactive script. A step with a configurable reply,
-// a continued dialogue or a template whose final command is unknown needs
-// a writable session, as does any step the platform classifies as a change.
-func (s *Session) RunScript(ctx context.Context, sc terminal.Script) (result terminal.ScriptResult, err error) {
-	if s.instrumented() {
-		sc = sc.Clone()
-	}
-	ctx, done, err := s.acquire(ctx, OpScript, false)
-	if err != nil {
-		return terminal.ScriptResult{}, err
-	}
-	defer func() { done(err) }()
-
-	write := slices.ContainsFunc(sc.Steps, func(st terminal.ScriptStep) bool {
-		return len(st.Until) > 0 || len(terminal.Placeholders(st.Send)) > 0 ||
-			s.changesCommand(terminal.Command{Text: st.Send, Mode: st.Mode, Rules: st.Rules, Allow: st.Allow})
-	})
-	if err := s.allowed(ctx, write); err != nil {
-		return terminal.ScriptResult{}, err
-	}
-	var cmds []terminal.Command
-	if len(s.life.policies) > 0 {
-		cmds, err = sc.PlannedCommands()
-		if err != nil {
-			return terminal.ScriptResult{}, failure.Wrap(failure.CodeInvalid, "connector: script", err)
-		}
-	}
-	res := terminal.ScriptResult{Name: sc.Name}
-	err = s.op(ctx, OpScript, cmds, write, func(ctx context.Context) error {
-		var err error
-		res, err = s.t.RunScript(ctx, sc)
-		current(ctx).failedSteps = res.Failed
-		return s.leave(ctx, err)
-	})
-	return res, err
 }

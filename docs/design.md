@@ -55,14 +55,15 @@
 - **登出**：Close 先回到非配置模式（Junos 独占候选经 `discard_uncommitted` 丢弃），再发送 `Grammar.Logout` 并等待设备挂断（最多 3 秒），然后关流。
 - **写保护**：`guardWrite` 统一拦截 HA 备机与身份不符的会话。两类会话均可读取和导出配置。TFTP 或 SFTP 备份显式启用 `Save` 时，先检查会话写权限。
 - **批量下发**（`Session.Apply`）：
-  - 候选平台：原子提交。
+  - 私有候选按规程加载和提交。共享候选经业务工具验证双锁和配置后走 `CommitShared`。
   - 其余平台：进入一次配置模式，以 `ModeConfigSub` 逐行发送（保持在当前子视图），记录每一行的判定，按 Stop/Continue/Rollback 策略处理，离开配置模式后可选保存。
 - **交互脚本**（`terminal.Script`，YAML 见 `script`）：每步复用终端引擎，支持 Expect/Reject 签名、Capture 变量和 `{{.var}}` 占位。涉及配置模式、自定义应答、对话续接、命令模板或未经驱动确认的只读命令时，整个脚本需要可写会话。
 - **规程捕获**（`Command.Capture`）：步骤间以 `{name}` 传递安全单词，如 Comware/VRP 的启动文件名。
 - **备份**（`Session.Backup`）：
   - ViaSession 读取并校验结尾行。
-  - ViaSFTP 经会话的 SSH 传输另开一条连接（`transport.Fetcher`，`transport/ssh` 用 pkg/sftp 实现，设备没有 SFTP 子系统时在同一连接上改用 `scp -f` 源协议，`FetcherOf` 可穿透 Retrying/Fallback），拉取运维指定的设备文件路径（必须是安全单词，由运维给出，不做厂商路径假设），大小受 `MaxOutput` 约束，回执含字节数与 SHA-256。
+  - ViaSFTP 使用成功拨号返回的 `transport.Connection.Fetcher`。内建 SSH 通过 SFTP 拉取，目标无子系统时在同一连接上使用 SCP。控制行限 4 KiB，最终 ACK 必须完整。文件路径由运维指定，大小受 `MaxOutput` 约束，回执保留字节数与摘要。
   - ViaTFTP 在可选保存前预约上传并验证导出参数。支持自选文件名的设备使用 `transfer.Receiver`。PAN-OS 发送 `running-config.xml`，需要实现 `transfer.FixedReceiver` 的接收端和明确的来源地址。不同来源可并行发送同名文件，每次上传拥有独立的本地文件。设备回显的目标文件名和字节数须与预约、接收端回执一致。返回配置前按回执核对落盘文件的长度和 SHA-256。旧接收端省略摘要时仍核对长度。
+- **强制身份核验**。清单名和提示符主机名必须完整匹配（忽略大小写）。截断只接受驱动声明的长度，且本次登录横幅中必须有唯一的完整名称证据。无法证明时只允许读取。
 - **身份、传输、并发**：`Options.Identity`、`TransportFor`/`PortFor`、`transport.Fallback`（仅认证前降级）、`PerDevice`。
 - **自动识别**（`Dialer.Detect`）：合并各平台的登录与提示符方言登录一次，按注册表顺序发送各个不同的 `driver.Fingerprint` 探测命令。
 
@@ -81,7 +82,7 @@
   - `ModeSpec.Exclude` 用于在提示符表达式重叠时重新归类模式。
   - 旧的 `Privilege`/`Config` 会派生出等价的图；派生图中，没有声明路径的操作模式之间不移动。
 - **单次调用模式**：`Command.Fail` 只追加、不替换平台 Errors；`ScriptStep.Until` 让脚本步骤停在设备提问处，会话在对话中途标记为 talking，脚本不能停在对话中途。
-- **候选配置**（`Session.Candidate`）：成功打开的句柄独占会话，直至提交、丢弃或关闭。期间普通会话操作返回 `busy`。操作钩子否决后可继续使用句柄，关闭会话会释放私有候选配置。`Commit(Confirm)` 返回确认期限，`Session.ConfirmCommit` 在期限内确认。确认超时由设备自动回滚。
+- **候选配置**。`Session.Candidate` 用于私有候选。一次加载已经发出命令后失败，句柄转为只可丢弃。共享候选需要显式业务隔离。跨会话确认需提供 `CommitProof`，内建 Junos 尚无唯一提交证据。具体状态和恢复规则见 [ADR 0005](adr/0005-procedure-evidence.md)。
 
 ## 尚未覆盖
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gatework/expect"
@@ -64,6 +65,9 @@ func (s *Session) run(ctx context.Context, cmd Command, until ...expect.Case) (R
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := s.checkMode(cmd.RequireMode); err != nil {
+		return Response{}, err
+	}
 	if cmd.Mode != ModeAny {
 		if err := s.enter(ctx, cmd.Mode); err != nil {
 			return Response{}, err
@@ -149,13 +153,29 @@ func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.C
 	}
 	if s.c.g.EchoSync && !cmd.Sensitive {
 		opts = append(opts, expect.WithEcho())
-	} else {
-		s.discardStale(ctx)
 	}
+	// Stale response data may be discarded between independent commands.
+	// Once a question is open, even a same-mode prompt expires the answer.
+	if s.question == "" && cmd.RequireMode == ModeAny {
+		if err := s.discardStale(ctx); err != nil {
+			return expect.Result{}, Response{}, err
+		}
+	}
+	// Guard both the initial line and the handler replies at admission.
+	// A second frame can arrive during a callback or a blocking write.
+	opts = append(opts, expect.WithEmptyInput())
 	start := s.o.Now()
 	r, err := s.x.Exchange(ctx, cmd.Text, cases, opts...)
 	pending := Response{Command: maskIf(cmd), Verdict: Unanswered, Duration: s.o.Now().Sub(start),
 		WriteReceipt: WriteReceipt{Started: start.UTC(), Written: r.Written, Sent: r.Sent}}
+	if _, admitted := errors.AsType[*expect.WriteError](err); !admitted && errors.Is(err, expect.ErrPendingInput) {
+		err = s.inputChanged(ctx, r.Sent || s.question != "" || cmd.RequireMode != ModeAny)
+		if r.Sent {
+			// A declined reply cannot erase the original command's write.
+			return r, pending, pending.unanswered(err)
+		}
+		return expect.Result{}, Response{}, err
+	}
 	if err != nil {
 		if !r.Sent {
 			if _, admitted := errors.AsType[*expect.WriteError](err); !admitted {
@@ -213,15 +233,63 @@ func (s *Session) resync(ctx context.Context, err error) error {
 // anything matches all pending input.
 var anything = expect.MustCompile(`(?s).+`)
 
-// discardStale drops input that arrived after the last prompt and before
-// the next command: late output, asynchronous messages or a prompt left
-// behind. Matched against the next command, it would answer it and put
-// every later response one command behind.
-func (s *Session) discardStale(ctx context.Context) {
-	r, err := s.x.Poll(ctx, []expect.Case{{Name: "stale", Pattern: anything}})
-	if err == nil && r.Match != "" {
-		s.o.Logger.DebugContext(ctx, "terminal: discarded stale input", "bytes", len(r.Match))
+// inputChanged never attempts an abort or another reply. Only a prompt
+// proves the peer left the interrupted dialogue in a usable state.
+func (s *Session) inputChanged(ctx context.Context, needPrompt bool) error {
+	s.question = ""
+	err := failure.New(failure.CodeProtocol, "terminal: send").Because("input_changed")
+	atPrompt, pendingErr := s.readPending(ctx)
+	if needPrompt && !atPrompt {
+		return s.fail("terminal: pending reply", err)
 	}
+	if pendingErr != nil {
+		return pendingErr
+	}
+	return err
+}
+
+func (s *Session) discardStale(ctx context.Context) error {
+	_, err := s.readPending(ctx)
+	return err
+}
+
+// A redrawn prompt can report a role change while a policy blocked.
+// Inspect all matching lines in order, including earlier loss of access
+// followed by an immediate promotion. Only a final prompt proves sync.
+func (s *Session) readPending(ctx context.Context) (bool, error) {
+	r, err := s.x.Poll(ctx, []expect.Case{{Name: "stale", Pattern: anything}})
+	if errors.Is(err, expect.ErrTimeout) {
+		return false, nil
+	}
+	if err != nil {
+		if ctx.Err() != nil && s.x.Err() == nil {
+			return false, classify("terminal: pending input", err)
+		}
+		return false, s.fail("terminal: pending input", err)
+	}
+	s.o.Logger.DebugContext(ctx, "terminal: pending input", "bytes", len(r.Match))
+	prior := s.mode
+	atPrompt := false
+	for line := range strings.FieldsFuncSeq(r.Match, func(c rune) bool { return c == '\n' || c == '\r' }) {
+		atPrompt = false
+		for i, p := range s.prompts {
+			if !p.re.MatchString(line) {
+				continue
+			}
+			if err := s.arrive(ctx, expect.Result{CaseIndex: i, Match: line}); err != nil {
+				return false, s.fail("terminal: pending prompt", err)
+			}
+			atPrompt = true
+			break
+		}
+	}
+	if prior != s.mode {
+		return atPrompt, failure.New(failure.CodeProtocol, "terminal: pending prompt").Because("unexpected_mode")
+	}
+	if s.o.Recheck != nil {
+		return atPrompt, s.o.Recheck(ctx)
+	}
+	return atPrompt, nil
 }
 
 // fail classifies an expect error and breaks the session: after it the
@@ -240,6 +308,8 @@ func classify(op string, err error) error {
 	}
 	var code failure.Code
 	switch {
+	case errors.Is(err, expect.ErrPendingInput):
+		return failure.Wrap(failure.CodeProtocol, op, err).Because("input_changed")
 	case errors.Is(err, context.Canceled):
 		code = failure.CodeCancelled
 	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded), errors.Is(err, expect.ErrTimeout), errors.Is(err, expect.ErrIdleTimeout):

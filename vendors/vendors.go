@@ -11,13 +11,13 @@
 //	cisco_nxos    cisco.NXOS         save, export, checkpoint, detect
 //	cisco_ios     cisco.IOS          save, export, detect
 //	radware       radware.Alteon     export, login
-//	palo_alto     paloalto.PANOS     export, commit, login, detect
+//	palo_alto     paloalto.PANOS     export, shared_commit, login, detect
 //	huawei        huawei.VRP         save, export, detect
 //	hillstone     hillstone.StoneOS  save, export, login, detect
 //	centec        centec.CNOS        save, export, detect
 //	topsec        topsec.TOS         none
 //	fortinet      fortinet.FortiOS   export, detect
-//	juniper       juniper.Junos      export, commit, candidate, confirm_commit, detect
+//	juniper       juniper.Junos      export, commit, candidate, detect
 //
 // Declared capabilities follow the dialogue evidence carried over from the
 // retired implementation; none is proven on real devices by unit tests.

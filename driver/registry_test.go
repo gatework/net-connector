@@ -157,3 +157,30 @@ func TestOverride_DefensiveCopy(t *testing.T) {
 		t.Fatal("shared export metadata")
 	}
 }
+
+func TestRegistryAliases(t *testing.T) {
+	t.Parallel()
+	base, err := driver.NewRegistry(platform("primary"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := base.WithAliases(map[string]string{"v2": "primary", "other": "primary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.Platforms(), []string{"primary", "other", "v2"}) || len(base.Platforms()) != 1 {
+		t.Fatal("unstable or mutated catalog")
+	}
+	d, err := r.Lookup("other")
+	if err != nil || d.Platform() != "other" {
+		t.Fatal("alias key not retained")
+	}
+	if _, ok := driver.As[driver.ReadOnly](d); !ok {
+		t.Fatal("lost capability")
+	}
+	for _, aliases := range []map[string]string{{"primary": "primary"}, {"bad": "missing"}, {"": "primary"}, {"a": "primary", "b": "a"}} {
+		if _, err := base.WithAliases(aliases); err == nil {
+			t.Fatalf("accepted %v", aliases)
+		}
+	}
+}

@@ -277,3 +277,29 @@ func TestBackupViaSFTP(t *testing.T) {
 		t.Fatalf("selection calls=%d/%d, pull target=%+v", transportCalls, portCalls, f.target)
 	}
 }
+
+func TestBackupBindsFetcherToSuccessfulRoute(t *testing.T) {
+	t.Parallel()
+	script := append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n"))
+	primary := &fetching{data: "wrong route"}
+	secondary := &fetching{Dialer: connectortest.NewDialer(t, script), data: "expected route"}
+	failed := struct {
+		refusing
+		transport.Fetcher
+	}{refusing{failure.CodeUnreachable}, primary}
+	route := transport.Retrying{Dialer: &transport.Fallback{Primary: failed, Secondary: secondary}}
+	d, err := connector.NewDialer(options(t, route))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opErr, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "startup.cfg"})
+		if err == nil && (b.Text != secondary.data || primary.path != "" || secondary.path != "startup.cfg") {
+			t.Error("download used a route that did not open the CLI")
+		}
+		return err
+	})
+	if opErr != nil || closeErr != nil {
+		t.Fatal(opErr, closeErr)
+	}
+}

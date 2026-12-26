@@ -3,6 +3,7 @@ package connector_test
 import (
 	"context"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -337,7 +338,7 @@ func TestHillstoneBackupAdmitsOnlyReads(t *testing.T) {
 		}
 		_, err = s.Commit(ctx, []string{"test"}, driver.CommitOptions{})
 		requireBackup(err)
-		_, err = s.ConfirmCommit(ctx)
+		_, err = s.ConfirmCommit(ctx, connector.CommitProof{})
 		requireBackup(err)
 		for _, cmd := range []terminal.Command{
 			{Text: "configure"},
@@ -590,5 +591,20 @@ func TestTruncatedConfig(t *testing.T) {
 	})
 	if code(err) != failure.CodeIncomplete || failure.Reason(err) != "config_truncated" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRadwareTablePager(t *testing.T) {
+	t.Parallel()
+	script := []step{send(">> Main# "), reply("/info/l2/fdb/dump\n", "/info/l2/fdb/dump\r\nfirst\r\nPress q to quit, any other key to continue"), reply(" ", "\r\nsecond\r\n>> Main# ")}
+	err := open(t, "radware", script, func(ctx context.Context, s *connector.Session) error {
+		out, err := s.Show(ctx, "/info/l2/fdb/dump")
+		if err == nil && (!strings.Contains(out, "first") || !strings.Contains(out, "second") || strings.Contains(out, "Press q")) {
+			t.Fatalf("page result %q", out)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/gatework/net-connector/driver"
@@ -28,6 +27,8 @@ const (
 type Candidate struct {
 	s   *Session
 	drv driver.Candidate
+	// Written only by the admitted owner. A failed write may leave a subset staged.
+	discardOnly bool
 }
 
 // Commit is a committed candidate.
@@ -56,7 +57,7 @@ func (s *Session) Candidate(ctx context.Context) (result *Candidate, err error) 
 	}
 	c := &Candidate{s: s, drv: cd}
 	p := cd.OpenCandidate()
-	_, err = s.opReceipt(ctx, OpCandidateOpen, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+	_, err = s.candidateProcedure(ctx, OpCandidateOpen, p, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
 		if s.t.Configuring() {
 			return terminal.Receipt{}, failure.New(failure.CodeBusy, "connector: candidate").Because("already_configuring")
 		}
@@ -78,7 +79,8 @@ func (s *Session) Candidate(ctx context.Context) (result *Candidate, err error) 
 
 // Load validates all commands before merging lines into the candidate.
 // A device rejection stops the load and returns CodeRejected with the
-// results so far. The candidate stays open for Discard.
+// results so far. Once a failed load has reached the device, only Discard
+// remains available. A load rejected before its first send is safe to correct.
 func (c *Candidate) Load(ctx context.Context, lines ...change.Command) (result []LineResult, err error) {
 	if c.s.instrumented() {
 		lines = slices.Clone(lines)
@@ -96,12 +98,19 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) (result [
 	for i, l := range lines {
 		texts[i] = l.Text
 	}
+	if err := c.s.guardWrite("connector: candidate load"); err != nil {
+		return nil, err
+	}
+	if err := c.s.checkCommitBody(texts); err != nil {
+		return nil, err
+	}
 	cmds := slices.Clone(c.drv.LoadCandidate(texts))
 	if len(cmds) != len(lines) {
 		return nil, failure.New(failure.CodeProtocol, "connector: candidate load")
 	}
 	display := make([]string, len(lines))
 	for i, line := range lines {
+		cmds[i] = cmds[i].Clone()
 		line.Sensitive = line.Sensitive || cmds[i].Sensitive
 		cmds[i].Sensitive = line.Sensitive
 		display[i] = line.Display()
@@ -127,6 +136,9 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) (result [
 		}
 		return nil
 	})
+	if err != nil && len(out) > 0 && c.s.candidate == c {
+		c.discardOnly = true
+	}
 	return out, err
 }
 
@@ -152,7 +164,7 @@ func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (result 
 	if err != nil {
 		return Commit{}, failure.Wrap(failure.CodeInvalid, "connector: candidate commit", err)
 	}
-	rec, err := c.s.opReceipt(ctx, OpCandidateCommit, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+	rec, err := c.s.candidateProcedure(ctx, OpCandidateCommit, p, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
 		rec, err := c.s.executeCommit(ctx, p, o)
 		if err == nil || len(rec.Responses) > 0 {
 			err = c.s.leave(ctx, err)
@@ -178,7 +190,7 @@ func (c *Candidate) Discard(ctx context.Context) (err error) {
 		return nil
 	}
 	p := c.drv.DiscardCandidate()
-	_, err = c.s.opReceipt(ctx, OpCandidateDiscard, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+	_, err = c.s.candidateProcedure(ctx, OpCandidateDiscard, p, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
 		return c.finish(c.s.t.Execute(ctx, p))
 	})
 	return err
@@ -190,6 +202,9 @@ func (c *Candidate) Close(ctx context.Context) error { return c.Discard(ctx) }
 func (c *Candidate) open(op string) error {
 	if c.s.candidate != c {
 		return failure.New(failure.CodeInvalid, op).Because("candidate_closed")
+	}
+	if c.discardOnly {
+		return failure.New(failure.CodeInvalid, op).Because("candidate_discard_only")
 	}
 	return nil
 }
@@ -215,70 +230,6 @@ func (c *Candidate) finish(rec terminal.Receipt, err error) (terminal.Receipt, e
 
 func candidateModeError() error {
 	return failure.New(failure.CodeProtocol, "connector: candidate").Because("candidate_mode")
-}
-
-// ConfirmCommit confirms a pending commit made with CommitOptions.Confirm.
-func (s *Session) ConfirmCommit(ctx context.Context) (result terminal.Receipt, err error) {
-	ctx, done, err := s.acquire(ctx, OpConfirm, false)
-	if err != nil {
-		return terminal.Receipt{}, err
-	}
-	defer func() { done(err) }()
-
-	if err := s.guardWrite("connector: confirm"); err != nil {
-		return terminal.Receipt{}, err
-	}
-	cf, ok := driver.As[driver.Confirmer](s.drv)
-	if !ok {
-		return terminal.Receipt{}, failure.New(failure.CodeUnsupported, "connector: confirm")
-	}
-	p := cf.ConfirmProcedure()
-	return s.opReceipt(ctx, OpConfirm, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
-		rec, err := s.t.Execute(ctx, p)
-		if err == nil || rec.Evidence == "commit_ok" {
-			s.pending.Store(nil)
-		}
-		if err != nil && len(rec.Responses) > 0 {
-			err = s.leave(ctx, err)
-		}
-		return rec, err
-	})
-}
-
-// PendingCommit returns when a commit this session made rolls back unless
-// confirmed.
-func (s *Session) PendingCommit() (time.Time, bool) {
-	if deadline := s.pending.Load(); deadline != nil {
-		return *deadline, true
-	}
-	return time.Time{}, false
-}
-
-func (s *Session) checkCommitOptions(o driver.CommitOptions) error {
-	if o.Confirm < 0 {
-		return failure.New(failure.CodeInvalid, "connector: commit").Because("confirm_minutes")
-	}
-	if _, ok := driver.As[driver.Confirmer](s.drv); o.Confirm > 0 && !ok {
-		return failure.New(failure.CodeUnsupported, "connector: commit").Because("confirmed_commit")
-	}
-	return nil
-}
-
-func (s *Session) executeCommit(ctx context.Context, p terminal.Procedure, o driver.CommitOptions) (terminal.Receipt, error) {
-	rec, err := s.t.Execute(ctx, p)
-	if o.Confirm > 0 && err == nil && rec.Evidence != "commit_pending" {
-		return rec, failure.New(failure.CodeUnconfirmed, "connector: commit").Because("confirmed_commit")
-	}
-	if o.Confirm > 0 && rec.Evidence == "commit_pending" {
-		minutes, parseErr := strconv.Atoi(rec.Values["minutes"])
-		if parseErr != nil || minutes <= 0 || minutes > int((1<<63-1)/time.Minute) {
-			return rec, errors.Join(err, failure.New(failure.CodeUnconfirmed, "connector: commit").Because("confirm_minutes"))
-		}
-		deadline := rec.SentAt.Add(time.Duration(minutes) * time.Minute)
-		s.pending.Store(&deadline)
-		rec.Deadline = deadline
-	}
-	return rec, err
 }
 
 // leave returns a synchronized session to operational mode, preserving

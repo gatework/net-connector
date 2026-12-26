@@ -219,6 +219,27 @@ func (gr *graph) derive(g Grammar, enable edge) {
 // maxHops bounds a mode change, like scrapli's acquire_priv loop.
 func (gr *graph) maxHops() int { return 2*len(gr.edges) + 2 }
 
+func (gr *graph) supports(m Mode) bool {
+	if m == ModeConfigSub {
+		return slices.ContainsFunc(gr.modes, gr.configuring)
+	}
+	return m == ModeAny || slices.Contains(gr.modes, m)
+}
+
+func (gr *graph) validateModes(cmd Command) error {
+	if !gr.supports(cmd.Mode) || !gr.supports(cmd.RequireMode) || !gr.supports(cmd.ExpectMode) {
+		return failure.New(failure.CodeUnsupported, "terminal: mode").Because("unknown_mode")
+	}
+	return nil
+}
+
+func (s *Session) checkMode(want Mode) error {
+	if !s.c.graph.satisfies(s.mode, want) {
+		return failure.New(failure.CodeProtocol, "terminal: mode").Because("unexpected_mode")
+	}
+	return nil
+}
+
 // enter moves the session to a mode that satisfies m, one edge at a time,
 // planning again from wherever each edge lands.
 func (s *Session) enter(ctx context.Context, m Mode) error {
@@ -318,10 +339,7 @@ func (s *Session) authorize(ctx context.Context, e edge) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.o.Timeout)
 	defer cancel()
-	if _, err := s.x.SendLine(ctx, e.Send); err != nil {
-		return s.fail("terminal: enable", err)
-	}
-	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(expect.NoTimeout), expect.WithOutput(), expect.WithOutputLimit(s.o.MaxOutput))
+	r, err := s.x.Exchange(ctx, e.Send, cases, expect.WithEmptyInput(), expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput))
 	if err != nil {
 		return s.fail("terminal: enable", err)
 	}

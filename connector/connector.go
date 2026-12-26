@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -22,23 +21,24 @@ import (
 // Session is one logged-in device session. Concurrent operations fail
 // with CodeBusy. Close and state queries may run alongside an operation.
 type Session struct {
-	dev              device.Device
-	drv              driver.Driver
-	t                *terminal.Session
-	life             lifecycle
-	gate             admission
-	state            atomic.Pointer[driver.LoginState]
-	inspector        driver.PromptInspector
-	now              func() time.Time
-	log              *slog.Logger
-	rcv              transfer.Receiver
-	identityMismatch bool
-	release          func()
-	candidate        *Candidate // reserved across calls, owned by the admitted operation
-	closeOnce        sync.Once
-	closeErr         error
+	dev               device.Device
+	drv               driver.Driver
+	t                 *terminal.Session
+	life              lifecycle
+	gate              admission
+	state             atomic.Pointer[driver.LoginState]
+	inspector         driver.PromptInspector
+	now               func() time.Time
+	log               *slog.Logger
+	rcv               transfer.Receiver
+	identityMismatch  bool
+	candidatePlatform bool
+	release           func()
+	candidate         *Candidate // reserved across calls, owned by the admitted operation
+	closeOnce         sync.Once
+	closeErr          error
 	// A concurrent reader can inspect the rollback deadline during a commit.
-	pending atomic.Pointer[time.Time]
+	pending atomic.Pointer[CommitProof]
 	// fetch pulls a device file over the session's transport, when it
 	// implements transport.Fetcher.
 	fetch func(ctx context.Context, path string) ([]byte, error)
@@ -213,7 +213,8 @@ func (s *Session) Save(ctx context.Context) (err error) {
 		return err
 	}
 	defer func() { done(err) }()
-	return s.save(ctx)
+	_, err = s.saveStage(ctx)
+	return err
 }
 
 // Commit loads body into the candidate configuration and commits it. With
@@ -243,7 +244,11 @@ func (s *Session) Export(ctx context.Context, e driver.Export) (result terminal.
 	if err != nil {
 		return terminal.Receipt{}, err
 	}
-	return s.runExport(ctx, p, e.File)
+	plan, err := s.prepareProcedure(ctx, OpExport, p, false)
+	if err != nil {
+		return terminal.Receipt{}, err
+	}
+	return s.runExport(ctx, plan, e.File)
 }
 
 // CanCheckpoint reports whether the platform declares checkpoints.
@@ -260,7 +265,7 @@ func (s *Session) Checkpoint(ctx context.Context, name string) (err error) {
 	}
 	defer func() { done(err) }()
 
-	return s.checkpoint(ctx, OpCheckpoint, name, driver.Checkpointer.CheckpointProcedure)
+	return s.checkpoint(ctx, OpCheckpoint, name)
 }
 
 // Rollback restores the checkpoint name.
@@ -271,44 +276,32 @@ func (s *Session) Rollback(ctx context.Context, name string) (err error) {
 	}
 	defer func() { done(err) }()
 
-	return s.checkpoint(ctx, OpRollback, name, driver.Checkpointer.RollbackProcedure)
+	return s.checkpoint(ctx, OpRollback, name)
 }
 
 func (s *Session) configCapture(ctx context.Context) (string, capture.Capture, error) {
-	cr, ok := driver.As[driver.ConfigReader](s.drv)
-	if !ok {
-		return "", capture.Capture{}, failure.New(failure.CodeUnsupported, "connector: config")
+	plan, err := driver.ReadConfigPlan(s.drv)
+	if err != nil {
+		return "", capture.Capture{}, err
 	}
-	steps := cr.ConfigSteps()
+	steps := plan.Steps()
 	out := capture.Capture{Host: s.dev.Mgmt, Prompt: s.Prompt()}
 	var text string
-	err := s.op(ctx, OpConfig, steps, false, func(ctx context.Context) error {
+	err = s.op(ctx, OpConfig, steps, false, func(ctx context.Context) error {
 		var err error
-		text, err = s.config(ctx, cr, steps, &out)
+		text, err = s.config(ctx, plan, steps, &out)
 		return err
 	})
 	if err != nil {
-		body, scoped := cr.(interface{ ConfigBodyStep(index int) bool })
+
 		for i := range out.Outputs {
 			o := &out.Outputs[i]
-			if o.OK() && (!scoped || body.ConfigBodyStep(i)) {
+			if o.OK() && plan.BodyStep(i) {
 				o.Failure = failure.CodeIncomplete
 			}
 		}
 	}
 	return text, out, err
-}
-
-func (s *Session) save(ctx context.Context) error {
-	sv, ok := driver.As[driver.Saver](s.drv)
-	if !ok {
-		return failure.New(failure.CodeUnsupported, "connector: save")
-	}
-	p := sv.SaveProcedure()
-	_, err := s.opReceipt(ctx, OpSave, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
-		return s.t.Execute(ctx, p)
-	})
-	return err
 }
 
 func (s *Session) commit(ctx context.Context, body []string, o driver.CommitOptions) (terminal.Receipt, error) {
@@ -322,6 +315,9 @@ func (s *Session) commit(ctx context.Context, body []string, o driver.CommitOpti
 	if err := s.checkCommitOptions(o); err != nil {
 		return terminal.Receipt{}, err
 	}
+	if err := s.checkCommitBody(body); err != nil {
+		return terminal.Receipt{}, err
+	}
 	p, err := cm.CommitProcedure(body, o)
 	if err != nil {
 		return terminal.Receipt{}, failure.Wrap(failure.CodeInvalid, "connector: commit", err)
@@ -330,10 +326,16 @@ func (s *Session) commit(ctx context.Context, body []string, o driver.CommitOpti
 }
 
 func (s *Session) runCommit(ctx context.Context, p terminal.Procedure, o driver.CommitOptions) (terminal.Receipt, error) {
-	return s.opReceipt(ctx, OpCommit, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
+	plan, err := s.prepareProcedure(ctx, OpCommit, p, true)
+	if err != nil {
+		return terminal.Receipt{}, err
+	}
+	return s.commitPlan(ctx, plan, o)
+}
+
+func (s *Session) commitPlan(ctx context.Context, plan *procedurePlan, o driver.CommitOptions) (terminal.Receipt, error) {
+	return s.runProcedure(ctx, plan, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
 		rec, err := s.executeCommit(ctx, p, o)
-		// Leave the candidate so the session is usable; the device
-		// discards an exclusive candidate on exit.
 		return rec, s.leave(ctx, err)
 	})
 }
@@ -350,8 +352,8 @@ func (s *Session) exportProcedure(e driver.Export) (terminal.Procedure, error) {
 	return p, nil
 }
 
-func (s *Session) runExport(ctx context.Context, p terminal.Procedure, file string) (terminal.Receipt, error) {
-	return s.opReceipt(ctx, OpExport, p.Steps, false, func(ctx context.Context) (terminal.Receipt, error) {
+func (s *Session) runExport(ctx context.Context, plan *procedurePlan, file string) (terminal.Receipt, error) {
+	return s.runProcedure(ctx, plan, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
 		rec, err := s.t.Execute(ctx, p)
 		if reported := rec.Values["file"]; err == nil && file != "" && reported != "" && reported != file {
 			return rec, failure.New(failure.CodeUnconfirmed, "connector: export").Because("destination_mismatch")
@@ -381,7 +383,7 @@ func (s *Session) collect(ctx context.Context, commands []string, c *capture.Cap
 	return nil
 }
 
-func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []terminal.Command, out *capture.Capture) (string, error) {
+func (s *Session) config(ctx context.Context, plan driver.ConfigPlan, steps []terminal.Command, out *capture.Capture) (string, error) {
 	rs := make([]terminal.Response, 0, len(steps))
 	for _, step := range steps {
 		started, before := s.now(), s.Prompt()
@@ -395,23 +397,14 @@ func (s *Session) config(ctx context.Context, cr driver.ConfigReader, steps []te
 		}
 		out.Outputs = append(out.Outputs, o)
 		if err != nil {
-			if s.t.Configuring() {
-				// Never leave a read inside configuration mode.
-				err = errors.Join(err, s.restore(ctx))
-			}
-			return "", err
+			return "", s.leave(ctx, err)
 		}
 		rs = append(rs, r)
 	}
-	text, err := cr.CleanConfig(rs)
-	if err != nil {
-		e := failure.Wrap(failure.CodeIncomplete, "connector: config", err)
-		if errors.Is(err, driver.ErrIncomplete) {
-			e = e.Because("config_truncated")
-		}
-		return "", e
+	if s.t.Configuring() {
+		return "", s.leave(ctx, failure.New(failure.CodeProtocol, "connector: config").Because("unexpected_mode"))
 	}
-	return text, nil
+	return plan.CleanConfig(rs)
 }
 
 func observedOutput(command, before string, response terminal.Response, started, finished time.Time) capture.Output {
@@ -420,21 +413,6 @@ func observedOutput(command, before string, response terminal.Response, started,
 		RecordedAt: finished.UTC(), Duration: finished.Sub(started),
 		RecordedPrompts: &capture.Prompts{Before: before, After: response.Prompt},
 	}
-}
-
-func (s *Session) checkpoint(ctx context.Context, kind OpKind, name string, build func(driver.Checkpointer, string) (terminal.Procedure, error)) error {
-	cp, ok := driver.As[driver.Checkpointer](s.drv)
-	if !ok {
-		return failure.New(failure.CodeUnsupported, "connector: checkpoint")
-	}
-	p, err := build(cp, name)
-	if err != nil {
-		return failure.Wrap(failure.CodeInvalid, "connector: checkpoint", err)
-	}
-	_, err = s.opReceipt(ctx, kind, p.Steps, true, func(ctx context.Context) (terminal.Receipt, error) {
-		return s.t.Execute(ctx, p)
-	})
-	return err
 }
 
 // ReadOnly reports whether the platform declares command read-only. A

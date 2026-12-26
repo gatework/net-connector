@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
@@ -58,11 +60,11 @@ func hooked(t *testing.T, script []step, observer connector.Observer, policies .
 func TestObserverMetadataAndContext(t *testing.T) {
 	t.Parallel()
 	type marker struct{}
-	ctx := context.WithValue(t.Context(), marker{}, "trace")
+	ctx := connector.WithCorrelationID(context.WithValue(t.Context(), marker{}, "private"), "trace")
 	var seen []connector.Event
 	observer := func(ctx context.Context, e connector.Event) {
-		if ctx.Value(marker{}) != "trace" {
-			t.Error("lost context")
+		if ctx.Value(marker{}) != nil || e.CorrelationID != "trace" {
+			t.Error("unexpected hook context or correlation")
 		}
 		seen = append(seen, e)
 	}
@@ -410,22 +412,30 @@ func TestRuntimeCaptureIsCheckedBeforeSend(t *testing.T) {
 		reply("display clock\n", "display clock\r\nzone=UTC\r\n<core-1>"),
 		connectortest.Hangup("quit\n"))
 	var plan, actual []string
+	var planIDs, sendIDs []int
 	guard := func(_ context.Context, c connector.Check) error {
 		if c.Op != connector.OpScript {
 			return nil
 		}
 		if c.Phase == connector.CheckPlan {
 			plan = append(plan, c.Text)
+			planIDs = append(planIDs, c.Step)
 		}
 		if c.Phase == connector.CheckSend {
 			actual = append(actual, c.Text)
+			sendIDs = append(sendIDs, c.Step)
 			if c.Text == "set zone UTC" {
 				return errPolicy
 			}
 		}
 		return nil
 	}
-	d := hooked(t, script, nil, guard)
+	var denied int
+	d := hooked(t, script, func(_ context.Context, e connector.Event) {
+		if e.Kind == connector.PolicyDenied {
+			denied = e.Step
+		}
+	}, guard)
 	op, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
 		res, err := s.RunScript(ctx, terminal.Script{Name: "capture", Steps: []terminal.ScriptStep{
 			{Send: "display clock", Capture: []terminal.Signature{terminal.Sig("zone", "zone=(?P<zone>[A-Z]+)")}},
@@ -437,6 +447,9 @@ func TestRuntimeCaptureIsCheckedBeforeSend(t *testing.T) {
 		}
 		return err
 	})
+	if denied != 2 || !slices.Equal(planIDs, []int{1, 3}) || !slices.Equal(sendIDs, []int{1, 2}) {
+		t.Errorf("step IDs: plan %v send %v", planIDs, sendIDs)
+	}
 	if !errors.Is(op, errPolicy) || closeErr != nil || !slices.Equal(plan, []string{"display clock", "display version"}) || !slices.Equal(actual, []string{"display clock", "set zone UTC"}) {
 		t.Fatal(op, closeErr, plan, actual)
 	}
@@ -527,8 +540,7 @@ func TestCandidatePreflightChecksActualProcedure(t *testing.T) {
 	d := hooked(t, script, nil, policy)
 	const command = "set deviceconfig system hostname fw"
 	err, closeErr := d.Open(t.Context(), dev("palo_alto"), func(ctx context.Context, s *connector.Session) error {
-		set := connector.ConfigSet{Lines: change.Commands(command)}
-		return s.PreflightApply(ctx, set)
+		return s.PreflightSharedCommit(ctx, change.Commands(command))
 	})
 	if !errors.Is(err, errPolicy) || closeErr != nil || !slices.Equal(checked, []string{"configure", command, "commit"}) {
 		t.Fatal(err, closeErr, checked)
@@ -565,4 +577,54 @@ func TestSensitiveWriteDoesNotDiscloseLengths(t *testing.T) {
 	if !event.Sent || !event.Sensitive || event.Written != 0 || event.Bytes != 0 || strings.Contains(fmt.Sprint(seen), command) {
 		t.Error("sensitive completion must retain only the verdict")
 	}
+}
+
+func TestRoleLossWhilePolicyWaits(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const prompt = "SG-6000(M)# "
+		login := []step{send(prompt), reply("terminal length 0\n", "\r\n"+prompt)}
+		first := append(slices.Clone(login),
+			connectortest.Later(250*time.Millisecond, "\r\nSG-6000(B)# \r\n"+prompt),
+			reply("show clock\n", "\r\nUTC\r\n"+prompt), connectortest.Hangup("exit\n"))
+		next := append(slices.Clone(login), reply("set first\n", "\r\n"+prompt), connectortest.Hangup("exit\n"))
+		o := options(t, connectortest.NewDialer(t, first, next))
+		var checked int
+		o.Policies = []connector.Policy{func(_ context.Context, c connector.Check) error {
+			if c.Write && c.Phase == connector.CheckSend {
+				checked++
+				if checked == 1 {
+					time.Sleep(time.Second)
+				}
+			}
+			return nil
+		}}
+		d, err := connector.NewDialer(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, closeErr := d.Open(t.Context(), dev("hillstone"), func(ctx context.Context, s *connector.Session) error {
+			err := s.Write(ctx, change.Command{Text: "set first"})
+			if err == nil || s.State().Writable || !s.Healthy() {
+				t.Fatal("queued promotion restored write access", err, s.State())
+			}
+			if err := s.Write(ctx, change.Command{Text: "set first"}); err == nil {
+				t.Fatal("did not preserve lost privilege")
+			}
+			if checked != 1 {
+				t.Fatalf("policy called %d times", checked)
+			}
+			_, err = s.Show(ctx, "show clock")
+			return err
+		})
+		if op != nil || closeErr != nil {
+			t.Fatal(op, closeErr)
+		}
+		op, closeErr = d.Open(t.Context(), dev("hillstone"), func(ctx context.Context, s *connector.Session) error {
+			return s.Write(ctx, change.Command{Text: "set first"})
+		})
+		if op != nil || closeErr != nil || checked != 2 {
+			t.Fatal("reconnect", op, closeErr, checked)
+		}
+	})
 }

@@ -11,6 +11,8 @@ import (
 // CommandCheck is the business command about to be sent. Text is masked
 // when Sensitive. Rules, captures and reply values never leave the engine.
 type CommandCheck struct {
+	// Step is the original one-based position in a script, zero otherwise.
+	Step      int
 	Text      string
 	Sensitive bool
 	Mode      Mode
@@ -45,6 +47,8 @@ const (
 // completed Attempted command. Mode names outside the standard set are
 // represented by "custom". No command, question or rule text is exposed.
 type Event struct {
+	// Step is the original one-based position in a script, zero otherwise.
+	Step                       int
 	Kind                       EventKind
 	From, To, Mode             Mode
 	Risk                       Risk
@@ -70,6 +74,7 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 	if s.o.Observe == nil {
 		return
 	}
+	ev.Step = s.scriptStep
 	ev.From, ev.To, ev.Mode = safeMode(ev.From), safeMode(ev.To), safeMode(s.mode)
 	if ev.Sensitive {
 		ev.Written, ev.Bytes = 0, 0
@@ -82,8 +87,14 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 }
 
 func (s *Session) command(ctx context.Context, cmd Command, until []expect.Case) (r Response, err error) {
+	// A waiting policy must see any already buffered prompt evidence.
+	if s.o.Guard != nil && s.o.PromptChanged != nil && s.question == "" && cmd.RequireMode == ModeAny {
+		if err := s.discardStale(ctx); err != nil {
+			return Response{}, err
+		}
+	}
 	// Navigation and protocol answers are observed separately.
-	check := CommandCheck{Text: maskIf(cmd), Sensitive: cmd.Sensitive, Mode: s.mode, Risk: cmd.Allow}
+	check := CommandCheck{Step: s.scriptStep, Text: maskIf(cmd), Sensitive: cmd.Sensitive, Mode: s.mode, Risk: cmd.Allow}
 	if s.o.Guard != nil && s.question == "" {
 		if err := s.o.Guard(ctx, check); err != nil {
 			return Response{}, err

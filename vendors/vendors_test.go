@@ -54,13 +54,13 @@ func TestCapabilities(t *testing.T) {
 		"cisco_nxos":   {"config", "save", "export", "checkpoint", "readonly", "detect"},
 		"cisco_ios":    {"config", "save", "export", "readonly", "detect"},
 		"radware":      {"config", "export", "login", "readonly"},
-		"palo_alto":    {"config", "export", "commit", "login", "readonly", "detect"},
+		"palo_alto":    {"config", "export", "shared_commit", "login", "readonly", "detect"},
 		"huawei":       {"config", "save", "export", "readonly", "detect"},
 		"hillstone":    {"config", "save", "export", "login", "readonly", "detect"},
 		"centec":       {"config", "save", "export", "readonly", "detect"},
 		"topsec":       {"config", "readonly"},
 		"fortinet":     {"config", "export", "readonly", "detect"},
-		"juniper":      {"config", "export", "commit", "candidate", "confirm_commit", "readonly", "detect"},
+		"juniper":      {"config", "export", "commit", "candidate", "readonly", "detect"},
 	}
 	r := vendors.Builtin()
 	for _, key := range r.Platforms() {

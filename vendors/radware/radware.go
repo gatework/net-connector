@@ -27,6 +27,9 @@ var (
 	_ driver.ReadOnly       = Alteon{}
 )
 
+// TablePagerPattern identifies the terminal question between long Alteon tables.
+const TablePagerPattern = `(?im)^[ \t]*(?:\x1b\[[0-9;]*m)*Press q to quit, any other key to continue(?:\x1b\[[0-9;]*m)*`
+
 // Grammar is the Alteon menu dialect: ">> Main#", no hostname.
 func Grammar() terminal.Grammar {
 	g := family.Grammar([]terminal.Prompt{
@@ -35,6 +38,7 @@ func Grammar() terminal.Grammar {
 		terminal.Sig(terminal.ReasonInvalidInput, `(?i)^\s*(?:Unknown|Invalid) command`),
 		terminal.Sig(terminal.ReasonCommandFailed, `(?i)^\s*Error`),
 	})
+	g.Pager = append(g.Pager, terminal.Rule{Name: "alteon_table", Pattern: TablePagerPattern, Reply: terminal.Key(" "), Limit: -1})
 	g.Login.Banner = append(g.Login.Banner, terminal.Rule{Name: "confirm_note", Pattern: `(?i)Confirm seeing above note \[y\]:`, Reply: terminal.Answer("y")})
 	g.Rules = []terminal.Rule{
 		{Name: "no_private_keys", Pattern: `(?i)Display private keys\? \[y/n\]:`, Reply: terminal.Answer("n")},

@@ -99,7 +99,7 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 	s, err := d.open(root, client, w)
 	stopped := stop()
 	if err == nil && stopped && ctx.Err() == nil {
-		return transport.Connection{Stream: s, PasswordUsed: login.targetPassword}, nil
+		return transport.Connection{Stream: s, PasswordUsed: login.targetPassword, Fetcher: d}, nil
 	}
 	if s != nil {
 		_ = s.Close()

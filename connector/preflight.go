@@ -4,10 +4,8 @@ import (
 	"context"
 	"slices"
 
-	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/secret"
 )
 
@@ -30,7 +28,8 @@ func (s *Session) Preflight(ctx context.Context, commands []change.Command, chec
 		if err := s.plan(reviewContext(ctx, OpWrite, true), lines); err != nil {
 			return err
 		}
-		return s.planExtras(ctx, checkpoint, save)
+		_, err := s.planExtras(ctx, checkpoint, save)
+		return err
 	})
 }
 
@@ -53,7 +52,7 @@ func (s *Session) PreflightApply(ctx context.Context, set ConfigSet) (err error)
 // emitting a fictitious execution or allocating a new operation ID.
 func reviewContext(ctx context.Context, kind OpKind, write bool) context.Context {
 	parent := current(ctx)
-	op := &operation{id: parent.id, kind: kind, write: write, via: parent.via, save: parent.save}
+	op := &operation{callback: parent.callback, id: parent.id, parent: parent.parent, kind: kind, write: write, via: parent.via, save: parent.save}
 	return context.WithValue(ctx, operationKey{}, op)
 }
 
@@ -72,55 +71,26 @@ func changeLines(lines []change.Command, mode terminal.Mode) commandList {
 }
 
 func steps(commands []terminal.Command) commandList {
+	if len(commands) == 0 {
+		return commandList{}
+	}
 	return commandList{count: len(commands), at: func(i int) terminal.Command { return commands[i] }}
 }
 
-func (s *Session) planExtras(ctx context.Context, checkpoint string, save bool) error {
+type runningPlan struct {
+	checkpoint, save, rollback *procedurePlan
+}
+
+func (s *Session) planExtras(ctx context.Context, checkpoint string, save bool) (plan runningPlan, err error) {
 	if checkpoint != "" {
-		cp, ok := driver.As[driver.Checkpointer](s.drv)
-		if !ok {
-			return failure.New(failure.CodeUnsupported, "connector: checkpoint")
-		}
-		p, err := cp.CheckpointProcedure(checkpoint)
-		if err != nil {
-			return failure.Wrap(failure.CodeInvalid, "connector: checkpoint", err)
-		}
-		if err := s.planProcedure(ctx, OpCheckpoint, p, true); err != nil {
-			return err
+		if plan.checkpoint, err = s.planCheckpoint(ctx, OpCheckpoint, checkpoint); err != nil {
+			return runningPlan{}, err
 		}
 	}
 	if save {
-		sv, ok := driver.As[driver.Saver](s.drv)
-		if !ok {
-			return failure.New(failure.CodeUnsupported, "connector: save")
-		}
-		return s.planProcedure(ctx, OpSave, sv.SaveProcedure(), true)
+		plan.save, err = s.planSave(ctx)
 	}
-	return nil
-}
-
-// Plan a dependent procedure before a preceding change. Cache only the policy view.
-// Every actual send is independently checked, including masked commands.
-func (s *Session) planProcedure(ctx context.Context, kind OpKind, p terminal.Procedure, write bool) error {
-	if err := p.Validate(); err != nil {
-		return failure.Wrap(failure.CodeInvalid, "connector: procedure", err)
-	}
-	if len(s.life.policies) == 0 {
-		return nil
-	}
-	parent := current(ctx)
-	if err := s.plan(reviewContext(ctx, kind, write), steps(p.Steps)); err != nil {
-		return err
-	}
-	if parent.reviewed == nil {
-		parent.reviewed = make(map[OpKind][]terminal.CommandCheck)
-	}
-	seen := make([]terminal.CommandCheck, len(p.Steps))
-	for i, cmd := range p.Steps {
-		seen[i] = preview(cmd)
-	}
-	parent.reviewed[kind] = seen
-	return nil
+	return plan, err
 }
 
 func preview(cmd terminal.Command) terminal.CommandCheck {
@@ -130,5 +100,3 @@ func preview(cmd terminal.Command) terminal.CommandCheck {
 	}
 	return terminal.CommandCheck{Text: text, Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Allow}
 }
-
-func sameCommand(a terminal.CommandCheck, b terminal.Command) bool { return a == preview(b) }

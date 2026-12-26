@@ -51,6 +51,9 @@ type Options struct {
 	Observe func(context.Context, Event)
 	// PromptChanged runs after a prompt is pinned and all state locks are released.
 	PromptChanged func(context.Context)
+	// Recheck is a state-only guard after asynchronous prompt updates.
+	// It must not invoke business policies again.
+	Recheck func(context.Context) error
 	// AllowWrite is checked on every physical write, including replies.
 	AllowWrite func() bool
 	// PromptSettle is how long input must stay quiet after a prompt matched
@@ -66,6 +69,10 @@ type Options struct {
 	// Guard may reject a business command before its initial write.
 	// Credential prompts, navigation, cleanup and answers are internal.
 	Guard func(context.Context, CommandCheck) error
+	// ValidateCommand applies trusted built-in constraints to each expanded
+	// script command before navigation. Unlike Guard it receives unmasked
+	// text and must not forward it to policies, errors or telemetry.
+	ValidateCommand func(context.Context, Command) error
 }
 
 // Session is a CLI conversation over one stream. Only one operation may
@@ -96,6 +103,8 @@ type Session struct {
 	broken atomic.Bool
 	// question identifies a ScriptStep.Until awaiting its answer.
 	question Reason
+	// scriptStep is the one-based script position held by the active operation.
+	scriptStep int
 }
 
 type modePrompt struct {
@@ -313,6 +322,19 @@ func (s *Session) Enter(ctx context.Context, m Mode) error {
 	return s.enter(ctx, m)
 }
 
+// ValidateCommand checks syntax and all declared modes against the
+// session's immutable graph without navigating or sending any bytes.
+// Runtime checks still verify the current prompt and actual landing.
+func (s *Session) ValidateCommand(cmd Command) error {
+	if err := cmd.Validate(); err != nil {
+		return failure.Wrap(failure.CodeInvalid, "terminal: command", err)
+	}
+	if cmd.Mode == ModeAny && cmd.RequireMode == ModeAny && cmd.ExpectMode == ModeAny {
+		return nil
+	}
+	return s.c.graph.validateModes(cmd)
+}
+
 // Run sends cmd in its mode and returns the device's answer. A command the
 // device rejects returns a Rejected response and a nil error; the error is
 // for failures that leave the session unusable or the outcome unknown.
@@ -326,7 +348,14 @@ func (s *Session) Run(ctx context.Context, cmd Command) (Response, error) {
 		return Response{}, err
 	}
 	defer release()
-	return s.run(ctx, cmd)
+	if err := s.c.graph.validateModes(cmd); err != nil {
+		return Response{}, err
+	}
+	r, err := s.run(ctx, cmd)
+	if err == nil && r.OK() {
+		err = s.checkMode(cmd.ExpectMode)
+	}
+	return r, err
 }
 
 // String identifies the session without device data.

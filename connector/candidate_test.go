@@ -28,36 +28,34 @@ var (
 	configureExclusive = reply("configure exclusive\n", "configure exclusive\r\nwarning: uncommitted changes will be discarded on exit\r\nEntering configuration mode\r\n\r\n[edit]\r\nadmin@mx1# ")
 	commitCheck        = reply("commit check\n", "commit check\r\nconfiguration check succeeds\r\n\r\n[edit]\r\nadmin@mx1# ")
 	exitConfig         = reply("exit configuration-mode\n", "exit configuration-mode\r\nExiting configuration mode\r\n\r\nadmin@mx1> ")
-	commitConfirmed5   = reply("commit confirmed 5\n", "commit confirmed 5\r\ncommit confirmed will be automatically rolled back in 5 minutes unless confirmed\r\ncommit complete\r\n\r\n# commit confirmed will be rolled back in 5 minutes\r\n[edit]\r\nadmin@mx1# ")
+	commitConfirmed5   = reply("commit confirmed 5\n", "commit confirmed 5\r\ncommit confirmed will be automatically rolled back in 5 minutes unless confirmed\r\ncommit complete revision R42\r\n\r\n# commit confirmed will be rolled back in 5 minutes\r\n[edit]\r\nadmin@mx1# ")
 )
 
-// "commit confirmed" is no longer confirmed by the same procedure: the
-// commit stays pending until ConfirmCommit, sent separately.
-func TestJunosCommitConfirmedStaysPending(t *testing.T) {
+func TestJunosRequiresUniqueRevisionForWindow(t *testing.T) {
 	t.Parallel()
-	script := junos(
-		configureExclusive, reply("run show system commit\n", junosCurrent+junosConfig),
-		reply("set interfaces ge-0/0/1 disable\n", "set interfaces ge-0/0/1 disable\r\n\r\n[edit]\r\nadmin@mx1# "),
-		commitCheck, commitConfirmed5, exitConfig,
-		configureExclusive, reply("run show system commit\n", junosCurrent+" commit confirmed, rollback in 5mins"+junosConfig), commitCheck, exitConfig,
-	)
-	err := open(t, "juniper", script, func(ctx context.Context, s *connector.Session) error {
-		before := time.Now()
-		rec, err := s.Commit(ctx, []string{"set interfaces ge-0/0/1 disable"}, driver.CommitOptions{Confirm: 5})
+	err := open(t, "juniper", junos(configureExclusive, exitConfig), func(ctx context.Context, s *connector.Session) error {
+		opts := driver.CommitOptions{Confirm: 5}
+		if _, err := s.Commit(ctx, []string{junosLine}, opts); code(err) != failure.CodeUnsupported {
+			t.Fatalf("commit: %v", err)
+		}
+		set := connector.ConfigSet{Lines: change.Commands(junosLine), Commit: opts}
+		if err := s.PreflightApply(ctx, set); code(err) != failure.CodeUnsupported {
+			t.Fatalf("preflight: %v", err)
+		}
+		if _, err := s.Apply(ctx, set); code(err) != failure.CodeUnsupported {
+			t.Fatalf("apply: %v", err)
+		}
+		if _, err := s.ConfirmCommit(ctx, connector.CommitProof{}); code(err) != failure.CodeUnsupported {
+			t.Fatalf("confirm: %v", err)
+		}
+		c, err := s.Candidate(ctx)
 		if err != nil {
 			return err
 		}
-		deadline, pending := s.PendingCommit()
-		if rec.Evidence != "commit_pending" || rec.Values["minutes"] != "5" || !pending || deadline.Before(before.Add(5*time.Minute)) {
-			t.Errorf("commit: %+v pending=%v deadline=%v", rec, pending, deadline)
+		if _, err := c.Commit(ctx, opts); code(err) != failure.CodeUnsupported {
+			t.Fatalf("candidate: %v", err)
 		}
-		if rec, err = s.ConfirmCommit(ctx); err != nil || rec.Evidence != "commit_ok" {
-			t.Errorf("confirm: %+v %v", rec, err)
-		}
-		if _, pending := s.PendingCommit(); pending {
-			t.Error("still pending after confirm")
-		}
-		return nil
+		return c.Discard(ctx)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +74,9 @@ func TestCandidate_LoadValidatesWholeBatch(t *testing.T) {
 		lines, err := c.Load(ctx, change.Commands("set system host-name other", "invalid\nline")...)
 		if code(err) != failure.CodeInvalid || len(lines) != 0 || !s.Healthy() {
 			t.Fatalf("invalid load returned %v, %v", lines, err)
+		}
+		if _, err := c.Load(ctx, change.Commands(valid, "commit check")...); failure.Reason(err) != "candidate_edit" {
+			t.Fatalf("control step in candidate: %v", err)
 		}
 		// The candidate is still owned by c and accepts a corrected batch.
 		lines, err = c.Load(ctx, change.Commands(valid)...)
@@ -96,7 +97,7 @@ func TestCandidateLoadCommit(t *testing.T) {
 		configureExclusive,
 		reply("set system host-name mx1\n", "set system host-name mx1\r\n\r\n[edit]\r\nadmin@mx1# "),
 		reply("set system ntp server 192.0.2.1\n", "set system ntp server 192.0.2.1\r\n\r\n[edit]\r\nadmin@mx1# "),
-		reply("run show system commit\n", junosCurrent+junosConfig), commitCheck, commitConfirmed5, exitConfig,
+		reply("run show system commit\n", junosCurrent+junosConfig), commitCheck, reply("commit\n", "commit complete"+junosConfig), exitConfig,
 		connectortest.Hangup("exit\n"),
 	)
 	d := hooked(t, script, j.observe)
@@ -109,8 +110,8 @@ func TestCandidateLoadCommit(t *testing.T) {
 		if _, err := c.Load(ctx, change.Commands("set system host-name mx1", "set system ntp server 192.0.2.1")...); err != nil {
 			return err
 		}
-		cm, err := c.Commit(ctx, driver.CommitOptions{Confirm: 5})
-		if err == nil && !cm.Pending() {
+		cm, err := c.Commit(ctx, driver.CommitOptions{})
+		if err == nil && (cm.Pending() || cm.Receipt.Evidence != "commit_ok") {
 			t.Errorf("commit = %+v", cm)
 		}
 		if _, err := c.Load(ctx, change.Commands("set x")...); failure.Reason(err) != "candidate_closed" {
@@ -252,7 +253,7 @@ func TestSession_CloseCancelsUnsentCommit(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.Commit(t.Context(), []string{junosLine}, driver.CommitOptions{Confirm: 5})
+		_, err := s.Commit(t.Context(), []string{junosLine}, driver.CommitOptions{})
 		done <- err
 	}()
 	select {
@@ -271,7 +272,7 @@ func TestSession_CloseCancelsUnsentCommit(t *testing.T) {
 	}
 }
 
-func TestJunosCommitEvidenceAtDisconnect(t *testing.T) {
+func TestRevisionCommitEvidenceAtDisconnect(t *testing.T) {
 	t.Parallel()
 	const line = "set system host-name mx1"
 	for _, tt := range []struct {
@@ -302,7 +303,7 @@ func TestJunosCommitEvidenceAtDisconnect(t *testing.T) {
 			}
 			sentAt := time.Date(2026, 12, 2, 1, 2, 3, 0, time.UTC)
 			now := sentAt.Add(-time.Hour)
-			o := options(t, connectortest.NewDialer(t, script))
+			o := revisionOptions(t, script)
 			o.Now = func() time.Time { return now }
 			o.Policies = []connector.Policy{func(_ context.Context, cmd connector.Check) error {
 				if cmd.Phase != connector.CheckSend {
@@ -320,7 +321,7 @@ func TestJunosCommitEvidenceAtDisconnect(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			opErr, closeErr := d.Open(t.Context(), dev("juniper"), func(ctx context.Context, s *connector.Session) error {
+			opErr, closeErr := d.Open(t.Context(), revisionDevice(), func(ctx context.Context, s *connector.Session) error {
 				opts := driver.CommitOptions{Confirm: 5}
 				var rec terminal.Receipt
 				var deadline time.Time
@@ -387,9 +388,15 @@ func TestCandidateRejectedLineDiscards(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		res, err := c.Load(ctx, change.Commands("set system host-name mx1", "set bogus ntp", "never sent")...)
+		res, err := c.Load(ctx, change.Commands("set system host-name mx1", "set bogus ntp", "set never sent")...)
 		if code(err) != failure.CodeRejected || len(res) != 2 {
 			t.Errorf("load: %+v %v", res, err)
+		}
+		if _, e := c.Commit(ctx, driver.CommitOptions{}); failure.Reason(e) != "candidate_discard_only" {
+			t.Fatalf("commit after rejection: %v", e)
+		}
+		if _, e := c.Load(ctx, change.Commands(junosLine)...); failure.Reason(e) != "candidate_discard_only" {
+			t.Fatalf("load after rejection: %v", e)
 		}
 		return c.Close(ctx)
 	})

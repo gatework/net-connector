@@ -6,6 +6,7 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/failure"
 )
 
@@ -22,28 +23,6 @@ func junosScript(more ...step) []step {
 		reply("set cli screen-length 0\n", junosOp),
 		reply("set cli screen-width 0\n", junosOp),
 	}, more...)
-}
-
-func TestJunosConfirmedCommitStaysPending(t *testing.T) {
-	t.Parallel()
-	script := junosScript(
-		reply("configure exclusive\n", "Entering configuration mode"+junosConfig),
-		reply("run show system commit\n", junosCurrent+junosConfig),
-		reply(junosLine+"\n", junosConfig),
-		reply("commit check\n", "configuration check succeeds"+junosConfig),
-		reply("commit confirmed 5 comment \"maintenance\"\n", "commit confirmed will be automatically rolled back in 5 minutes unless confirmed\r\ncommit complete"+junosConfig),
-		reply("exit configuration-mode\n", junosOp),
-	)
-	err := open(t, "juniper", script, func(ctx context.Context, s *connector.Session) error {
-		rec, err := s.Commit(ctx, []string{junosLine}, driver.CommitOptions{Confirm: 5, Comment: "maintenance"})
-		if err == nil && (rec.Evidence != "commit_pending" || rec.Values["minutes"] != "5") {
-			t.Errorf("pending receipt = %s %v", rec.Evidence, rec.Values)
-		}
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestJunosCommitPreflight(t *testing.T) {
@@ -131,7 +110,7 @@ func TestPANOSCommitEvidence(t *testing.T) {
 				reply("commit\n", tt.result+config), reply("exit\n", op),
 			}
 			err := open(t, "palo_alto", script, func(ctx context.Context, s *connector.Session) error {
-				rec, err := s.Commit(ctx, []string{"set deviceconfig system hostname fw"}, driver.CommitOptions{})
+				rec, err := s.CommitShared(ctx, change.Commands("set deviceconfig system hostname fw"))
 				if err == nil && rec.Evidence != "commit_ok" {
 					t.Errorf("evidence = %q", rec.Evidence)
 				}
@@ -236,42 +215,6 @@ func TestTFTPExportDistinguishesDiagnosticFromAdvice(t *testing.T) {
 				}
 			} else if code(err) != failure.CodeRejected || failure.Reason(err) != tt.reason {
 				t.Fatalf("diagnostic: %v", err)
-			}
-		})
-	}
-}
-
-func TestJunosConfirmCommitRequiresCurrentPendingEntry(t *testing.T) {
-	t.Parallel()
-	const current = junosCurrent
-	const pending = " commit confirmed, rollback in 3mins"
-	for _, tt := range []struct {
-		name, history, check string
-		want                 failure.Code
-	}{
-		{"confirmed", current + pending, "configuration check succeeds", failure.CodeUnset},
-		{"no_pending", current, "", failure.CodeUnconfirmed},
-		{"historical", current + "\r\n1   2025-11-30 11:20:00 PST by admin via cli" + pending, "", failure.CodeUnconfirmed},
-		{"silent_check", current + pending, "", failure.CodeUnconfirmed},
-		{"failed_check", current + pending, "error: configuration check-out failed", failure.CodeRejected},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			script := junosScript(reply("configure exclusive\n", junosConfig),
-				reply("run show system commit\n", tt.history+junosConfig))
-			if tt.history == current+pending {
-				script = append(script, reply("commit check\n", tt.check+junosConfig))
-			}
-			script = append(script, reply("exit configuration-mode\n", junosOp))
-			err := open(t, "juniper", script, func(ctx context.Context, s *connector.Session) error {
-				rec, err := s.ConfirmCommit(ctx)
-				if err == nil && rec.Evidence != "commit_ok" {
-					t.Errorf("confirmation evidence = %q", rec.Evidence)
-				}
-				return err
-			})
-			if code(err) != tt.want {
-				t.Fatalf("got %v, want %v", err, tt.want)
 			}
 		})
 	}

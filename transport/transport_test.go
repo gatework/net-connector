@@ -2,6 +2,7 @@ package transport_test
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -40,30 +41,34 @@ func TestRetryingFallbackStopsOnAuthenticationFailure(t *testing.T) {
 	}
 }
 
-func TestFetcherOf(t *testing.T) {
+func TestDialPreservesSelectedFetcher(t *testing.T) {
 	t.Parallel()
-	file := &struct {
-		transport.Dialer
-		transport.Fetcher
-	}{}
-	cycle := &transport.Retrying{}
-	cycle.Dialer = &transport.Fallback{Primary: cycle}
-	for _, tt := range []struct {
-		name   string
-		dialer transport.Dialer
-		found  bool
+	for _, tc := range []struct {
+		name      string
+		published transport.Fetcher
 	}{
-		{name: "values", dialer: transport.Retrying{Dialer: transport.Fallback{Primary: file}}, found: true},
-		{name: "pointers", dialer: &transport.Fallback{Primary: &transport.Retrying{Dialer: file}}, found: true},
-		{name: "only secondary", dialer: &transport.Fallback{Primary: dialFunc(nil), Secondary: file}},
-		{name: "nil wrapper", dialer: (*transport.Retrying)(nil)},
-		{name: "cycle", dialer: cycle},
+		{"dialer default", nil},
+		{"connection override", &struct{ transport.Fetcher }{}},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, ok := transport.FetcherOf(tt.dialer)
-			if ok != tt.found || ok && got != file || !ok && got != nil {
-				t.Fatalf("FetcherOf = %T, %v", got, ok)
+			leaf := &struct {
+				transport.Dialer
+				transport.Fetcher
+			}{}
+			leaf.Dialer = dialFunc(func(context.Context, transport.Target, transport.Auth, transport.Window) (transport.Connection, error) {
+				stream, peer := net.Pipe()
+				t.Cleanup(func() { _ = stream.Close(); _ = peer.Close() })
+				return transport.Connection{Stream: stream, Fetcher: tc.published}, nil
+			})
+			route := transport.Fallback{Primary: transport.Retrying{Dialer: leaf}}
+			conn, err := transport.Dial(t.Context(), route, transport.Target{}, transport.Auth{}, transport.Window{})
+			want := tc.published
+			if want == nil {
+				want = leaf
+			}
+			if err != nil || conn.Fetcher != want {
+				t.Fatalf("route fetcher %T: %v", conn.Fetcher, err)
 			}
 		})
 	}

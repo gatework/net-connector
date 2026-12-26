@@ -78,7 +78,12 @@ func (s *Session) allowed(ctx context.Context, write bool) error {
 		return failure.Wrap(failure.Primary(err), "connector: cancelled", err)
 	}
 	if write {
-		return s.guardWrite("connector: change")
+		if err := s.guardWrite("connector: change"); err != nil {
+			return err
+		}
+		if op := current(ctx); op != nil && op.proof != nil {
+			return s.checkProof(*op.proof)
+		}
 	}
 	return nil
 }

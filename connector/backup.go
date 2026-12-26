@@ -3,8 +3,6 @@ package connector
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"math"
 	"net/netip"
@@ -65,6 +63,13 @@ type BackupOptions struct {
 	Path string
 }
 
+func (o BackupOptions) transferTimeout() time.Duration {
+	if o.Timeout <= 0 {
+		return time.Minute
+	}
+	return o.Timeout
+}
+
 // Backup is one configuration backup with its evidence.
 type Backup struct {
 	Via Via `json:"via"`
@@ -75,15 +80,47 @@ type Backup struct {
 	Binary []byte `json:"-"`
 	// Device is the device's own transfer evidence (ViaTFTP).
 	Device *terminal.Receipt `json:"device,omitempty"`
-	// Received records the transfer evidence for TFTP and SFTP.
+	// Received records the transfer evidence for TFTP and SFTP. The caller
+	// owns any file at Received.Path and must remove it when done, even
+	// when Backup returns a validation error.
 	Received *transfer.Receipt `json:"received,omitempty"`
+	// SaveStage records the outcome of an optional save independently of
+	// the transfer. Retain it on failure to avoid replaying a device write.
+	SaveStage *StageResult `json:"save_stage,omitempty"`
+
+	pending transfer.RecoverableReservation
+}
+
+// WaitReceipt retrieves receiver evidence after an interrupted TFTP backup,
+// even after session close. The caller owns the file at Path on success.
+// A receipt alone never confirms the backup or changes its original outcome.
+// The pending handle is local to this result and is not serialized.
+func (b Backup) WaitReceipt(ctx context.Context) (transfer.Receipt, error) {
+	if b.Received != nil {
+		return *b.Received, nil
+	}
+	if b.pending == nil {
+		return transfer.Receipt{}, failure.New(failure.CodeUnsupported, "connector: backup").Because("no_receipt")
+	}
+	return b.pending.Wait(ctx)
+}
+
+// ReleaseReceipt abandons unclaimed TFTP files, including a commit in
+// progress. It is idempotent and leaves caller-owned files intact.
+func (b Backup) ReleaseReceipt() error {
+	if b.pending == nil {
+		return nil
+	}
+	return b.pending.Release()
 }
 
 // Backup reads the configuration, over the session or through a device
 // upload whose arrival the receiver confirms. A TFTP backup succeeds only
 // when the server received the reserved file from the device and, when
 // the device reported a byte count, the counts agree. An empty upload
-// or download cannot confirm a configuration backup.
+// or download cannot confirm a configuration backup. On TFTP failure,
+// recover a late receipt with WaitReceipt or call ReleaseReceipt to
+// abandon any unclaimed file.
 func (s *Session) Backup(ctx context.Context, o BackupOptions) (result Backup, err error) {
 	save := o.Save && (o.Via == ViaTFTP || o.Via == ViaSFTP)
 	ctx, done, err := s.acquireOp(ctx, &operation{kind: OpBackup, via: o.Via, save: save}, false)
@@ -114,14 +151,19 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	case ViaSFTP:
 		return s.pull(ctx, o)
 	case ViaTFTP:
+		return s.upload(ctx, o)
 	default:
 		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("via")
 	}
+}
+
+func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
+	b := Backup{Via: ViaTFTP}
 	if s.rcv == nil {
-		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("no_receiver")
+		return b, failure.New(failure.CodeInvalid, "connector: backup").Because("no_receiver")
 	}
 	if _, ok := driver.As[driver.Exporter](s.drv); !ok {
-		return Backup{}, failure.New(failure.CodeUnsupported, "connector: backup")
+		return b, failure.New(failure.CodeUnsupported, "connector: backup")
 	}
 	peer := s.dev.Mgmt.Unmap()
 	if o.AnySource {
@@ -129,41 +171,42 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	}
 	res, err := s.reserveUpload(peer)
 	if err != nil {
-		return Backup{}, err
+		return b, err
 	}
 	if res == nil {
-		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
+		return b, failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
 	}
 	defer res.Cancel()
+	b.pending, _ = res.(transfer.RecoverableReservation)
 	s.emit(ctx, Event{Kind: TransferReserved})
 	p, err := s.exportProcedure(driver.Export{Server: s.rcv.Address(), File: res.File(), VRF: o.VRF})
 	if err != nil {
-		return Backup{}, err
+		return b, err
 	}
-	if o.Save {
-		if err := s.planProcedure(ctx, OpExport, p, false); err != nil {
-			return Backup{}, err
-		}
-		if err := s.save(ctx); err != nil {
-			return Backup{}, err
-		}
-	}
-	rec, err := s.runExport(ctx, p, res.File())
-	b := Backup{Via: ViaTFTP, Device: &rec}
+	plan, err := s.prepareProcedure(ctx, OpExport, p, false)
 	if err != nil {
 		return b, err
 	}
-	wait := o.Timeout
-	if wait <= 0 {
-		wait = time.Minute
+	if o.Save {
+		stage, err := s.saveStage(ctx)
+		b.SaveStage = &stage
+		if err != nil {
+			return b, err
+		}
 	}
-	wctx, cancel := context.WithTimeout(ctx, wait)
+	rec, err := s.runExport(ctx, plan, res.File())
+	b.Device = &rec
+	if err != nil {
+		return b, err
+	}
+	wctx, cancel := context.WithTimeout(ctx, o.transferTimeout())
 	defer cancel()
 	s.emit(wctx, Event{Kind: TransferWaiting})
 	got, err := res.Wait(wctx)
 	if err != nil {
 		return b, failure.Wrap(failure.CodeUnconfirmed, "connector: backup", err).Because("not_received")
 	}
+	b.pending = nil
 	b.Received = &got
 	if got.File != res.File() || peer.IsValid() && got.Peer.Unmap() != peer {
 		return b, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("receipt_mismatch")
@@ -214,13 +257,17 @@ func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, error) {
 		if err != nil {
 			return nil, err
 		}
-		if r == nil || r.File() != info.FixedFile {
-			if r != nil {
-				r.Cancel()
-			}
-			return nil, failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
+		if r == nil || r.File() == info.FixedFile {
+			return r, nil // upload rejects a nil reservation from either receiver.
 		}
-		return r, nil
+		r.Cancel()
+		mismatch := failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
+		if pending, ok := r.(transfer.RecoverableReservation); ok {
+			if err := pending.Release(); err != nil {
+				return nil, errors.Join(mismatch, failure.Wrap(failure.CodeStorage, "connector: release", err))
+			}
+		}
+		return nil, mismatch
 	}
 	label := s.dev.Name
 	if label == "" {
@@ -238,76 +285,4 @@ func text(data []byte) string {
 		return string(data)
 	}
 	return ""
-}
-
-// pull fetches o.Path over SFTP. The receipt's Path is empty: the file is
-// returned in memory, bounded by Options.MaxOutput.
-func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
-	if s.fetch == nil {
-		return Backup{}, failure.New(failure.CodeUnsupported, "connector: backup").Because("no_sftp_transport")
-	}
-	if !terminal.SafeWord(o.Path) {
-		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("path")
-	}
-	if o.Save {
-		if err := s.save(ctx); err != nil {
-			return Backup{}, err
-		}
-	}
-	wait := o.Timeout
-	if wait <= 0 {
-		wait = time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	if err := s.allowed(ctx, false); err != nil {
-		return Backup{}, err
-	}
-	data, err := s.fetch(s.trace(ctx), o.Path)
-	if err != nil {
-		return Backup{Via: ViaSFTP}, err
-	}
-	sum := sha256.Sum256(data)
-	rec := transfer.Receipt{
-		File: o.Path, Bytes: int64(len(data)), SHA256: hex.EncodeToString(sum[:]),
-		Peer: s.dev.Mgmt, At: s.now().UTC(),
-	}
-	b := Backup{Via: ViaSFTP, Text: text(data), Received: &rec}
-	if b.Text == "" {
-		b.Binary = data
-	}
-	return b, nil
-}
-
-// download enforces the session's memory bound even for a custom Fetcher.
-// A failed write must not turn into a successful partial receipt.
-type download struct {
-	buf   bytes.Buffer
-	limit int64
-	err   error
-}
-
-func (d *download) Write(p []byte) (int, error) {
-	if d.err != nil {
-		return 0, d.err
-	}
-	if int64(len(p)) > d.limit-int64(d.buf.Len()) {
-		d.err = failure.New(failure.CodeLimit, "connector: backup").Because("file_too_large")
-		return 0, d.err
-	}
-	return d.buf.Write(p)
-}
-
-func (d *download) verify(n int64, err error) ([]byte, error) {
-	switch {
-	case d.err != nil:
-		return nil, d.err
-	case err != nil:
-		return nil, err
-	case n != int64(d.buf.Len()):
-		return nil, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
-	case n == 0:
-		return nil, failure.New(failure.CodeIncomplete, "connector: backup").Because("config_truncated")
-	}
-	return d.buf.Bytes(), nil
 }

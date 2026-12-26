@@ -55,6 +55,9 @@ type Window struct {
 type Connection struct {
 	Stream       io.ReadWriteCloser
 	PasswordUsed bool
+	// Fetcher belongs to the route that established this connection. It
+	// may open a second connection for a file pull. Nil disables pulls.
+	Fetcher Fetcher
 }
 
 // Dialer opens interactive streams. On failure it cleans up its resources
@@ -81,7 +84,7 @@ func (r Retrying) Dial(ctx context.Context, t Target, a Auth, w Window) (Connect
 	if wait <= 0 {
 		wait = time.Second
 	}
-	conn, err := dial(ctx, r.Dialer, t, a, w)
+	conn, err := Dial(ctx, r.Dialer, t, a, w)
 	for i := 1; i <= min(r.Retries, 5) && Retryable(err); i++ {
 		// Saturate rather than wrapping a long backoff into an instant retry.
 		delay := min(wait, time.Duration(math.MaxInt64)/time.Duration(i)) * time.Duration(i)
@@ -90,15 +93,17 @@ func (r Retrying) Dial(ctx context.Context, t Target, a Auth, w Window) (Connect
 			return Connection{}, Classify("transport: dial", ctx.Err())
 		case <-time.After(delay):
 		}
-		conn, err = dial(nextRound(ctx, i, err), r.Dialer, t, a, w)
+		conn, err = Dial(nextRound(ctx, i, err), r.Dialer, t, a, w)
 	}
 	return conn, err
 }
 
-// dial rechecks cancellation after a routing callback. An explicit
-// password-use fact also fences retries from a custom dialer that did
-// not attach AfterAuthentication to its error.
-func dial(ctx context.Context, d Dialer, t Target, a Auth, w Window) (Connection, error) {
+// Dial opens a transport, checking cancellation after routing callbacks.
+// A concrete dialer implementing Fetcher supplies the default capability
+// on success. Nested routes forward the connection selected by their leaf.
+// A reported password offer fences retries even for a custom dialer that
+// did not mark the error with AfterAuthentication.
+func Dial(ctx context.Context, d Dialer, t Target, a Auth, w Window) (Connection, error) {
 	if err := ctx.Err(); err != nil {
 		return Connection{}, Classify("transport: dial", err)
 	}
@@ -106,10 +111,16 @@ func dial(ctx context.Context, d Dialer, t Target, a Auth, w Window) (Connection
 		return Connection{}, failure.New(failure.CodeInvalid, "transport: missing dialer")
 	}
 	conn, err := d.Dial(ctx, t, a, w)
-	if err != nil && conn.PasswordUsed {
-		return Connection{}, AfterAuthentication(err)
+	if err != nil {
+		if conn.PasswordUsed {
+			err = AfterAuthentication(err)
+		}
+		return Connection{}, err
 	}
-	return conn, err
+	if conn.Fetcher == nil {
+		conn.Fetcher, _ = d.(Fetcher)
+	}
+	return conn, nil
 }
 
 type authenticatedDialError struct{ cause error }
@@ -172,40 +183,6 @@ type Fetcher interface {
 	Fetch(ctx context.Context, t Target, a Auth, path string, w io.Writer, limit int64) (int64, error)
 }
 
-// FetcherOf finds a Fetcher in d or in the dialers it wraps: Retrying's
-// dialer and Fallback's primary.
-func FetcherOf(d Dialer) (Fetcher, bool) {
-	// Only pointer wrappers can form cycles. Value dialers may contain
-	// functions or slices, so never compare those as interface keys.
-	seen := make(map[Dialer]bool)
-	for d != nil {
-		if f, ok := d.(Fetcher); ok {
-			return f, true
-		}
-		switch w := d.(type) {
-		case Retrying:
-			d = w.Dialer
-		case *Retrying:
-			if w == nil || seen[w] {
-				return nil, false
-			}
-			seen[w] = true
-			d = w.Dialer
-		case Fallback:
-			d = w.Primary
-		case *Fallback:
-			if w == nil || seen[w] {
-				return nil, false
-			}
-			seen[w] = true
-			d = w.Primary
-		default:
-			return nil, false
-		}
-	}
-	return nil, false
-}
-
 // Fallback dials Secondary when Primary fails before authentication, such
 // as SSH refused on a device that only runs Telnet. Authentication and
 // host key failures are returned at once: a credential is never offered
@@ -216,12 +193,12 @@ type Fallback struct {
 
 // Dial dials Primary, then Secondary.
 func (f Fallback) Dial(ctx context.Context, t Target, a Auth, w Window) (Connection, error) {
-	s, err := dial(ctx, f.Primary, t, a, w)
+	s, err := Dial(ctx, f.Primary, t, a, w)
 	if err == nil || !Retryable(err) || f.Secondary == nil || ctx.Err() != nil {
 		return s, err
 	}
 	traceOf(ctx).emit(ctx, Event{Kind: EventFallback}, err)
-	s, err2 := dial(ctx, f.Secondary, t, a, w)
+	s, err2 := Dial(ctx, f.Secondary, t, a, w)
 	if err2 != nil {
 		// Report the result of the route reached by fallback first. Keep
 		// the initial connection failure available in the error chain.

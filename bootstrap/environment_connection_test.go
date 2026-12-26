@@ -82,14 +82,19 @@ func (r *recording) open(label string) (terminal.Recording, error) {
 	return r, nil
 }
 
-func TestFromEnvironmentExplicitRecorder(t *testing.T) {
-	t.Parallel()
+func recordingPeer(t *testing.T, users chan<- string) netip.AddrPort {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := &gssh.Server{
-		PasswordHandler: func(_ gssh.Context, password string) bool { return password == "fixture" },
+		PasswordHandler: func(ctx gssh.Context, password string) bool {
+			if users != nil {
+				users <- ctx.User()
+			}
+			return password == "fixture"
+		},
 		Handler: func(sess gssh.Session) {
 			if _, err := io.WriteString(sess, "<core-1>"); err != nil {
 				return
@@ -107,7 +112,12 @@ func TestFromEnvironmentExplicitRecorder(t *testing.T) {
 	}
 	go func() { _ = server.Serve(ln) }()
 	t.Cleanup(func() { _ = server.Close() })
-	addr := netip.MustParseAddrPort(ln.Addr().String())
+	return netip.MustParseAddrPort(ln.Addr().String())
+}
+
+func TestFromEnvironmentExplicitRecorder(t *testing.T) {
+	t.Parallel()
+	addr := recordingPeer(t, nil)
 	for _, tc := range []struct {
 		name          string
 		inject, reset bool
@@ -189,5 +199,117 @@ func TestEnvironmentPortInstallsObserversAndPolicies(t *testing.T) {
 	})
 	if !errors.Is(err, blocked) || closeErr != nil || denials != 1 {
 		t.Fatal(err, closeErr, denials)
+	}
+}
+
+func pinnedEnvironment(t *testing.T, user string) context.Context {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "deployment.env")
+	if err := os.WriteFile(path, []byte("NC_DEVICE_USERNAME="+user+"\nNC_DEVICE_PASSWORD=fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := nboot.WithCredentialFile(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
+}
+
+func TestEnvironmentPortPinsArePerInvocation(t *testing.T) {
+	t.Parallel()
+	env := nboot.Env{Home: t.TempDir(), Environ: map[string]string{"NC_DEVICE_USERNAME": "reader", "NC_DEVICE_PASSWORD": "fixture"}}
+	read, write, incomplete := t.Context(), pinnedEnvironment(t, "writer"), pinnedEnvironment(t, "")
+	dev := device.Device{Platform: "h3c"}
+	for _, first := range []context.Context{read, incomplete, write} {
+		port := bootstrap.EnvironmentPort(env, nboot.Environment{})
+		_ = port.CanConnect(first, dev)
+		if !port.CanConnect(read, dev) || port.CanConnect(incomplete, dev) || !port.CanConnect(write, dev) {
+			t.Fatal("credential availability crossed invocation boundaries")
+		}
+	}
+}
+
+func TestEnvironmentPortSeparatesCredentialsAndRecording(t *testing.T) {
+	t.Parallel()
+	users := make(chan string, 8)
+	addr := recordingPeer(t, users)
+	home := t.TempDir()
+	var rec recording
+	env := nboot.Env{Home: home, Environ: map[string]string{
+		"NC_DEVICE_USERNAME": "reader", "NC_DEVICE_PASSWORD": "fixture",
+	}}
+	profile := nboot.Environment{SSH: nboot.SSHSettings{KnownHosts: filepath.Join(home, "known_hosts"), HostKeyPolicy: "accept-new", Port: int(addr.Port())}}
+	port := bootstrap.EnvironmentPort(env, profile, bootstrap.WithRecorder(rec.open))
+	dev := device.Device{ID: "test", Mgmt: addr.Addr(), Platform: "h3c"}.Normalize()
+	for _, user := range []string{"reader", "a", "b", "reader"} {
+		ctx := t.Context()
+		if user != "reader" {
+			ctx = pinnedEnvironment(t, user)
+		}
+		bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+		opErr, closeErr := port.Open(bounded, dev, func(context.Context, ops.Session) error { return nil })
+		cancel()
+		if opErr != nil || closeErr != nil {
+			t.Fatal(opErr, closeErr)
+		}
+		if got := <-users; got != user {
+			t.Errorf("session selected the wrong identity for %s", user)
+		}
+	}
+	if rec.closes != 2 {
+		t.Fatalf("want only two ordinary session recordings, got %d", rec.closes)
+	}
+}
+
+func TestEnvironmentPortConcurrentPins(t *testing.T) {
+	t.Parallel()
+	env := nboot.Env{Home: t.TempDir(), Environ: map[string]string{"NC_DEVICE_USERNAME": "reader", "NC_DEVICE_PASSWORD": "fixture"}}
+	port := bootstrap.EnvironmentPort(env, nboot.Environment{})
+	dev := device.Device{Platform: "h3c"}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{
+		{"profile", t.Context(), true},
+		{"writer", pinnedEnvironment(t, "writer"), true},
+		{"incomplete", pinnedEnvironment(t, ""), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for range 4 {
+				if port.CanConnect(tc.ctx, dev) != tc.want {
+					t.Fatal("credential availability changed across requests")
+				}
+			}
+		})
+	}
+}
+
+func TestFromEnvironmentPinnedIdentityGuard(t *testing.T) {
+	t.Parallel()
+	addr := recordingPeer(t, nil)
+	dir := t.TempDir()
+	env := nboot.Env{Home: dir}
+	profile := nboot.Environment{
+		EnvFile: filepath.Join(dir, "missing"),
+		SSH:     nboot.SSHSettings{KnownHosts: filepath.Join(dir, "known_hosts"), HostKeyPolicy: "accept-new", Port: int(addr.Port())},
+	}
+	ctx, cancel := context.WithTimeout(pinnedEnvironment(t, "deployer"), 10*time.Second)
+	defer cancel()
+	var rec recording
+	d, err := bootstrap.FromEnvironment(ctx, env, profile, bootstrap.WithIdentity(connector.IdentityEnforce), bootstrap.WithRecorder(rec.open))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := device.Device{ID: "test", Name: "other", Mgmt: addr.Addr(), Platform: "h3c"}.Normalize()
+	opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Session) error {
+		return s.Save(ctx)
+	})
+	if failure.Primary(opErr) != failure.CodeDrifted || failure.Reason(opErr) != "identity_mismatch" || closeErr != nil {
+		t.Fatalf("save=%v, close=%v", opErr, closeErr)
+	}
+	if rec.closes != 0 || rec.label != "" {
+		t.Fatal("recorded a deployment session")
 	}
 }

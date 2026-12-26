@@ -63,7 +63,7 @@ func (s *Session) login(ctx context.Context) error {
 	cases = append(cases, d.cases()...)
 	// The prompt is omitted. Collect every earlier turn under one budget,
 	// including input consumed by banner and credential handlers.
-	r, err := s.x.Expect(ctx, cases, expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput))
+	r, err := s.x.Expect(ctx, cases, expect.WithEmptyInput(), expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput))
 	if err != nil {
 		if errors.Is(context.Cause(ctx), expect.ErrTimeout) {
 			// Some devices print the refusal and go quiet without prompting again.

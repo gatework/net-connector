@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"fmt"
+	"iter"
 	"maps"
 	"regexp"
 	"slices"
@@ -24,6 +25,11 @@ type Command struct {
 	Allow Risk
 	// Mode is the mode the command needs; the session enters it first.
 	Mode Mode
+	// RequireMode checks the current mode without navigating. Use it when
+	// leaving and re-entering a mode would lose a lock or candidate.
+	RequireMode Mode
+	// ExpectMode checks the prompt after a successful command.
+	ExpectMode Mode
 	// Timeout bounds the whole command; zero uses the session default.
 	Timeout time.Duration
 	// Idle bounds the silence between two chunks of output; zero means
@@ -59,6 +65,9 @@ func (c Command) Validate() error {
 func (c Command) compile() (Command, error) {
 	if err := validateLine(c.Text); err != nil {
 		return Command{}, err
+	}
+	if c.RequireMode != ModeAny && c.Mode != ModeAny && c.RequireMode != c.Mode {
+		return Command{}, fmt.Errorf("terminal: conflicting mode requirements")
 	}
 	if c.Allow > RiskDisruptive {
 		return Command{}, fmt.Errorf("terminal: unknown risk allowance")
@@ -172,8 +181,9 @@ type Response struct {
 // Text returns Body joined by newlines.
 func (r Response) Text() string { return strings.Join(r.Body, "\n") }
 
-// OK reports whether the command was accepted.
-func (r Response) OK() bool { return r.Verdict == Accepted }
+// OK reports whether a command was accepted. An empty result carries
+// no evidence, even though Accepted has the numeric value zero.
+func (r Response) OK() bool { return r.Command != "" && r.Verdict == Accepted }
 
 // Reason returns the reason of the first issue, or "".
 func (r Response) Reason() Reason {
@@ -208,18 +218,52 @@ func compileCaptures(in []Signature) ([]Signature, error) {
 	return sigs, nil
 }
 
-func newCaptures(steps []Command) *captures {
-	c := &captures{names: map[string]bool{}, values: map[string]string{}}
-	for _, st := range steps {
-		for _, sg := range st.Capture {
-			for _, n := range sg.re.SubexpNames() {
-				if n != "" {
-					c.names[n] = true
+// captureNames enumerates every declared output, including optional
+// groups and alternative signatures that do not end up matching.
+func captureNames(sigs []Signature) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, sig := range sigs {
+			for _, name := range sig.re.SubexpNames() {
+				if name != "" && !yield(name) {
+					return
 				}
 			}
 		}
 	}
+}
+
+func forgetOutputs(vars map[string]string, sigs []Signature) {
+	for name := range captureNames(sigs) {
+		delete(vars, name)
+	}
+}
+
+func newCaptures(steps []Command) *captures {
+	c := &captures{names: map[string]bool{}, values: map[string]string{}}
+	for _, st := range steps {
+		for name := range captureNames(st.Capture) {
+			c.names[name] = true
+		}
+	}
 	return c
+}
+
+// Only declared capture names are placeholders. Keep other braces in
+// vendor command text intact.
+func validateCaptureOrder(steps []Command) error {
+	c := newCaptures(steps)
+	if len(c.names) == 0 {
+		return nil
+	}
+	for _, st := range steps {
+		if _, err := c.expand(st.Text); err != nil {
+			return err
+		}
+		for name := range captureNames(st.Capture) {
+			c.values[name] = "x"
+		}
+	}
+	return nil
 }
 
 // expand replaces the captured placeholders in text. A placeholder of a

@@ -56,10 +56,9 @@ type Saver interface {
 
 // CommitOptions configure a candidate commit.
 type CommitOptions struct {
-	// Confirm, when positive, commits with automatic rollback unless the
-	// commit is confirmed within this many minutes (Junos "commit
-	// confirmed"). The procedure does not confirm: the caller verifies the
-	// device and confirms with a Confirmer.
+	// Confirm requests a rollback window in minutes. Only a Confirmer
+	// with unique revision evidence may support it. The caller verifies
+	// the change before explicitly confirming that revision.
 	Confirm int
 	Comment string
 }
@@ -71,9 +70,11 @@ type Committer interface {
 }
 
 // Confirmer confirms a commit made with CommitOptions.Confirm, from
-// outside configuration mode.
+// outside configuration mode. The commit receipt must capture commit_id and
+// minutes. The device must condition confirmation on this exact revision,
+// including when reconnecting. A timer or a history position is insufficient.
 type Confirmer interface {
-	ConfirmProcedure() terminal.Procedure
+	ConfirmProcedure(commitID string) (terminal.Procedure, error)
 }
 
 // Candidate edits a private candidate configuration step by step, in the
@@ -145,6 +146,15 @@ type LoginState struct {
 // LoginInspector reads device state after login.
 type LoginInspector interface {
 	AfterLogin(banner, prompt string) (LoginState, error)
+}
+
+// PromptTruncation declares a documented prompt width in bytes and a
+// separate login banner signature that captures the full name as "host".
+// A driver must not declare a width inferred only from a short prompt.
+//
+//nolint:iface // optional contract between vendor drivers and connector sessions
+type PromptTruncation interface {
+	PromptTruncation() (width int, banner *regexp.Regexp)
 }
 
 // PromptInspector extracts fresh HA evidence from a matched device prompt.
@@ -360,6 +370,7 @@ const (
 	CapExport        Capability = "export"
 	CapCheckpoint    Capability = "checkpoint"
 	CapCommit        Capability = "commit"
+	CapSharedCommit  Capability = "shared_commit"
 	CapLogin         Capability = "login"
 	CapReadOnly      Capability = "readonly"
 	CapDetect        Capability = "detect"
@@ -391,7 +402,11 @@ func Capabilities(d Driver) []Capability {
 	add(save, CapSave)
 	add(export, CapExport)
 	add(checkpoint, CapCheckpoint)
-	add(commit, CapCommit)
+	rules, edits := As[CandidatePolicy](d)
+	shared := edits && rules.CandidateRules().Shared
+	add(commit && edits && !shared, CapCommit)
+	_, locks := As[SharedLocker](d)
+	add(commit && shared && locks, CapSharedCommit)
 	add(candidate, CapCandidate)
 	add(confirm, CapConfirm)
 	add(login, CapLogin)

@@ -25,6 +25,8 @@ type PANOS struct {
 
 var (
 	_ driver.Committer       = PANOS{}
+	_ driver.CandidatePolicy = PANOS{}
+	_ driver.SharedLocker    = PANOS{}
 	_ driver.ConfigReader    = PANOS{}
 	_ driver.LoginInspector  = PANOS{}
 	_ driver.PromptInspector = PANOS{}
@@ -98,13 +100,16 @@ func (PANOS) InspectPrompt(prompt string) (driver.LoginState, bool) {
 
 // CommitProcedure loads body in configuration mode and commits. PAN-OS
 // has no confirmed commit; the candidate outlives the session.
-func (PANOS) CommitProcedure(body []string, o driver.CommitOptions) (terminal.Procedure, error) {
-	if len(body) == 0 || o.Confirm != 0 {
+func (p PANOS) CommitProcedure(body []string, o driver.CommitOptions) (terminal.Procedure, error) {
+	if err := p.CandidateRules().Validate(body); err != nil {
+		return terminal.Procedure{}, err
+	}
+	if o.Confirm != 0 {
 		return terminal.Procedure{}, fmt.Errorf("%w: PAN-OS commit needs a body and has no confirmed commit", driver.ErrUnsupported)
 	}
-	steps := []terminal.Command{{Text: "configure", Mode: terminal.ModePrivileged}}
+	steps := []terminal.Command{{Text: "configure", Mode: terminal.ModePrivileged, RequireMode: terminal.ModePrivileged, ExpectMode: terminal.ModeConfig}}
 	for _, l := range body {
-		steps = append(steps, terminal.Command{Text: l, Mode: terminal.ModeConfig})
+		steps = append(steps, terminal.Command{Text: l, Mode: terminal.ModeConfig, RequireMode: terminal.ModeConfig, ExpectMode: terminal.ModeConfig})
 	}
 	commit := "commit"
 	if o.Comment != "" {
@@ -114,7 +119,7 @@ func (PANOS) CommitProcedure(body []string, o driver.CommitOptions) (terminal.Pr
 		commit += ` description "` + o.Comment + `"`
 	}
 	commitStep := len(steps)
-	steps = append(steps, terminal.Command{Text: commit, Timeout: 10 * time.Minute}, terminal.Command{Text: "exit"})
+	steps = append(steps, terminal.Command{Text: commit, Timeout: 10 * time.Minute, RequireMode: terminal.ModeConfig, ExpectMode: terminal.ModeConfig}, terminal.Command{Text: "exit", RequireMode: terminal.ModeConfig, ExpectMode: terminal.ModePrivileged})
 	return terminal.Procedure{
 		Name:  "commit",
 		Steps: steps,

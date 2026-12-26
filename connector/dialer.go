@@ -75,7 +75,7 @@ const (
 	IdentityOff IdentityPolicy = iota
 	// IdentityWarn logs a mismatch.
 	IdentityWarn
-	// IdentityEnforce refuses every change on a mismatch; reads proceed.
+	// IdentityEnforce requires a confirmed identity for every change. Reads proceed.
 	IdentityEnforce
 )
 
@@ -129,6 +129,7 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session,
 		return nil, failure.Wrap(failure.CodeUnsupported, "connector: platform", err)
 	}
 	s.drv = drv
+	s.candidatePlatform = s.hasCandidate()
 	s.inspector, _ = driver.As[driver.PromptInspector](drv)
 	if err := d.connect(ctx, s, drv.Grammar()); err != nil {
 		return nil, err
@@ -165,7 +166,7 @@ func (d *Dialer) Port() ops.Dialer { return port{d} }
 func (d *Dialer) newSession(dev device.Device) *Session {
 	s := &Session{dev: dev.Clone(), now: d.o.Now, log: d.o.Logger, rcv: d.o.Receiver}
 	s.life.observe, s.life.policies = d.o.Observe, d.o.Policies
-	if d.o.Observe != nil {
+	if s.instrumented() {
 		s.life.id = rand.Text()
 	}
 	s.state.Store(&driver.LoginState{Writable: true})
@@ -196,7 +197,6 @@ func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (e
 	if err := d.login(ctx, s, conn, g); err != nil {
 		return err
 	}
-	s.fetch = d.fetcher(s.dev, conn)
 	connected = true
 	return nil
 }
@@ -267,17 +267,18 @@ func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g 
 		}
 		return failure.Wrap(failure.CodeNoCreds, "connector: credentials", err)
 	}
-	link, err := conn.dialer.Dial(s.trace(ctx), conn.target, transportAuth(cr), transport.Window{Width: g.LineWidth(), Height: 24})
+	link, err := transport.Dial(s.trace(ctx), conn.dialer, conn.target, transportAuth(cr), transport.Window{Width: g.LineWidth(), Height: 24})
 	if err != nil {
 		return err
 	}
 	opts := terminal.Options{Timeout: d.o.Timeout, MaxOutput: d.o.MaxOutput, Logger: d.o.Logger, Recorder: d.o.Recorder,
-		Label: s.dev.Label(), Now: d.o.Now, Guard: s.guard, AllowWrite: s.allowWrite}
+		Label: s.dev.Label(), Now: d.o.Now, Guard: s.guard, ValidateCommand: s.checkRaw, AllowWrite: s.allowWrite}
 	if s.life.observe != nil {
 		opts.Observe = s.terminalEvent
 	}
 	if s.inspector != nil {
 		opts.PromptChanged = s.refreshRole
+		opts.Recheck = s.recheckRole
 	}
 	t, err := terminal.New(link.Stream, g, terminal.Credentials{Username: cr.Username, Password: cr.Password, Enable: cr.EnablePassword, PasswordUsed: link.PasswordUsed}, opts)
 	if err != nil {
@@ -287,7 +288,11 @@ func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g 
 		return errors.Join(err, closeError(link.Stream.Close()))
 	}
 	s.t = t
-	return t.Login(ctx)
+	if err := t.Login(ctx); err != nil {
+		return err
+	}
+	s.fetch = d.fetcher(s.dev, conn.target, link.Fetcher)
+	return nil
 }
 
 type port struct{ d *Dialer }
@@ -300,11 +305,9 @@ func (p port) CanConnect(ctx context.Context, dev device.Device) bool {
 	return p.d.CanConnect(ctx, dev)
 }
 
-// fetcher binds the device's transport, when it can pull files, to dev
-// and its credentials.
-func (d *Dialer) fetcher(dev device.Device, conn deviceTransport) func(context.Context, string) ([]byte, error) {
-	f, ok := transport.FetcherOf(conn.dialer)
-	if !ok {
+// fetcher binds a pull to the established route and the original endpoint.
+func (d *Dialer) fetcher(dev device.Device, target transport.Target, f transport.Fetcher) func(context.Context, string) ([]byte, error) {
+	if f == nil {
 		return nil
 	}
 	limit := int64(d.o.MaxOutput)
@@ -318,7 +321,7 @@ func (d *Dialer) fetcher(dev device.Device, conn deviceTransport) func(context.C
 			return nil, failure.Wrap(failure.CodeNoCreds, "connector: credentials", err)
 		}
 		dst := &download{limit: limit}
-		n, err := f.Fetch(ctx, conn.target, transportAuth(cr), path, dst, limit)
+		n, err := f.Fetch(ctx, target, transportAuth(cr), path, dst, limit)
 		return dst.verify(n, err)
 	}
 }

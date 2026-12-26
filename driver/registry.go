@@ -2,6 +2,7 @@ package driver
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/gatework/netops/device"
@@ -68,3 +69,26 @@ func (r *Registry) Classify(id device.Identity) (string, bool) {
 	}
 	return r.order[i].Platform(), true
 }
+
+// WithAliases returns a new registry with inventory keys mapped to existing
+// platforms. Canonical classification order and aliased capabilities are
+// preserved. Alias targets must exist in the original registry.
+func (r *Registry) WithAliases(aliases map[string]string) (*Registry, error) {
+	drivers := r.Drivers()
+	for _, key := range slices.Sorted(maps.Keys(aliases)) {
+		d, err := r.Lookup(aliases[key])
+		if err != nil {
+			return nil, err
+		}
+		drivers = append(drivers, alias{Driver: d, key: key})
+	}
+	return NewRegistry(drivers...)
+}
+
+type alias struct {
+	Driver
+	key string
+}
+
+func (a alias) Platform() string { return a.key }
+func (a alias) Unwrap() Driver   { return a.Driver }

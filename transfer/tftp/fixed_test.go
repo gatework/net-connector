@@ -247,3 +247,70 @@ func TestFixedReservationsBindPeerAndKeepIndependentFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseTransfersSpoolOwnershipOnce(t *testing.T) {
+	t.Parallel()
+	for _, when := range []string{"commit", "published", "claimed", "race"} {
+		t.Run(when, func(t *testing.T) {
+			t.Parallel()
+			peer := netip.MustParseAddr("192.0.2.1")
+			const name = "config"
+			s := &Server{o: Options{Dir: t.TempDir(), Now: time.Now, TTL: time.Minute, MaxSize: 1024}, pending: make(map[string]map[netip.Addr]*ticket)}
+			r, err := s.ReserveFile(name, peer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			holder, ok := r.(transfer.RecoverableReservation)
+			if !ok {
+				t.Fatal("missing late file release")
+			}
+			if when == "commit" {
+				// The timestamp is taken after the rename, before receipt publication.
+				s.o.Now = func() time.Time {
+					if tk := s.pending[name][peer]; tk != nil && tk.committing {
+						if err := holder.Release(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return time.Now()
+				}
+			}
+			if err := s.receive(name, incoming{bytes.NewReader([]byte("valid")), peer}); err != nil {
+				t.Fatal(err)
+			}
+			var rec transfer.Receipt
+			var waitErr, releaseErr error
+			switch when {
+			case "claimed":
+				rec, waitErr = r.Wait(t.Context())
+				releaseErr = holder.Release()
+			case "race":
+				var wg sync.WaitGroup
+				wg.Go(func() { rec, waitErr = r.Wait(t.Context()) })
+				wg.Go(func() { releaseErr = holder.Release() })
+				wg.Wait()
+			default:
+				releaseErr = holder.Release()
+				rec, waitErr = r.Wait(t.Context())
+			}
+			if releaseErr != nil {
+				t.Fatal(releaseErr)
+			}
+			if err := holder.Release(); err != nil {
+				t.Fatal(err)
+			}
+			files, err := os.ReadDir(s.o.Dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if waitErr == nil {
+				body, err := os.ReadFile(rec.Path)
+				if err != nil || len(files) != 1 || string(body) != "valid" || when == "commit" || when == "published" {
+					t.Fatalf("lost caller-owned file: %v, %d files", err, len(files))
+				}
+			} else if failure.Primary(waitErr) != failure.CodeCancelled || len(files) != 0 || when == "claimed" {
+				t.Fatalf("unclaimed file: %v, %d files", waitErr, len(files))
+			}
+		})
+	}
+}

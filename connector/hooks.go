@@ -129,7 +129,8 @@ type lifecycle struct {
 type operation struct {
 	callback                       *callbackContext
 	proof                          *CommitProof
-	id, parent                     uint64
+	id                             uint64
+	parent                         *operation
 	kind                           OpKind
 	started                        time.Time
 	write                          bool
@@ -138,10 +139,18 @@ type operation struct {
 	save, confirmed, pending       bool
 	accepted, rejected, unanswered int
 	failedSteps                    int
+	interrupted                    atomic.Bool
 }
 
 // Keep an instrumented context opaque when formatted.
 func (op *operation) String() string { return string(op.kind) }
+
+func (op *operation) parentID() uint64 {
+	if op.parent == nil {
+		return 0
+	}
+	return op.parent.id
+}
 
 type operationKey struct{}
 
@@ -153,7 +162,7 @@ func current(ctx context.Context) *operation {
 func (s *Session) start(ctx context.Context, kind OpKind) context.Context {
 	op := &operation{kind: kind}
 	if parent := current(ctx); parent != nil {
-		op.parent, op.via, op.save = parent.id, parent.via, parent.save
+		op.parent, op.via, op.save = parent, parent.via, parent.save
 	}
 	return s.begin(ctx, op)
 }
@@ -174,6 +183,9 @@ func (s *Session) finish(ctx context.Context, err error) {
 	}
 	op := current(ctx)
 	ev := outcome(OperationFinished, err)
+	if op.interrupted.Load() && err == nil {
+		ev.Code = failure.CodeInternal
+	}
 	ev.Duration = s.now().Sub(op.started)
 	ev.Accepted, ev.Rejected, ev.Unanswered = op.accepted, op.rejected, op.unanswered
 	ev.Confirmed, ev.Pending = op.confirmed, op.pending
@@ -205,15 +217,22 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 	ev.Sequence = s.life.sequence.Add(1)
 	ev.SessionID, ev.CorrelationID = s.life.id, correlationID(ctx)
 	if op != nil {
-		ev.Op, ev.OperationID, ev.ParentID = op.kind, op.id, op.parent
+		ev.Op, ev.OperationID, ev.ParentID = op.kind, op.id, op.parentID()
 		ev.Via, ev.Save = op.via, op.save
 	}
+	returned := false
 	defer func() {
 		if recover() != nil {
 			s.log.WarnContext(callbackFor(ctx), "connector: observer panic")
+		} else if !returned {
+			// A Goexit unwinds deferred completions with zero return values.
+			for active := op; active != nil; active = active.parent {
+				active.interrupted.Store(true)
+			}
 		}
 	}()
 	s.life.observe(callbackFor(ctx), ev)
+	returned = true
 }
 
 func (s *Session) terminalEvent(ctx context.Context, fact terminal.Event) {
@@ -248,7 +267,7 @@ func (s *Session) check(ctx context.Context, c Check) error {
 
 func (s *Session) checkWith(ctx, filtered context.Context, c Check) error {
 	op := current(ctx)
-	c.SessionID, c.OperationID, c.ParentID, c.CorrelationID = s.life.id, op.id, op.parent, correlationID(ctx)
+	c.SessionID, c.OperationID, c.ParentID, c.CorrelationID = s.life.id, op.id, op.parentID(), correlationID(ctx)
 	c.DeviceID, c.Platform = s.dev.ID, s.dev.Platform
 	state := s.State()
 	c.Role, c.Writable = safeRole(state.Role), state.Writable && !s.identityMismatch

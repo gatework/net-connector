@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/netops/failure"
@@ -173,7 +174,7 @@ func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	if err != nil {
 		return b, err
 	}
-	if res == nil {
+	if extension.Nil(res) {
 		return b, failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
 	}
 	defer res.Cancel()
@@ -257,7 +258,7 @@ func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, error) {
 		if err != nil {
 			return nil, err
 		}
-		if r == nil || r.File() == info.FixedFile {
+		if extension.Nil(r) || r.File() == info.FixedFile {
 			return r, nil // upload rejects a nil reservation from either receiver.
 		}
 		r.Cancel()

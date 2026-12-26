@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
@@ -87,8 +88,11 @@ type Dialer struct {
 
 // NewDialer validates the options.
 func NewDialer(o Options) (*Dialer, error) {
-	if o.Registry == nil || o.Credentials == nil || o.Transport == nil {
+	if o.Registry == nil || extension.Nil(o.Credentials) || extension.Nil(o.Transport) {
 		return nil, failure.New(failure.CodeInvalid, "connector: registry, credentials and transport are required")
+	}
+	if extension.Nil(o.Receiver) {
+		o.Receiver = nil
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
@@ -115,7 +119,7 @@ func NewDialer(o Options) (*Dialer, error) {
 
 // CanConnect reports whether credentials exist for dev.
 func (d *Dialer) CanConnect(ctx context.Context, dev device.Device) bool {
-	_, err := d.o.Credentials.Lookup(ctx, dev)
+	_, err := d.credentials(ctx, dev)
 	return err == nil
 }
 
@@ -123,7 +127,18 @@ func (d *Dialer) CanConnect(ctx context.Context, dev device.Device) bool {
 func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session, err error) {
 	s := d.newSession(dev)
 	ctx = s.start(ctx, OpLogin)
-	defer func() { s.finish(ctx, err) }()
+	// Until the completion observer returns the caller has no session
+	// handle. An abnormal exit here must still relinquish the device slot.
+	finished := false
+	defer func() {
+		if !finished && session != nil {
+			_ = session.CloseContext(ctx)
+		}
+	}()
+	defer func() {
+		s.finish(ctx, err)
+		finished = true
+	}()
 	drv, err := d.o.Registry.Lookup(dev.Platform)
 	if err != nil {
 		return nil, failure.Wrap(failure.CodeUnsupported, "connector: platform", err)
@@ -162,6 +177,25 @@ func (d *Dialer) Open(ctx context.Context, dev device.Device, fn func(context.Co
 
 // Port adapts the dialer to the netops ops.Dialer port.
 func (d *Dialer) Port() ops.Dialer { return port{d} }
+
+func (d *Dialer) credentials(ctx context.Context, dev device.Device) (credential.Credentials, error) {
+	const op = "connector: credentials"
+	if err := ctx.Err(); err != nil {
+		return credential.Credentials{}, extension.Failure(op, err, "")
+	}
+	cr, err := d.o.Credentials.Lookup(ctx, dev.Clone())
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		return cr, nil
+	}
+	var coded failure.Coded
+	if errors.As(err, &coded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return credential.Credentials{}, extension.Failure(op, err, "")
+	}
+	return credential.Credentials{}, failure.Wrap(failure.CodeNoCreds, op, err)
+}
 
 func (d *Dialer) newSession(dev device.Device) *Session {
 	s := &Session{dev: dev.Clone(), now: d.o.Now, log: d.o.Logger, rcv: d.o.Receiver}
@@ -245,7 +279,7 @@ type deviceTransport struct {
 func (d *Dialer) transport(dev device.Device) deviceTransport {
 	t := d.o.Transport
 	if d.o.TransportFor != nil {
-		if c := d.o.TransportFor(dev); c != nil {
+		if c := d.o.TransportFor(dev); !extension.Nil(c) {
 			t = c
 		}
 	}
@@ -260,12 +294,9 @@ func (d *Dialer) transport(dev device.Device) deviceTransport {
 
 // login transfers ownership only after terminal construction succeeds.
 func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g terminal.Grammar) error {
-	cr, err := d.o.Credentials.Lookup(ctx, s.dev.Clone())
+	cr, err := d.credentials(ctx, s.dev)
 	if err != nil {
-		if _, ok := errors.AsType[*failure.Error](err); ok {
-			return err
-		}
-		return failure.Wrap(failure.CodeNoCreds, "connector: credentials", err)
+		return err
 	}
 	link, err := transport.Dial(s.trace(ctx), conn.dialer, conn.target, transportAuth(cr), transport.Window{Width: g.LineWidth(), Height: 24})
 	if err != nil {
@@ -307,18 +338,17 @@ func (p port) CanConnect(ctx context.Context, dev device.Device) bool {
 
 // fetcher binds a pull to the established route and the original endpoint.
 func (d *Dialer) fetcher(dev device.Device, target transport.Target, f transport.Fetcher) func(context.Context, string) ([]byte, error) {
-	if f == nil {
+	if extension.Nil(f) {
 		return nil
 	}
 	limit := int64(d.o.MaxOutput)
 	if limit <= 0 {
 		limit = 64 << 20
 	}
-	dev = dev.Clone()
 	return func(ctx context.Context, path string) ([]byte, error) {
-		cr, err := d.o.Credentials.Lookup(ctx, dev)
+		cr, err := d.credentials(ctx, dev)
 		if err != nil {
-			return nil, failure.Wrap(failure.CodeNoCreds, "connector: credentials", err)
+			return nil, err
 		}
 		dst := &download{limit: limit}
 		n, err := f.Fetch(ctx, target, transportAuth(cr), path, dst, limit)

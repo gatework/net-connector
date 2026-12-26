@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math"
 	"net"
-	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,6 +17,7 @@ import (
 	"golang.org/x/text/encoding"
 
 	"github.com/gatework/expect"
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/secret"
 )
@@ -38,7 +38,7 @@ type Options struct {
 	// MaxOutput bounds the login banner and each command response in
 	// bytes; zero means 64 MiB.
 	MaxOutput int
-	// Logger receives lifecycle events, never device output.
+	// Logger receives lifecycle events without stream lengths or device output.
 	Logger *slog.Logger
 	// Recorder receives redacted traffic when provided. A nil factory
 	// disables recording.
@@ -105,6 +105,8 @@ type Session struct {
 	question Reason
 	// scriptStep is the one-based script position held by the active operation.
 	scriptStep int
+	// The operation owner records an observer exit before unwinding.
+	interrupted EventKind
 }
 
 type modePrompt struct {
@@ -116,7 +118,7 @@ type modePrompt struct {
 // New takes ownership of stream on success. It validates the grammar and
 // configures redaction before the expect reader can consume device output.
 func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*Session, error) {
-	if nilCloser(stream) {
+	if extension.Nil(stream) {
 		return nil, failure.New(failure.CodeInternal, "terminal: session").Because(string(ReasonNilStream))
 	}
 	c, err := g.Clone().compile()
@@ -207,18 +209,6 @@ func (s *sessionStream) SetWriteDeadline(t time.Time) error {
 		return stream.SetWriteDeadline(t)
 	}
 	return errors.ErrUnsupported
-}
-
-func nilCloser(c io.Closer) bool {
-	v := reflect.ValueOf(c)
-	switch v.Kind() { //nolint:exhaustive // only nil-capable stream types are relevant
-	case reflect.Invalid:
-		return true
-	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
-		return v.IsNil()
-	default:
-		return false
-	}
 }
 
 // Close ends the session and closes the stream and any recording once.
@@ -388,7 +378,7 @@ func (s *Session) start(stream io.ReadWriteCloser) error {
 	bufferLimit := min(s.o.MaxOutput, math.MaxInt-overhead) + overhead
 	opts := []expect.SessionOption{
 		expect.WithLineEnding(ending), expect.WithBufferLimit(bufferLimit), expect.WithRemoveNulls(true),
-		expect.WithLogger(s.o.Logger), expect.WithLabel(s.o.Label),
+		expect.WithLogger(slog.New(streamLog{s.o.Logger.Handler()})), expect.WithLabel(s.o.Label),
 		expect.WithRedaction(secrets, s.c.redact...),
 		// Prompts, pagers and questions are matched on the text a screen
 		// shows. The tap can still see redacted terminal control sequences.

@@ -3,10 +3,12 @@ package connector_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,9 +16,83 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
+	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 )
+
+type lookupFunc func(context.Context, device.Device) (credential.Credentials, error)
+
+func (f lookupFunc) Lookup(ctx context.Context, dev device.Device) (credential.Credentials, error) {
+	return f(ctx, dev)
+}
+
+func TestCredentialBoundary(t *testing.T) {
+	t.Parallel()
+	const private = "private-marker"
+	for _, tc := range []struct {
+		err  error
+		want failure.Code
+	}{
+		{context.Canceled, failure.CodeCancelled},
+		{context.DeadlineExceeded, failure.CodeTimeout},
+		{failure.New(failure.CodeAuth, private).Because(private), failure.CodeAuth},
+		{errors.New(private), failure.CodeNoCreds},
+	} {
+		t.Run(string(tc.want), func(t *testing.T) {
+			t.Parallel()
+			provider := lookupFunc(func(_ context.Context, d device.Device) (credential.Credentials, error) {
+				d.Labels["site"] = "altered"
+				return credential.Credentials{}, fmt.Errorf("%s: %w", private, tc.err)
+			})
+			o := options(t, connectortest.NewDialer(t))
+			o.Credentials = provider
+			d, err := connector.NewDialer(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := dev("h3c")
+			target.Labels = map[string]string{"site": "original"}
+			if d.CanConnect(t.Context(), target) || target.Labels["site"] != "original" {
+				t.Fatal("credential lookup changed caller inventory")
+			}
+			_, err = d.Dial(t.Context(), target)
+			if code(err) != tc.want || !errors.Is(err, tc.err) || failure.Reason(err) != "" ||
+				strings.Contains(fmt.Sprintf("%v %#v", err, err), private) {
+				t.Fatal("credential error leaked text or lost cause or classification")
+			}
+		})
+	}
+}
+
+func TestDialerTypedNilDependencies(t *testing.T) {
+	t.Parallel()
+	var tr *connectortest.Dialer
+	var provider *credential.Static
+	o := options(t, tr)
+	if _, err := connector.NewDialer(o); code(err) != failure.CodeInvalid {
+		t.Fatalf("missing transport: %v", err)
+	}
+	o = options(t, connectortest.NewDialer(t, append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n"))))
+	valid := o.Credentials
+	o.Credentials = provider
+	if _, err := connector.NewDialer(o); code(err) != failure.CodeInvalid {
+		t.Fatalf("missing credentials: %v", err)
+	}
+	o.Credentials = valid
+	o.TransportFor = func(device.Device) transport.Dialer { return tr }
+	d, err := connector.NewDialer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := d.Dial(t.Context(), dev("h3c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 type emptyTransport struct{ stream io.ReadWriteCloser }
 

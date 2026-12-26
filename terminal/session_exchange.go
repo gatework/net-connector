@@ -107,6 +107,9 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 		}
 	}
 	r, pending, err := s.sendAndWait(ctx, cmd, cases, opts...)
+	// Replies already sent are evidence even when the final verdict is
+	// lost. Keep only their rule names, never the answer text.
+	pending.Answered = x.answered
 	if err != nil {
 		return pending, err
 	}
@@ -139,7 +142,7 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 		resp.Notices = append(resp.Notices, Issue{Reason: s.question, Line: len(resp.Body)})
 	}
 	resp.WriteReceipt = pending.WriteReceipt
-	resp.Answered, resp.Duration = x.answered, pending.Duration
+	resp.Answered, resp.Duration = pending.Answered, pending.Duration
 	return resp, nil
 }
 
@@ -267,7 +270,7 @@ func (s *Session) readPending(ctx context.Context) (bool, error) {
 		}
 		return false, s.fail("terminal: pending input", err)
 	}
-	s.o.Logger.DebugContext(ctx, "terminal: pending input", "bytes", len(r.Match))
+	s.o.Logger.DebugContext(ctx, "terminal: pending input")
 	prior := s.mode
 	atPrompt := false
 	for line := range strings.FieldsFuncSeq(r.Match, func(c rune) bool { return c == '\n' || c == '\r' }) {

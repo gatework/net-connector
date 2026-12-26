@@ -4,6 +4,7 @@
 # tools, never here.
 declared:
   - .
+  - ./internal/extension
   - ./transport
   - ./transport/ssh
   - ./transport/telnet
@@ -30,6 +31,10 @@ declared:
   - ./connectortest
 
 rules:
+  - name: extension checks have no local dependencies
+    packages: [./internal/extension]
+    deny: [./...]
+
   - name: root documents the module only
     packages: [.]
     deny: [./...]
@@ -67,7 +72,7 @@ rules:
 
   - name: driver defines the platform contract only
     packages: [./driver]
-    only_local: [./terminal]
+    only_local: [./terminal, ./internal/extension]
 
   - name: vendor families depend on the contract, not on each other
     packages: [./vendors/centec, ./vendors/cisco, ./vendors/fortinet, ./vendors/h3c, ./vendors/hillstone,

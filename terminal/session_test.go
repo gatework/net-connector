@@ -1,10 +1,12 @@
 package terminal_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"os"
@@ -93,6 +95,49 @@ func steps(more ...connectortest.Step) []connectortest.Step {
 }
 
 func code(err error) failure.Code { return failure.Primary(err) }
+
+func TestSensitiveSendLengthsOmittedFromDebugLog(t *testing.T) {
+	t.Parallel()
+	const command = "description private-example"
+	stream, _ := connectortest.Start(t, steps(connectortest.Reply(command+"\n", command+"\r\nsw1#"))...)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Logger: logger, PromptSettle: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(t.Context(), terminal.Command{Text: command, Sensitive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), command) || strings.Contains(logs.String(), "s3cret") {
+		t.Fatal("private text reached session log")
+	}
+	sends := 0
+	for line := range strings.Lines(logs.String()) {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"bytes", "bytes_in", "bytes_out", "pending", "tail"} {
+			if _, ok := event[key]; ok {
+				t.Fatalf("sensitive stream metadata %s revealed by debug log", key)
+			}
+		}
+		if event["op"] == string(expect.OpSend) {
+			sends++
+		}
+	}
+	if sends < 2 {
+		t.Fatal("expected login and command send metadata")
+	}
+}
 
 func TestLoginEscalatesAndPrepares(t *testing.T) {
 	t.Parallel()
@@ -622,6 +667,29 @@ func save() terminal.Procedure {
 	}
 }
 
+func TestUnansweredProcedureRetainsDeliveredReplies(t *testing.T) {
+	t.Parallel()
+	const wire = "copy running-config startup-config\n"
+	s, _ := session(t, steps(
+		connectortest.Reply(wire, "Destination filename [startup-config]? "),
+		connectortest.Hangup("\n"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.Execute(t.Context(), save())
+	if code(err) != failure.CodeClosed || rec.Evidence != "" || len(rec.Responses) != 1 || s.Healthy() {
+		t.Fatalf("unexpected receipt on disconnect: responses=%d err=%v", len(rec.Responses), err)
+	}
+	r := rec.Responses[0]
+	if !r.Sent || r.Written != len(wire) || r.Verdict != terminal.Unanswered || len(r.Answered) != 1 || r.Answered[0] != "dest_filename" {
+		t.Fatalf("lost reply metadata: sent=%v written=%d verdict=%v replies=%v", r.Sent, r.Written, r.Verdict, r.Answered)
+	}
+	if _, err := s.Execute(t.Context(), save()); code(err) != failure.CodeClosed {
+		t.Fatalf("allowed a retry on a broken stream: %v", err)
+	}
+}
+
 func TestProcedureNeedsEvidence(t *testing.T) {
 	t.Parallel()
 	ok, _ := session(t, steps(
@@ -725,8 +793,10 @@ func TestRunOutputLimit(t *testing.T) {
 	if err := s.Login(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Run(t.Context(), terminal.Command{Text: "show run"}); code(err) != failure.CodeLimit || !errors.Is(err, expect.ErrOutputLimit) {
-		t.Fatalf("got %v, want CodeLimit", err)
+	over, err := s.Run(t.Context(), terminal.Command{Text: "show run"})
+	if code(err) != failure.CodeLimit || !errors.Is(err, expect.ErrOutputLimit) ||
+		!over.Sent || over.Written != len("show run\n") || over.Verdict != terminal.Unanswered || over.Raw != "" {
+		t.Fatalf("limit: sent=%v written=%d verdict=%v err=%v", over.Sent, over.Written, over.Verdict, err)
 	}
 	r, err := s.Run(t.Context(), terminal.Command{Text: "show clock"})
 	if err != nil || r.Text() != "08:00:00 UTC" {

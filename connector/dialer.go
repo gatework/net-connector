@@ -36,7 +36,7 @@ type Options struct {
 	TransportFor func(device.Device) transport.Dialer
 	// PortFor, when set, overrides Port per device; zero uses Port.
 	PortFor func(device.Device) int
-	// PerDevice bounds the concurrent sessions to one management address,
+	// PerDevice bounds concurrent connections (including SFTP) to an address,
 	// so batch jobs do not exhaust a device's VTY lines; zero means no
 	// bound. A Dial waits for a free slot until ctx ends.
 	PerDevice int
@@ -83,7 +83,7 @@ const (
 // Dialer opens sessions. It is safe for concurrent use.
 type Dialer struct {
 	o     Options
-	slots *slots
+	slots *Limiter
 }
 
 // NewDialer validates the options.
@@ -100,8 +100,12 @@ func NewDialer(o Options) (*Dialer, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	if o.PerDevice < 0 {
-		return nil, failure.New(failure.CodeInvalid, "connector: negative PerDevice")
+	if o.Port < 0 || o.Port > 65535 {
+		return nil, failure.New(failure.CodeInvalid, "connector: port")
+	}
+	slots, err := NewLimiter(0, o.PerDevice)
+	if err != nil {
+		return nil, err
 	}
 	if o.Identity > IdentityEnforce {
 		return nil, failure.New(failure.CodeInvalid, "connector: identity").Because("identity_policy")
@@ -114,7 +118,7 @@ func NewDialer(o Options) (*Dialer, error) {
 	for platform, commands := range o.Preparation {
 		o.Preparation[platform] = slices.Clone(commands)
 	}
-	return &Dialer{o: o, slots: newSlots(o.PerDevice)}, nil
+	return &Dialer{o: o, slots: slots}, nil
 }
 
 // CanConnect reports whether credentials exist for dev.
@@ -138,6 +142,9 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session,
 	defer func() {
 		s.finish(ctx, err)
 		finished = true
+		if session != nil {
+			go session.retireOnDisconnect(cleanupContext(ctx))
+		}
 	}()
 	drv, err := d.o.Registry.Lookup(dev.Platform)
 	if err != nil {
@@ -209,7 +216,9 @@ func (d *Dialer) newSession(dev device.Device) *Session {
 
 func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (err error) {
 	s.emit(ctx, Event{Kind: SlotWaiting})
-	s.release, err = d.slots.acquire(ctx, s.dev.Mgmt)
+	shared, _ := ctx.Value(limiterKey{}).(*Limiter)
+	s.limits = connectionLimits{local: d.slots, shared: shared}
+	s.release, err = s.limits.reserve(ctx, s.dev.Mgmt, true)
 	if err != nil {
 		return err
 	}
@@ -227,7 +236,10 @@ func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (e
 	if err := s.check(ctx, Check{Phase: CheckOperation}); err != nil {
 		return err
 	}
-	conn := d.transport(s.dev.Clone())
+	conn, err := d.transport(s.dev)
+	if err != nil {
+		return err
+	}
 	if err := d.login(ctx, s, conn, g); err != nil {
 		return err
 	}
@@ -276,20 +288,23 @@ type deviceTransport struct {
 	target transport.Target
 }
 
-func (d *Dialer) transport(dev device.Device) deviceTransport {
+func (d *Dialer) transport(dev device.Device) (deviceTransport, error) {
 	t := d.o.Transport
 	if d.o.TransportFor != nil {
-		if c := d.o.TransportFor(dev); !extension.Nil(c) {
+		if c := d.o.TransportFor(dev.Clone()); !extension.Nil(c) {
 			t = c
 		}
 	}
 	port := d.o.Port
 	if d.o.PortFor != nil {
-		if p := d.o.PortFor(dev); p > 0 {
+		if p := d.o.PortFor(dev.Clone()); p != 0 {
+			if p < 0 || p > 65535 {
+				return deviceTransport{}, failure.New(failure.CodeInvalid, "connector: route port")
+			}
 			port = p
 		}
 	}
-	return deviceTransport{dialer: t, target: transport.Target{Host: dev.Mgmt.String(), Port: port}}
+	return deviceTransport{dialer: t, target: transport.Target{Host: dev.Mgmt.String(), Port: port}}, nil
 }
 
 // login transfers ownership only after terminal construction succeeds.

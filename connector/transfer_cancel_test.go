@@ -21,7 +21,7 @@ import (
 // Keep the CLI synchronized during the independent data transfer. Close
 // must cancel the transfer, drain Backup and still log out exactly once.
 type blockedFetcher struct {
-	*connectortest.Dialer
+	transport.Dialer
 	started      chan struct{}
 	ignoreCancel bool
 }
@@ -122,6 +122,9 @@ func closeDuringBackup(t *testing.T, opts connector.Options, dv device.Device, o
 	t.Helper()
 	var log events
 	opts.Observe, opts.PerDevice = log.Observe, 1
+	if o.Via == connector.ViaSFTP {
+		opts.PerDevice = 2 // CLI plus the independent transfer.
+	}
 	d, err := connector.NewDialer(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -210,5 +213,50 @@ func checkTransferShutdown(t *testing.T, log *events, via connector.Via, wantCod
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("shutdown events = %v, want %v", got, want)
+	}
+}
+
+func TestCloseAfterPeerDisconnectCancelsFetch(t *testing.T) {
+	t.Parallel()
+	stream, _ := connectortest.Start(t, h3cLogin...)
+	f := &blockedFetcher{Dialer: emptyTransport{stream}, started: make(chan struct{})}
+	d, err := connector.NewDialer(options(t, f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := connector.NewLimiter(2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(connector.WithLimiter(t.Context(), l), 2*time.Second)
+	defer cancel()
+	s, err := d.Dial(ctx, dev("h3c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "startup.cfg"})
+		done <- err
+	}()
+	select {
+	case <-f.started:
+	case <-ctx.Done():
+		t.Fatal("fetch did not start")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.Done():
+	case <-ctx.Done():
+		t.Fatal("CLI did not disconnect")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; ctx.Err() != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close did not cancel file transfer: %v, parent = %v", err, ctx.Err())
 	}
 }

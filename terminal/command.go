@@ -32,6 +32,8 @@ type Command struct {
 	ExpectMode Mode
 	// Timeout bounds the whole command; zero uses the session default.
 	Timeout time.Duration
+	// MaxOutput optionally tightens the session output limit for this response.
+	MaxOutput int64
 	// Idle bounds the silence between two chunks of output; zero means
 	// no separate bound.
 	Idle time.Duration
@@ -63,6 +65,9 @@ func (c Command) Validate() error {
 // compile returns a private copy for one execution. A caller may reuse or
 // edit the original patterns after the call.
 func (c Command) compile() (Command, error) {
+	if c.MaxOutput < 0 {
+		return Command{}, fmt.Errorf("terminal: negative response limit")
+	}
 	if err := validateLine(c.Text); err != nil {
 		return Command{}, err
 	}

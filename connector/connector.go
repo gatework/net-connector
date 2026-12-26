@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
+	"github.com/gatework/netops/budget"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/device"
@@ -33,6 +35,7 @@ type Session struct {
 	rcv               transfer.Receiver
 	identityMismatch  bool
 	candidatePlatform bool
+	limits            connectionLimits
 	release           func()
 	candidate         *Candidate // reserved across calls, owned by the admitted operation
 	closeOnce         sync.Once
@@ -85,7 +88,9 @@ func (s *Session) CloseContext(ctx context.Context) error {
 func (s *Session) Healthy() bool { return !s.gate.closing.Load() && s.t.Healthy() }
 
 // Done is closed when the device hangs up or the session closes, so a pool
-// can drop a dead session without sending anything.
+// can drop a dead session without sending anything. A peer disconnect
+// starts cleanup after the active operation returns. Close still joins
+// cleanup and returns any transport or recording failure.
 func (s *Session) Done() <-chan struct{} { return s.t.Done() }
 
 // Run sends one command and returns the answer.
@@ -100,9 +105,14 @@ func (s *Session) Run(ctx context.Context, cmd terminal.Command) (result termina
 	defer func() { done(err) }()
 
 	var r terminal.Response
-	err = s.op(ctx, OpCommand, []terminal.Command{cmd}, s.changesCommand(cmd), func(ctx context.Context) error {
+	changes := s.changesCommand(cmd)
+	err = s.op(ctx, OpCommand, []terminal.Command{cmd}, changes, func(ctx context.Context) error {
 		var err error
-		r, err = s.t.Run(ctx, cmd)
+		if changes {
+			r, err = s.t.Run(ctx, cmd)
+		} else {
+			r, err = s.readResponse(ctx, cmd)
+		}
 		return err
 	})
 	return r, err
@@ -122,7 +132,7 @@ func (s *Session) Show(ctx context.Context, command string) (result string, err 
 	}
 	var text string
 	err = s.op(ctx, OpCommand, []terminal.Command{{Text: command}}, false, func(ctx context.Context) error {
-		r, err := s.t.Run(ctx, terminal.Command{Text: command})
+		r, err := s.readResponse(ctx, terminal.Command{Text: command})
 		if err != nil {
 			return err
 		}
@@ -140,6 +150,13 @@ func (s *Session) Show(ctx context.Context, command string) (result string, err 
 // returns the partial capture with the error. All commands must be declared reads
 // before any probes run.
 func (s *Session) Collect(ctx context.Context, commands []string) (result capture.Capture, err error) {
+	return s.CollectBounded(ctx, commands, budget.FromContext(ctx))
+}
+
+// CollectBounded shares a capture budget across commands and stages. An
+// existing request budget takes precedence over the supplied fallback.
+func (s *Session) CollectBounded(ctx context.Context, commands []string, b *budget.Budget) (result capture.Capture, err error) {
+	ctx = budget.WithContext(ctx, b)
 	// Use a single snapshot for validation, review and execution. Even an
 	// uninstrumented session can invoke application code between commands.
 	reads := readCommands(commands)
@@ -361,10 +378,35 @@ func (s *Session) runExport(ctx context.Context, plan *procedurePlan, file strin
 	})
 }
 
+// readResponse applies the same cumulative allowance to standalone reads,
+// configuration procedures and collections. Never admit a response that lost
+// a race for the remaining bytes to another device.
+func (s *Session) readResponse(ctx context.Context, cmd terminal.Command) (terminal.Response, error) {
+	b := budget.FromContext(ctx)
+	if b == nil {
+		return s.t.Run(ctx, cmd)
+	}
+	left := b.Remaining(s.dev.Mgmt)
+	if left <= 0 {
+		return terminal.Response{}, failure.New(failure.CodeLimit, "collect").Because("output_budget")
+	}
+	if cmd.MaxOutput == 0 || left < cmd.MaxOutput {
+		cmd.MaxOutput = left
+	}
+	r, err := s.t.Run(ctx, cmd)
+	if chargeErr := b.Charge(ctx, s.dev.Mgmt, int64(len(r.Raw))); chargeErr != nil {
+		return terminal.Response{WriteReceipt: r.WriteReceipt}, errors.Join(chargeErr, err)
+	}
+	return r, err
+}
+
 func (s *Session) collect(ctx context.Context, commands []terminal.Command, c *capture.Capture) error {
 	for _, cmd := range commands {
 		start, before := s.now(), s.Prompt()
-		r, err := s.t.Run(ctx, cmd)
+		r, err := s.readResponse(ctx, cmd)
+		if err != nil && !r.Sent && failure.Primary(err) == failure.CodeLimit {
+			return err
+		}
 		o := observedOutput(cmd.Text, before, r, start, s.now())
 		if err != nil {
 			o.Failure = failure.Primary(err)
@@ -386,7 +428,10 @@ func (s *Session) config(ctx context.Context, plan driver.ConfigPlan, steps []te
 	rs := make([]terminal.Response, 0, len(steps))
 	for _, step := range steps {
 		started, before := s.now(), s.Prompt()
-		r, err := s.t.Run(ctx, step)
+		r, err := s.readResponse(ctx, step)
+		if err != nil && !r.Sent && failure.Primary(err) == failure.CodeLimit {
+			return "", s.leave(ctx, err)
+		}
 		if err == nil && !r.OK() {
 			err = rejected("connector: config", r)
 		}

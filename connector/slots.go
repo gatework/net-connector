@@ -9,62 +9,121 @@ import (
 	"github.com/gatework/netops/failure"
 )
 
-// slots shares one semaphore between all dials and probes for an address.
-type slots struct {
-	limit int
-	mu    sync.Mutex
-	held  map[netip.Addr]*deviceSlots
+// Limiter bounds connections across dialers sharing a service. Its zero value
+// is unlimited. A Limiter must not be copied after first use.
+type Limiter struct {
+	mu               sync.Mutex
+	total, perDevice int
+	active           int
+	held             map[netip.Addr]int
+	changed          chan struct{}
 }
 
-type deviceSlots struct {
-	inUse chan struct{}
-	refs  int // holders and waiters, protected by slots.mu
+// NewLimiter sets a total limit and one limit per management address. A zero
+// disables that dimension. Negative limits are invalid.
+func NewLimiter(total, perDevice int) (*Limiter, error) {
+	if total < 0 || perDevice < 0 {
+		return nil, failure.New(failure.CodeInvalid, "connector: negative session limit")
+	}
+	return &Limiter{total: total, perDevice: perDevice}, nil
 }
 
-func newSlots(limit int) *slots {
-	return &slots{limit: limit, held: make(map[netip.Addr]*deviceSlots)}
+type limiterKey struct{}
+
+// WithLimiter supplies the same service-wide limits to Dial, Open and Detect.
+// A session keeps these limits for independent file connections even if the
+// caller uses a different context for Backup. Nil leaves ctx unchanged.
+func WithLimiter(ctx context.Context, l *Limiter) context.Context {
+	if l == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, limiterKey{}, l)
 }
 
-// acquire returns a release function owned by the dial or its session.
-func (s *slots) acquire(ctx context.Context, addr netip.Addr) (func(), error) {
+// The local dialer limit and service limit both apply. Only the former
+// belongs to a single dialer. No process-global mutable state is needed.
+type connectionLimits struct{ local, shared *Limiter }
+
+func (limits connectionLimits) reserve(ctx context.Context, addr netip.Addr, wait bool) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, transport.Classify("connector: device sessions", err)
 	}
-	if s.limit == 0 {
-		return func() {}, nil
-	}
-	key := addr.Unmap()
-	s.mu.Lock()
-	d := s.held[key]
-	if d == nil {
-		d = &deviceSlots{inUse: make(chan struct{}, s.limit)}
-		s.held[key] = d
-	}
-	d.refs++
-	s.mu.Unlock()
-
-	select {
-	case d.inUse <- struct{}{}:
-		if ctx.Err() == nil {
-			return func() {
-				<-d.inUse
-				s.drop(key, d)
-			}, nil
+	addr = addr.Unmap()
+	for {
+		ch, reason := limits.local.take(addr, wait)
+		if reason == "" {
+			ch, reason = limits.shared.take(addr, wait)
+			if reason == "" {
+				release := func() { limits.shared.drop(addr); limits.local.drop(addr) }
+				if err := ctx.Err(); err != nil {
+					release()
+					return nil, transport.Classify("connector: device sessions", err)
+				}
+				return release, nil
+			}
+			// A waiter never holds capacity in either pool.
+			limits.local.drop(addr)
 		}
-		<-d.inUse // cancellation raced with admission
-	case <-ctx.Done():
+		if !wait {
+			return nil, failure.New(failure.CodeBusy, "connector: device sessions").Because(reason)
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		// A release (possibly for another device) can race cancellation.
+		// Preserve the binding limit once we have actually waited.
+		if err := ctx.Err(); err != nil {
+			return nil, failure.Wrap(failure.CodeBusy, "connector: device sessions", err).Because(reason)
+		}
 	}
-	s.drop(key, d)
-	return nil, failure.Wrap(failure.CodeBusy, "connector: device sessions", ctx.Err()).Because("per_device_limit")
 }
 
-// An empty channel can still have waiters about to acquire it. Forget the
-// address only when nobody can use its semaphore again.
-func (s *slots) drop(key netip.Addr, d *deviceSlots) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	d.refs--
-	if d.refs == 0 {
-		delete(s.held, key)
+// Check both dimensions under one lock. A hot address must not occupy a
+// global connection while it is waiting for a device slot.
+func (l *Limiter) take(addr netip.Addr, wait bool) (<-chan struct{}, string) {
+	if l == nil || l.total == 0 && l.perDevice == 0 {
+		return nil, ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var reason string
+	switch {
+	case l.perDevice > 0 && l.held[addr] >= l.perDevice:
+		reason = "per_device_limit"
+	case l.total > 0 && l.active >= l.total:
+		reason = "connection_limit"
+	default:
+		l.active++
+		if l.perDevice > 0 {
+			if l.held == nil {
+				l.held = make(map[netip.Addr]int)
+			}
+			l.held[addr]++
+		}
+		return nil, ""
+	}
+	if wait && l.changed == nil {
+		l.changed = make(chan struct{})
+	}
+	return l.changed, reason
+}
+
+func (l *Limiter) drop(addr netip.Addr) {
+	if l == nil || l.total == 0 && l.perDevice == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.active--
+	if l.perDevice > 0 {
+		l.held[addr]--
+		if l.held[addr] == 0 {
+			delete(l.held, addr)
+		}
+	}
+	if l.changed != nil {
+		close(l.changed)
+		l.changed = nil
 	}
 }

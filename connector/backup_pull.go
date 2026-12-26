@@ -22,6 +22,13 @@ func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
 	if !terminal.SafeWord(o.Path) {
 		return b, failure.New(failure.CodeInvalid, "connector: backup").Because("path")
 	}
+	// Fetch opens another connection while the CLI is still active. Never
+	// wait on ourselves or save a configuration before securing the slot.
+	release, err := s.limits.reserve(ctx, s.dev.Mgmt, false)
+	if err != nil {
+		return b, err
+	}
+	defer release()
 	if o.Save {
 		stage, err := s.saveStage(ctx)
 		b.SaveStage = &stage
@@ -29,7 +36,7 @@ func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
 			return b, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, o.transferTimeout())
+	ctx, cancel := s.transferContext(ctx, o)
 	defer cancel()
 	if err := s.allowed(ctx, false); err != nil {
 		return b, err

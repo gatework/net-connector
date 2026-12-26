@@ -200,7 +200,7 @@ func outcome(kind EventKind, err error) Event {
 	case "vetoed", "identity_mismatch", "ha_backup", "ha_fault", "ha_passive", "ha_standby", "ha_suspended", "ha_non-functional", "ha_unknown",
 		"config_truncated", "desynced", "no_success_evidence", "login_failed", "account_locked", "enable_failed", "password_expired",
 		"not_read_only", "no_path", "unexpected_mode", "input_changed", "candidate_closed", "candidate_open", "candidate_control", "candidate_isolation", "candidate_edit", "candidate_discard_only", "invalid_commit_proof", "commit_mismatch", "confirmed_commit", "unanswered_question", "disruptive_question",
-		"destination_mismatch", "receipt_mismatch", "size_mismatch", "digest_mismatch", "not_received", "per_device_limit", "closing", "policy_panic":
+		"destination_mismatch", "receipt_mismatch", "size_mismatch", "digest_mismatch", "not_received", "per_device_limit", "connection_limit", "closing", "policy_panic":
 		ev.Reason = r
 	}
 	if ev.Code != failure.CodeUnset && !ev.Code.Valid() {

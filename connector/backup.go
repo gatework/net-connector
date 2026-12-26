@@ -158,6 +158,21 @@ func (s *Session) backup(ctx context.Context, o BackupOptions) (Backup, error) {
 	}
 }
 
+// After the last CLI reply, Close must interrupt a file download or
+// receipt wait even if the terminal has already disconnected. Cover both
+// possible orderings of the handoff and the start of Close.
+func (s *Session) transferContext(ctx context.Context, o BackupOptions) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(ctx, o.transferTimeout())
+	s.gate.mu.Lock()
+	s.gate.active.transfer = true
+	closing := s.gate.closing.Load()
+	s.gate.mu.Unlock()
+	if closing {
+		cancel()
+	}
+	return ctx, cancel
+}
+
 func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	b := Backup{Via: ViaTFTP}
 	if s.rcv == nil {
@@ -200,7 +215,7 @@ func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	if err != nil {
 		return b, err
 	}
-	wctx, cancel := context.WithTimeout(ctx, o.transferTimeout())
+	wctx, cancel := s.transferContext(ctx, o)
 	defer cancel()
 	s.emit(wctx, Event{Kind: TransferWaiting})
 	got, err := res.Wait(wctx)

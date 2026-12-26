@@ -7,8 +7,10 @@ MCP 只调用已登记的领域操作。领域模块核对授权、环境、设�
 ## 已支持
 
 - 通过 `Dialer.Open` 或 `Dialer.Port().Open` 限定会话所有权。调用方分别处理操作错误和关闭错误。手动使用 `Dial` 的调用方负责关闭会话。
-- 同一拨号器可用 `PerDevice` 限制每个管理地址的并发会话，零值不限制。会话同一时间只接纳一个业务操作。取消、超时或失步后应检查错误与回执，不能重放不确定的写入。
+- 服务启动时构造 `connector.NewLimiter`，每次请求通过 `connector.WithLimiter` 注入同一个实例，跨拨号器限制总连接和每个地址的连接。拨号器内的 `PerDevice` 仍然生效。独立 SFTP 连接也计入配额，详见[路由、连接数和回收](design.md#路由连接数和回收)。会话同一时间只接纳一个业务操作。取消、超时或失步后应检查错误与回执，不能重放不确定的写入。
 - `Collect` 在发送前检查整批命令的只读属性。驱动规则控制分页、未知问题和成功证据。单条命令的期限覆盖模式切换、分页和自动应答。登录横幅和每条响应分别受 `MaxOutput` 约束。
+- 在每个顶层请求创建 `budget.New(budget.Limits{})`，用 `budget.WithContext` 传递。命令的 `MaxOutput` 只能降低会话上限。采集、配置读取和只读查询按实际响应消耗额度。每条发送前检查余额，收取后再次原子核对。文件传输仍使用其独立大小上限。共享连接池不意味着共享不同请求的字节额度。
+- 装饰会话且重写 `Collect` 时，优先用命名字段。嵌入具体会话会自动提升 `CollectBounded`，可能使调用方绕过额外的验证或归档。确需实现该接口时保持两条路径的业务语义相同。
 - 观察者接收元数据。策略可以否决操作，不能修改即将发送的命令。原始输出和凭据不得进入服务错误或遥测。
 
 ## 本轮修正
@@ -22,7 +24,7 @@ MCP 只调用已登记的领域操作。领域模块核对授权、环境、设�
 
 ## 缺口与验收
 
-不同拨号器之间不共享并发限额。持续服务需要在上层按部署范围控制并发、请求总期限和多命令的总输出。回调应及时返回，异常退出清理无法解决永久阻塞。真实设备的 HA 切换、断线后候选状态和厂商分页格式仍需在获准的实验环境核对。
+连接配额的边界是同一服务进程内的共享实例。持续服务还需在上层协调多进程并发、请求总期限和多命令的总输出。回调应及时返回，异常退出清理无法解决永久阻塞。真实设备的 HA 切换、断线后候选状态和厂商分页格式仍需在获准的实验环境核对。
 
 在本模块目录执行以下离线检查。
 
@@ -34,6 +36,9 @@ golangci-lint run -j 1 ./...
 | 验收项 | 回归测试 |
 |---|---|
 | 整批只读预检、回调复用切片、重复命令顺序 | `TestReadEntrypointsRejectChanges`、`TestCollectKeepsReviewedCommands` |
+| 路由端口校验和回调隔离 | `TestInvalidRouteDoesNotLookupCredentials`、`TestRouteCallbacksReceiveIndependentDevices` |
+| 跨拨号器配额、独立文件连接和等待取消 | `TestSharedLimiter`、`TestFileConnectionDoesNotWaitOnOwnSlot`、`TestLimiterWaiterHoldsNeitherPool` |
+| 设备断开后的最后一条应答、写入量与关闭错误 | `TestPeerDisconnectRetiresAfterFlight`、`TestIdleDisconnectRetainsCloseEvidence`、`TestCloseAfterPeerDisconnectCancelsFetch` |
 | 观察者退出后释放、等待取消和并发配额 | `TestObserverExitReleasesSession`、`TestSlotsWaitersShareOneLimit` |
 | 断线回执、输出限额和分页总期限 | `TestUnansweredProcedureRetainsDeliveredReplies`、`TestRunOutputLimit`、`TestCommandTimeoutIncludesAllPages` |
 | 并发关闭和写入证据 | `TestCloseRetainsAcceptedLineAndOnlyCleansUp`、`TestApplyUnansweredLine` |

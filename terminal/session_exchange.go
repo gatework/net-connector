@@ -87,7 +87,11 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 	x := &exchange{s: s, cmd: cmd, counts: map[string]int{}}
 	cases := s.promptCases()
 	handlers := x.cases(slices.Concat(cmd.Rules, s.c.g.Rules))
-	opts := []expect.MatchOption{expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput)}
+	limit := s.o.MaxOutput
+	if cmd.MaxOutput > 0 && cmd.MaxOutput < int64(limit) {
+		limit = int(cmd.MaxOutput)
+	}
+	opts := []expect.MatchOption{expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(limit)}
 	if len(until) > 0 {
 		// A requested dialogue stop takes precedence over automatic replies,
 		// even if the grammar's question pattern starts earlier.

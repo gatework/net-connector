@@ -180,3 +180,69 @@ func TestDialer_MappedIPv4SharesDeviceLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidRouteDoesNotLookupCredentials(t *testing.T) {
+	t.Parallel()
+	for _, port := range []int{-1, 65536} {
+		o := options(t, connectortest.NewDialer(t))
+		o.Port = port
+		if _, err := connector.NewDialer(o); code(err) != failure.CodeInvalid {
+			t.Errorf("invalid static port %d: %v", port, err)
+		}
+		o.Port = 22
+		o.PortFor = func(device.Device) int { return port }
+		lookups := 0
+		o.Credentials = lookupFunc(func(context.Context, device.Device) (credential.Credentials, error) {
+			lookups++
+			return credential.Credentials{}, errors.New("unexpected lookup")
+		})
+		d, err := connector.NewDialer(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Dial(t.Context(), dev("h3c")); code(err) != failure.CodeInvalid || lookups != 0 {
+			t.Errorf("invalid route %d: error=%v lookups=%d", port, err, lookups)
+		}
+		if _, err := d.Detect(t.Context(), dev("")); code(err) != failure.CodeInvalid || lookups != 0 {
+			t.Errorf("invalid probe %d: error=%v lookups=%d", port, err, lookups)
+		}
+	}
+}
+
+func TestRouteCallbacksReceiveIndependentDevices(t *testing.T) {
+	t.Parallel()
+	o := options(t, refusing{failure.CodeUnreachable})
+	o.TransportFor = func(d device.Device) transport.Dialer {
+		d.Labels["site"] = "changed by transport"
+		return nil
+	}
+	o.PortFor = func(d device.Device) int {
+		if d.Labels["site"] != "original" {
+			t.Error("transport callback changed the port selection")
+		}
+		d.Labels["site"] = "changed by port"
+		return 22
+	}
+	provider := o.Credentials
+	o.Credentials = lookupFunc(func(ctx context.Context, d device.Device) (credential.Credentials, error) {
+		if d.Labels["site"] != "original" {
+			t.Error("route callback changed credential selection")
+		}
+		return provider.Lookup(ctx, d)
+	})
+	d, err := connector.NewDialer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := dev("h3c")
+	target.Labels = map[string]string{"site": "original"}
+	if _, err := d.Dial(t.Context(), target); code(err) != failure.CodeUnreachable {
+		t.Fatal(err)
+	}
+	if _, err := d.Detect(t.Context(), target); code(err) != failure.CodeUnreachable {
+		t.Fatal(err)
+	}
+	if target.Labels["site"] != "original" {
+		t.Error("route callback changed caller inventory")
+	}
+}

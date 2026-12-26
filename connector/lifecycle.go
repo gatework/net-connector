@@ -19,8 +19,9 @@ type admission struct {
 }
 
 type flight struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel   context.CancelFunc
+	done     chan struct{}
+	transfer bool // Independent I/O after the last CLI operation, guarded by gate.mu.
 }
 
 func (s *Session) acquire(ctx context.Context, kind OpKind, candidate bool) (context.Context, func(error), error) {
@@ -103,13 +104,43 @@ func (s *Session) allowWrite() bool {
 	return !s.gate.closing.Load() || s.gate.cleaning.Load()
 }
 
+// A pooled session may outlive its dial request. Keep only the public
+// correlation ID, never request values or the login operation.
+func cleanupContext(ctx context.Context) context.Context {
+	return WithCorrelationID(context.Background(), correlationID(ctx))
+}
+
+// Done can precede consumption of the final prompt or publication of a
+// partial write receipt. Let its owner finish before starting cleanup.
+func (s *Session) retireOnDisconnect(ctx context.Context) {
+	<-s.t.Done()
+	s.gate.mu.Lock()
+	active := s.gate.active
+	s.gate.mu.Unlock()
+	if active != nil && !s.gate.closing.Load() {
+		<-active.done
+	}
+	if !s.gate.closing.Load() {
+		_ = s.CloseContext(ctx)
+	}
+}
+
 func (s *Session) close(ctx context.Context) {
 	s.gate.mu.Lock()
 	s.gate.closing.Store(true)
 	active := s.gate.active
+	transfer := active != nil && active.transfer
 	s.gate.mu.Unlock()
 	if active != nil {
-		active.cancel()
+		select {
+		case <-s.t.Done():
+			// An explicit closer can race the same buffered final response.
+			if transfer {
+				active.cancel()
+			}
+		default:
+			active.cancel()
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
 	defer cancel()
@@ -131,6 +162,7 @@ func (s *Session) close(ctx context.Context) {
 		select {
 		case <-active.done:
 		case <-ctx.Done():
+			active.cancel()
 			drain = failure.Wrap(failure.CodeTimeout, "connector: drain", ctx.Err())
 		}
 	}

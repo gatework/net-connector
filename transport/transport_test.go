@@ -1,14 +1,56 @@
 package transport_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/netops/failure"
 )
+
+func TestDialBoundaryPreservesCodesWithoutAdapterText(t *testing.T) {
+	t.Parallel()
+	const private = "private-marker"
+	auth := failure.New(failure.CodeAuth, private).Because(private)
+	timeout := failure.New(failure.CodeTimeout, private)
+	raw := fmt.Errorf("%s: %w", private, errors.Join(timeout, auth))
+	d := dialFunc(func(context.Context, transport.Target, transport.Auth, transport.Window) (transport.Connection, error) {
+		return transport.Connection{}, raw
+	})
+	_, dialErr := transport.Dial(t.Context(), d, transport.Target{}, transport.Auth{}, transport.Window{})
+	for _, err := range []error{dialErr, transport.Classify("test", raw), transport.AfterAuthentication(raw)} {
+		if !errors.Is(err, raw) || !errors.Is(err, auth) || !errors.Is(err, timeout) || transport.Retryable(err) ||
+			!slices.Equal(failure.Classify(err), []failure.Code{failure.CodeTimeout, failure.CodeAuth}) {
+			t.Fatal("lost failure codes, cause or retry fence")
+		}
+		var log bytes.Buffer
+		slog.New(slog.NewJSONHandler(&log, nil)).ErrorContext(t.Context(), "test", "err", err)
+		if strings.Contains(fmt.Sprintf("%v %+v %#v %s", err, err, err, log.String()), private) || failure.Reason(err) != "" {
+			t.Fatal("adapter text visible outside transport")
+		}
+	}
+	marked := transport.AfterAuthentication(fmt.Errorf("%s: %w", private, timeout))
+	if transport.Retryable(transport.Classify("test", marked)) || !errors.Is(marked, timeout) {
+		t.Fatal("post-authentication timeout is unsafe to retry")
+	}
+}
+
+func TestDialRejectsTypedNil(t *testing.T) {
+	t.Parallel()
+	var d dialFunc
+	_, err := transport.Dial(t.Context(), d, transport.Target{}, transport.Auth{}, transport.Window{})
+	if failure.Primary(err) != failure.CodeInvalid {
+		t.Fatalf("missing transport: %v", err)
+	}
+}
 
 type dialFunc func(context.Context, transport.Target, transport.Auth, transport.Window) (transport.Connection, error)
 

@@ -22,7 +22,8 @@ import (
 // must cancel the transfer, drain Backup and still log out exactly once.
 type blockedFetcher struct {
 	*connectortest.Dialer
-	started chan struct{}
+	started      chan struct{}
+	ignoreCancel bool
 }
 
 func (f *blockedFetcher) Fetch(ctx context.Context, _ transport.Target, _ transport.Auth, _ string, w io.Writer, _ int64) (int64, error) {
@@ -32,17 +33,25 @@ func (f *blockedFetcher) Fetch(ctx context.Context, _ transport.Target, _ transp
 	}
 	close(f.started)
 	<-ctx.Done()
+	if f.ignoreCancel {
+		return int64(n), nil
+	}
 	return int64(n), transport.Classify("fetch", ctx.Err())
 }
 
 func TestSession_CloseCancelsFetch(t *testing.T) {
 	t.Parallel()
-	script := append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n"))
-	f := &blockedFetcher{Dialer: connectortest.NewDialer(t, script), started: make(chan struct{})}
-	o := connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"}
-	_, err := closeDuringBackup(t, options(t, f), dev("h3c"), o, f.started)
-	if code(err) != failure.CodeCancelled {
-		t.Errorf("interrupted fetch = %v", err)
+	for _, mode := range []string{"reported", "ignored"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			script := append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n"))
+			f := &blockedFetcher{Dialer: connectortest.NewDialer(t, script), started: make(chan struct{}), ignoreCancel: mode == "ignored"}
+			o := connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"}
+			_, err := closeDuringBackup(t, options(t, f), dev("h3c"), o, f.started)
+			if code(err) != failure.CodeCancelled {
+				t.Errorf("interrupted fetch = %v", err)
+			}
+		})
 	}
 }
 

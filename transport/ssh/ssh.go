@@ -89,7 +89,7 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 	ctx, cancel := context.WithTimeout(ctx, d.o.Timeout)
 	defer cancel()
 	login := authentication{attempt: transport.StartAttempt(ctx, transport.ProtocolSSH)}
-	defer func() { login.attempt.End(ctx, err) }()
+	defer func() { login.attempt.Handoff(ctx, conn.Stream, err) }()
 
 	client, root, err := d.connect(ctx, t, a, &login)
 	if err != nil {
@@ -118,7 +118,7 @@ func (d *Dialer) Dial(ctx context.Context, t transport.Target, a transport.Auth,
 func (d *Dialer) Connect(ctx context.Context, t transport.Target, a transport.Auth) (*xssh.Client, io.Closer, error) {
 	login := authentication{attempt: transport.StartAttempt(ctx, transport.ProtocolSSH)}
 	c, root, err := d.connect(ctx, t, a, &login)
-	login.attempt.End(ctx, err)
+	login.attempt.Handoff(ctx, root, err)
 	if err != nil {
 		return nil, nil, err
 	}

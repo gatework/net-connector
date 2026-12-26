@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -135,6 +136,42 @@ func TestConn_EmptyRead(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestConnectedObserverExitClosesSocket(t *testing.T) {
+	t.Parallel()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	endpoint := ln.Addr().(*net.TCPAddr)
+	d := telnet.New(telnet.Options{Timeout: 3 * time.Second})
+	ctx := transport.WithTrace(t.Context(), func(_ context.Context, e transport.Event) {
+		if e.Kind == transport.EventConnected {
+			runtime.Goexit()
+		}
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := d.Dial(ctx, transport.Target{Host: endpoint.IP.String(), Port: endpoint.Port}, transport.Auth{}, transport.Window{})
+		if conn.Stream != nil {
+			_ = conn.Stream.Close()
+		}
+		t.Errorf("observer returned: %v", err)
+	}()
+	<-done
+	_ = ln.SetDeadline(time.Now().Add(3 * time.Second))
+	peer, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("socket left open: %v", err)
 	}
 }
 

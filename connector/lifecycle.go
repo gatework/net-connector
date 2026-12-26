@@ -29,25 +29,36 @@ func (s *Session) acquire(ctx context.Context, kind OpKind, candidate bool) (con
 
 func (s *Session) acquireOp(ctx context.Context, op *operation, candidate bool) (context.Context, func(error), error) {
 	active, ctx, err := s.admit(ctx)
+	// The caller owns the flight only after begin returns. An observer
+	// can unwind this goroutine with Goexit, even through a recover.
+	handedOff := false
+	defer func() {
+		if active != nil && !handedOff {
+			s.endFlight(active)
+		}
+	}()
 	ctx = s.begin(ctx, op)
+	if err == nil && !candidate && s.candidate != nil {
+		err = failure.New(failure.CodeBusy, "connector: session").Because("candidate_open")
+	}
 	if err != nil {
 		s.finish(ctx, err)
 		return ctx, nil, err
 	}
 	done := func(err error) {
+		defer s.endFlight(active)
 		s.finish(ctx, err)
-		active.cancel()
-		s.gate.mu.Lock()
-		s.gate.active = nil
-		close(active.done)
-		s.gate.mu.Unlock()
 	}
-	if !candidate && s.candidate != nil {
-		err = failure.New(failure.CodeBusy, "connector: session").Because("candidate_open")
-		done(err)
-		return ctx, nil, err
-	}
+	handedOff = true
 	return ctx, done, nil
+}
+
+func (s *Session) endFlight(active *flight) {
+	active.cancel()
+	s.gate.mu.Lock()
+	s.gate.active = nil
+	close(active.done)
+	s.gate.mu.Unlock()
 }
 
 func (s *Session) admit(ctx context.Context) (*flight, context.Context, error) {
@@ -102,14 +113,19 @@ func (s *Session) close(ctx context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logoutTimeout)
 	defer cancel()
-	ctx = s.start(ctx, OpLogout)
 	var drain error
-	// Preserve the close result for all callers even if logout exits early.
+	// Arm cleanup before the first logout observer. Close is guarded by
+	// sync.Once, so a later caller cannot recover a stranded stream or slot.
+	started := false
 	defer func() {
 		s.closeErr = errors.Join(drain, s.disconnect(ctx))
-		s.finish(ctx, s.closeErr)
-		s.emit(ctx, outcome(SessionClosed, s.closeErr))
+		if started {
+			s.finish(ctx, s.closeErr)
+			s.emit(ctx, outcome(SessionClosed, s.closeErr))
+		}
 	}()
+	ctx = s.start(ctx, OpLogout)
+	started = true
 	s.emit(ctx, Event{Kind: SessionClosing})
 	if active != nil {
 		select {

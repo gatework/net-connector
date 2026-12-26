@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,59 @@ import (
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/netops/failure"
 )
+
+func TestConnectedObserverExitClosesRoot(t *testing.T) {
+	t.Parallel()
+	for _, shell := range []bool{false, true} {
+		t.Run(map[bool]string{false: "connect", true: "dial"}[shell], func(t *testing.T) {
+			t.Parallel()
+			peer := make(chan context.Context, 1)
+			dev := start(t, signer(t), func(srv *gssh.Server) {
+				srv.PasswordHandler = func(ctx gssh.Context, _ string) bool {
+					peer <- ctx
+					return true
+				}
+			})
+			d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "known_hosts"), HostKeys: ssh.AcceptNew})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := transport.WithTrace(t.Context(), func(_ context.Context, e transport.Event) {
+				if e.Kind == transport.EventConnected {
+					runtime.Goexit()
+				}
+			})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if shell {
+					conn, dialErr := d.Dial(ctx, target(dev.addr), auth, transport.Window{})
+					if conn.Stream != nil {
+						_ = conn.Stream.Close()
+					}
+					t.Errorf("unexpected Dial return: %v", dialErr)
+					return
+				}
+				_, root, dialErr := d.Connect(ctx, target(dev.addr), auth)
+				if root != nil {
+					_ = root.Close()
+				}
+				t.Errorf("unexpected Connect return: %v", dialErr)
+			}()
+			<-done
+			select {
+			case remote := <-peer:
+				select {
+				case <-remote.Done():
+				case <-time.After(3 * time.Second):
+					t.Fatal("SSH transport remained open")
+				}
+			default:
+				t.Fatal("client did not authenticate")
+			}
+		})
+	}
+}
 
 func TestDialer_DialPasswordUseAndTrace(t *testing.T) {
 	t.Parallel()

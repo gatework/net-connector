@@ -1,11 +1,15 @@
 package driver_test
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/failure"
 )
 
 type captureReader struct{ testPlatform }
@@ -37,6 +41,31 @@ func TestReadConfigPlanRecordedEvidence(t *testing.T) {
 	}
 }
 
+func TestVerifyOutputRefusesFailedEvidence(t *testing.T) {
+	t.Parallel()
+	p, err := driver.ReadConfigPlan(captureReader{platform("test")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := capture.Output{Command: "show config", Prompt: "member-a>", Raw: "show config\r\nconfig\r\nmember-a>"}
+	if got, err := p.VerifyOutput(t.Context(), out); err != nil || got != out.Prompt {
+		t.Fatalf("recorded output = %q, %v", got, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, err := p.VerifyOutput(ctx, out); !errors.Is(err, context.Canceled) || got != "" {
+		t.Fatalf("cancelled read = %q, %v", got, err)
+	}
+	out.Failure = failure.CodeClosed
+	if got, err := p.VerifyOutput(t.Context(), out); failure.Primary(err) != out.Failure || got != "" {
+		t.Fatalf("partial read = %q, %v", got, err)
+	}
+	out.Failure = "untrusted"
+	if got, err := p.VerifyOutput(t.Context(), out); failure.Primary(err) != failure.CodeInvalid || got != "" || strings.Contains(err.Error(), "untrusted") {
+		t.Fatalf("invalid failure = %q, %v", got, err)
+	}
+}
+
 type guardedReader struct {
 	captureReader
 	steps []terminal.Command
@@ -63,6 +92,9 @@ func TestLivePlanBindsOrderedEvidence(t *testing.T) {
 	}
 	if _, err := plan.Verify("show config", "prompt", nil); !errors.Is(err, driver.ErrUnsupported) {
 		t.Fatal("replayed guarded read", err)
+	}
+	if _, err := plan.VerifyOutput(t.Context(), capture.Output{Command: "show config", Raw: "config"}); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatal("replayed guarded output", err)
 	}
 	guard := terminal.Response{Command: "guard", Prompt: "ok", Verdict: terminal.Accepted}
 	body := terminal.Response{Command: "show config", Verdict: terminal.Accepted}

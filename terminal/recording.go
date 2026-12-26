@@ -4,6 +4,7 @@ import (
 	"io"
 
 	"github.com/gatework/expect"
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/netops/failure"
 )
 
@@ -47,7 +48,7 @@ func recordingResult(rec Recording, err error) (Recording, error) {
 	if err != nil {
 		return nil, failure.Wrap(failure.CodeInternal, "terminal: open recording", err)
 	}
-	if nilCloser(rec) {
+	if extension.Nil(rec) {
 		return nil, failure.New(failure.CodeInternal, "terminal: nil recording")
 	}
 	return rec, nil

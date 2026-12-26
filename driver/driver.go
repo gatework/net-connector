@@ -3,12 +3,12 @@ package driver
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/secret"
@@ -278,7 +278,7 @@ func As[C any](d Driver) (capability C, ok bool) {
 func walk(d Driver, visit func(Driver) bool) bool {
 	const maxDepth = 64
 	for range maxDepth {
-		if nilDriver(d) {
+		if extension.Nil(d) {
 			return false
 		}
 		if visit != nil && !visit(d) {
@@ -291,16 +291,6 @@ func walk(d Driver, visit func(Driver) bool) bool {
 		d = u.Unwrap()
 	}
 	return false
-}
-
-func nilDriver(d Driver) bool {
-	v := reflect.ValueOf(d)
-	if !v.IsValid() {
-		return true
-	}
-	k := v.Kind()
-	return (k == reflect.Pointer || k == reflect.Slice || k == reflect.Map ||
-		k == reflect.Func || k == reflect.Chan) && v.IsNil()
 }
 
 // Verbs is a ReadOnly that accepts commands starting with one of its

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/secret"
 )
@@ -107,17 +108,17 @@ func Dial(ctx context.Context, d Dialer, t Target, a Auth, w Window) (Connection
 	if err := ctx.Err(); err != nil {
 		return Connection{}, Classify("transport: dial", err)
 	}
-	if d == nil {
+	if extension.Nil(d) {
 		return Connection{}, failure.New(failure.CodeInvalid, "transport: missing dialer")
 	}
 	conn, err := d.Dial(ctx, t, a, w)
 	if err != nil {
 		if conn.PasswordUsed {
-			err = AfterAuthentication(err)
+			return Connection{}, AfterAuthentication(err)
 		}
-		return Connection{}, err
+		return Connection{}, extension.Failure("transport: dial", err, extension.DialReason(err))
 	}
-	if conn.Fetcher == nil {
+	if extension.Nil(conn.Fetcher) {
 		conn.Fetcher, _ = d.(Fetcher)
 	}
 	return conn, nil
@@ -125,17 +126,18 @@ func Dial(ctx context.Context, d Dialer, t Target, a Auth, w Window) (Connection
 
 type authenticatedDialError struct{ cause error }
 
-func (e authenticatedDialError) Error() string { return e.cause.Error() }
-func (e authenticatedDialError) Unwrap() error { return e.cause }
+func (e authenticatedDialError) Error() string    { return e.cause.Error() }
+func (e authenticatedDialError) GoString() string { return e.Error() }
+func (e authenticatedDialError) Unwrap() error    { return e.cause }
 
 // AfterAuthentication marks a dial error as unsafe to retry once a
 // credential has been offered on this connection or its jump host.
-// The original failure code, reason and cause remain accessible.
+// The original failure codes, known dial reason and cause remain accessible.
 func AfterAuthentication(err error) error {
 	if err == nil {
 		return nil
 	}
-	return authenticatedDialError{cause: err}
+	return authenticatedDialError{cause: extension.Failure("transport: authentication", err, extension.DialReason(err))}
 }
 
 // Retryable reports whether err is a connection failure that happened
@@ -160,7 +162,7 @@ func Classify(op string, err error) error {
 	}
 	var coded failure.Coded
 	if errors.As(err, &coded) {
-		return err
+		return extension.Failure(op, err, extension.DialReason(err))
 	}
 	code := failure.CodeUnreachable
 	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
@@ -194,7 +196,7 @@ type Fallback struct {
 // Dial dials Primary, then Secondary.
 func (f Fallback) Dial(ctx context.Context, t Target, a Auth, w Window) (Connection, error) {
 	s, err := Dial(ctx, f.Primary, t, a, w)
-	if err == nil || !Retryable(err) || f.Secondary == nil || ctx.Err() != nil {
+	if err == nil || !Retryable(err) || extension.Nil(f.Secondary) || ctx.Err() != nil {
 		return s, err
 	}
 	traceOf(ctx).emit(ctx, Event{Kind: EventFallback}, err)

@@ -29,7 +29,7 @@ func NewDialer(tb testing.TB, scripts ...[]Step) *Dialer {
 // Dial starts the next script.
 func (d *Dialer) Dial(ctx context.Context, _ transport.Target, a transport.Auth, _ transport.Window) (conn transport.Connection, err error) {
 	attempt := transport.StartAttempt(ctx, transport.ProtocolUnset)
-	defer func() { attempt.End(ctx, err) }()
+	defer func() { attempt.Handoff(ctx, conn.Stream, err) }()
 	if err := ctx.Err(); err != nil {
 		return transport.Connection{}, transport.Classify("connectortest: dial", err)
 	}

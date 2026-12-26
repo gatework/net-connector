@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/netops/failure"
@@ -36,6 +37,9 @@ func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
 	data, err := s.fetch(s.trace(ctx), o.Path)
 	if err != nil {
 		return b, err
+	}
+	if err := ctx.Err(); err != nil {
+		return b, extension.Failure("connector: backup", err, "")
 	}
 	sum := sha256.Sum256(data)
 	rec := transfer.Receipt{
@@ -73,11 +77,21 @@ func (d *download) verify(n int64, err error) ([]byte, error) {
 	case d.err != nil:
 		return nil, d.err
 	case err != nil:
-		return nil, err
+		return nil, extension.Failure("connector: fetch", err, fetchReason(err))
 	case n != int64(d.buf.Len()):
 		return nil, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
 	case n == 0:
 		return nil, failure.New(failure.CodeIncomplete, "connector: backup").Because("config_truncated")
 	}
 	return d.buf.Bytes(), nil
+}
+
+func fetchReason(err error) string {
+	switch reason := failure.Reason(err); reason {
+	case "file_missing", "file_too_large", "no_scp", "no_file_transfer", "transfer_failed", "control_line_too_long",
+		"bad_header", "bad_status", "refused", "path":
+		return reason
+	default:
+		return extension.DialReason(err)
+	}
 }

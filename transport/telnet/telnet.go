@@ -61,7 +61,7 @@ func New(o Options) Dialer {
 // session, so a is not used here.
 func (d Dialer) Dial(ctx context.Context, t transport.Target, _ transport.Auth, w transport.Window) (conn transport.Connection, err error) {
 	attempt := transport.StartAttempt(ctx, transport.ProtocolTelnet)
-	defer func() { attempt.End(ctx, err) }()
+	defer func() { attempt.Handoff(ctx, conn.Stream, err) }()
 	nd := net.Dialer{Timeout: d.o.Timeout}
 	c, err := nd.DialContext(ctx, "tcp", t.Address(23))
 	if err != nil {

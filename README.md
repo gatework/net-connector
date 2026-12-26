@@ -114,7 +114,7 @@ Junos 保留普通提交。无法可靠识别目标提交时，禁止启动回�
 
 ## 跨仓联调
 
-[本轮审查记录](docs/domain-review.md)给出问题与回归用例。[上一轮审查](docs/review.md)保留历史基线。
+[MCP 服务接入与验收](docs/mcp-readiness.md)说明操作边界与会话保障。[领域审查记录](docs/domain-review.md)给出问题与回归用例。[上一轮审查](docs/review.md)保留历史基线。
 
 同级检出 expect、netops、net-connector、八个直接下游和 net-mcp 后，用 `./scripts/check-workspace.sh` 执行离线联调。只验证一个包可执行 `./scripts/check-workspace.sh go test -race ../baseline/internal/bootstrap`。脚本在临时目录生成独立的 `go.work`，退出时删除。正式依赖由各仓的 `GOWORK=off make check` 单独验证。
 

@@ -140,28 +140,27 @@ func (s *Session) Show(ctx context.Context, command string) (result string, err 
 // returns the partial capture with the error. All commands must be declared reads
 // before any probes run.
 func (s *Session) Collect(ctx context.Context, commands []string) (result capture.Capture, err error) {
-	// Keep the guarded list stable through callbacks between commands.
-	if s.instrumented() {
-		commands = slices.Clone(commands)
-	}
+	// Use a single snapshot for validation, review and execution. Even an
+	// uninstrumented session can invoke application code between commands.
+	reads := readCommands(commands)
 	ctx, done, err := s.acquire(ctx, OpCommand, false)
 	if err != nil {
 		return capture.Capture{}, err
 	}
 	defer func() { done(err) }()
 
-	c := capture.Capture{Host: s.dev.Mgmt, Prompt: s.t.Prompt(), Outputs: make([]capture.Output, 0, len(commands))}
-	for _, cmd := range commands {
-		if err := s.requireRead(cmd); err != nil {
+	c := capture.Capture{Host: s.dev.Mgmt, Prompt: s.t.Prompt(), Outputs: make([]capture.Output, 0, len(reads))}
+	for _, cmd := range reads {
+		if err := s.requireRead(cmd.Text); err != nil {
 			at := s.now()
-			o := observedOutput(cmd, c.Prompt, terminal.Response{}, at, at)
+			o := observedOutput(cmd.Text, c.Prompt, terminal.Response{}, at, at)
 			o.Failure = failure.Primary(err)
 			c.Outputs = append(c.Outputs, o)
 			return c, err
 		}
 	}
-	err = s.op(ctx, OpCommand, readCommands(commands), false, func(ctx context.Context) error {
-		return s.collect(ctx, commands, &c)
+	err = s.op(ctx, OpCommand, reads, false, func(ctx context.Context) error {
+		return s.collect(ctx, reads, &c)
 	})
 	return c, err
 }
@@ -362,11 +361,11 @@ func (s *Session) runExport(ctx context.Context, plan *procedurePlan, file strin
 	})
 }
 
-func (s *Session) collect(ctx context.Context, commands []string, c *capture.Capture) error {
+func (s *Session) collect(ctx context.Context, commands []terminal.Command, c *capture.Capture) error {
 	for _, cmd := range commands {
 		start, before := s.now(), s.Prompt()
-		r, err := s.t.Run(ctx, terminal.Command{Text: cmd})
-		o := observedOutput(cmd, before, r, start, s.now())
+		r, err := s.t.Run(ctx, cmd)
+		o := observedOutput(cmd.Text, before, r, start, s.now())
 		if err != nil {
 			o.Failure = failure.Primary(err)
 			c.Outputs = append(c.Outputs, o)

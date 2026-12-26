@@ -2,7 +2,9 @@ package transport
 
 import (
 	"context"
+	"io"
 
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/netops/failure"
 )
 
@@ -103,6 +105,7 @@ type trace struct {
 // WithTrace installs a synchronous observer for this call. Observers must
 // return promptly and be safe for concurrent calls. A nil observer leaves
 // the context unchanged. A new observer replaces the previous one.
+// A panic in the observer is isolated from the dial.
 func WithTrace(ctx context.Context, observe func(context.Context, Event)) context.Context {
 	if observe == nil {
 		return ctx
@@ -149,6 +152,23 @@ func (a Attempt) End(ctx context.Context, err error) {
 	a.trace.emit(ctx, Event{Kind: kind, Protocol: a.protocol}, err)
 }
 
+// Handoff ends an attempt that transfers an open stream to its caller.
+// Until the final observer returns, the caller has no way to close it.
+// On failure the dialer remains responsible for its own cleanup.
+func (a Attempt) Handoff(ctx context.Context, stream io.Closer, err error) {
+	if a.trace.observe == nil {
+		return
+	}
+	returned := false
+	defer func() {
+		if !returned && err == nil && !extension.Nil(stream) {
+			_ = stream.Close()
+		}
+	}()
+	a.End(ctx, err)
+	returned = true
+}
+
 // nextRound scopes a retry to its own context. Concurrent or subsequent
 // dials using the original context always begin in the first round.
 func nextRound(ctx context.Context, offset int, err error) context.Context {
@@ -172,11 +192,8 @@ func (tr trace) emit(ctx context.Context, ev Event, err error) {
 		if !ev.Code.Valid() {
 			ev.Code = failure.CodeInternal
 		}
-		// A third-party dialer can supply arbitrary error details.
-		switch reason := failure.Reason(err); reason {
-		case "host_key_verification", "unknown_host_key", "changed_host_key", "shared_host_key", "no_common_algorithm":
-			ev.Reason = reason
-		}
+		ev.Reason = extension.DialReason(err)
 	}
+	defer func() { _ = recover() }()
 	tr.observe(ctx, ev)
 }

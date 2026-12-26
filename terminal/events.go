@@ -82,8 +82,22 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 	if ev.Failure != failure.CodeUnset && !ev.Failure.Valid() {
 		ev.Failure = failure.CodeInternal
 	}
-	defer func() { _ = recover() }()
+	if s.interrupted != "" && ev.Failure == failure.CodeUnset {
+		ev.Failure = failure.CodeInternal
+	}
+	returned := false
+	defer func() {
+		if recover() != nil || returned || s.interrupted != "" {
+			return
+		}
+		// Goexit cannot resume a dialogue. Even a logout line could now
+		// become the answer to a pending question.
+		s.interrupted = ev.Kind
+		s.broken.Store(true)
+		_ = s.Close()
+	}()
 	s.o.Observe(ctx, ev)
+	returned = true
 }
 
 func (s *Session) command(ctx context.Context, cmd Command, until []expect.Case) (r Response, err error) {
@@ -107,14 +121,23 @@ func (s *Session) observedExchange(ctx context.Context, cmd Command, until []exp
 	if s.o.Observe != nil {
 		answer := s.question != ""
 		sensitive := cmd.Sensitive || answer
-		s.emit(ctx, Event{Kind: CommandStart, Sensitive: sensitive, Risk: cmd.Allow})
 		defer func() {
-			if answer && r.Sent {
-				s.emit(ctx, Event{Kind: ReplySent, Sensitive: true, Sent: true})
+			// These callbacks can only run after the initial line was sent.
+			// Goexit prevented the exchange from returning its receipt.
+			if !r.Sent && (s.interrupted == Page || s.interrupted == Question || s.interrupted == ReplySent) {
+				r.Command, r.Sent, r.Verdict = maskIf(cmd), true, Unanswered
 			}
 			s.emit(ctx, Event{Kind: CommandDone, Sensitive: sensitive, Attempted: r.Command != "", Sent: r.Sent, Written: r.Written,
 				Bytes: len(r.Raw), Verdict: r.Verdict, Failure: failure.Primary(err), Duration: r.Duration, Risk: cmd.Allow})
 		}()
+		if answer {
+			defer func() {
+				if r.Sent {
+					s.emit(ctx, Event{Kind: ReplySent, Sensitive: true, Sent: true})
+				}
+			}()
+		}
+		s.emit(ctx, Event{Kind: CommandStart, Sensitive: sensitive, Risk: cmd.Allow})
 	}
 	if err := ctx.Err(); err != nil {
 		return Response{}, classify("terminal: command", err)

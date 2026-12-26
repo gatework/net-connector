@@ -1,10 +1,12 @@
 package driver
 
 import (
+	"context"
 	"errors"
 	"slices"
 
 	"github.com/gatework/net-connector/terminal"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/failure"
 )
 
@@ -76,6 +78,29 @@ func (p ConfigPlan) Verify(command, prompt string, body []string) (string, error
 	}
 	response.Prompt = prompt
 	return p.CleanConfig([]terminal.Response{response})
+}
+
+// VerifyOutput validates a single recorded output. A failed read cannot
+// provide a configuration, even if its partial body looks complete.
+func (p ConfigPlan) VerifyOutput(ctx context.Context, o capture.Output) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !o.OK() {
+		if !o.Failure.Valid() {
+			return "", failure.New(failure.CodeInvalid, "configuration response")
+		}
+		return "", failure.New(o.Failure, "configuration response")
+	}
+	lines, err := o.Body(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	body := make([]string, len(lines))
+	for i, line := range lines {
+		body[i] = line.Text
+	}
+	return p.Verify(o.Command, o.Prompt, body)
 }
 
 // CleanConfig accepts only the complete, ordered responses from this live

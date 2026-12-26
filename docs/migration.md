@@ -1,5 +1,52 @@
 # net-connector 迁移指南
 
+## 从 v0.24.0 升级到 v0.25.0
+
+本版要求 `github.com/gatework/netops v1.0.0`，沿用 `github.com/gatework/expect v0.10.0`。由于 netops 的模块路径不变，同一个构建中直接依赖 netops 的包也会选择 v1。请先读[切换与恢复手册](https://github.com/gatework/netops/blob/v1.0.0/docs/v1.md)，再在隔离分支验证。
+
+```sh
+GOWORK=off go get github.com/gatework/net-connector@v0.25.0 github.com/gatework/netops@v1.0.0
+GOWORK=off go mod tidy
+GOWORK=off go test -race ./...
+```
+
+- 会话继续实现 `ops.Session`。将对 `ops.ConfigReader` 的依赖切换至 `ops.ConfigCapturer`，用 `ops.CaptureConfig(ctx, session)` 同时取得经过核验的正文及原始响应。失败时只保留证据，不能使用正文。
+- 先暂停写入，核实尚未完成的变更。v1 私有数据使用新目录，旧资料仅供离线核查。在新环境重新采集、生成计划和审批。回退二进制前先复核在途结果，严禁自动重放已发命令。
+- 如应用仍依赖 netops v0 的 API 或数据格式，先固定 `net-connector v0.24.0` 及其依赖，待调用链迁移完毕再切换。
+
+## 使用 netops v1 的平台能力
+
+应用从 `github.com/gatework/net-connector/profiles` 选择平台能力。该包只提供命令、方言和解码函数。设备读写通过会话执行，邻居分组、描述审计和变更验证仍由 netops 负责。
+
+| 原入口 | 应用入口 |
+|---|---|
+| `facts.Lookup(platform)` | `profiles.Facts(platform)` |
+| `neighbor.Lookup(platform)` | `profiles.Neighbor(platform)` |
+| `describe.Lookup(platform)` | `profiles.Description(platform)` |
+| `iface.Key(name)` 等别名方法 | `profiles.Interfaces().Key(name)` |
+| `config.Cisco()`、`config.Comware()` | `profiles.Cisco()`、`profiles.Comware()` |
+
+读取设备事实时按探针命令的顺序提供等长的响应列表。描述变更通过 `change.NewCodec(describe.Fingerprint, describe.Decoder(profiles.Description))` 构建编解码器，再用 `codec.NewPlan` 生成计划。审批后重新采集邻居和配置。变更基线包含邻居的本地端口、远端系统、远端端口、机箱标识、协议和重复次数，记录顺序不影响判断。旧计划须重新审阅。
+
+### 按需创建录像
+
+`terminal.RecordWith(open)` 适配返回具体录像类型的工厂。直接提供工厂可使用 `bootstrap.WithRecorder`。依赖合并后环境设置的应用可使用 `bootstrap.WithRecorderProvider`。两者以最后一个选项为准。返回 nil 工厂表示禁用录像。已启用的工厂每次打开都必须返回有效对象或错误。
+
+`EnvironmentPort` 首次普通在线初始化成功后复用拨号器。提供函数收到的私有副本可能包含凭据，仅交给可信应用，禁止记录或转发整份设置。离线构造端口不解析设置。经 `WithCredentialFile` 固定部署凭据时不调用提供函数，也不启用录像。
+
+使用 netops v1 的应用可以显式注入 `netops/store/recording`。需要录像时，在应用的有效环境中设置 `EXPECT_RECORD=on`。
+
+```go
+// nboot 为 netops/bootstrap，ncboot 为 net-connector/bootstrap。
+target := recording.Target{
+    Root: env.DataRoot(), Home: env.Home,
+    Module: env.App, Environment: profile.Name,
+}
+port := ncboot.EnvironmentPort(env, profile, ncboot.WithRecorderProvider(target.Recorder))
+```
+
+指定模块时，录制结果默认进入对应环境数据库的私有表。只提供数据根目录时，文件默认写入 v1 数据目录下的 `expect`。设置 `EXPECT_RECORD_DIR` 可将这两种目标改为指定目录的 `v1` 子目录。清理不会读取或删除旧格式目录。文件权限为 0600，日期目录为 0700。默认格式为 `log,cast`，通过 `EXPECT_RECORD_FORMATS` 选用文本、asciicast v2 和只记方向、字节数及开闭事件的 `jsonl`。每种格式默认上限为 100 MiB（`EXPECT_RECORD_MAX_SIZE`）。默认保留 720 小时（`EXPECT_RECORD_MAX_AGE`），设置为 0 关闭清理。要求录像失败时终止会话可设置 `EXPECT_RECORD_REQUIRED=on`。
+
 ## 从 v0.23.0 升级到 v0.24.0
 
 使用 `expect v0.10.0` 和 `netops v0.26.0`。应用继续通过工厂注入录像。`connector.NewDialerFromEnv` 仍可用。使用 `bootstrap.EnvironmentPort` 时，普通连接可共享拨号器，经 `WithCredentialFile` 固定部署凭据的调用单独组装且不录像。
@@ -147,6 +194,6 @@ GOWORK=off make fuzz
 ```
 
 1. 先验证上游各自的固定依赖，联调所有新源码。多模块工作区的测试不能代替单模块架构检查。
-2. 本版沿用 netops v0.26.0。先发布 expect v0.10.0，再让 net-connector 固定该正式版本并发布。每个模块都运行 `go mod tidy` 与 `GOWORK=off make check`。
+2. v0.25.0 依赖 netops v1.0.0 和 expect v0.10.0。先确认两者的正式标签可用，再发布连接器。每个模块都运行 `go mod tidy` 与 `GOWORK=off make check`。
 3. 各应用按实际导入的包验证兼容性。先迁移仍依赖旧录像接口的包，再统一升级依赖它们的聚合工具。用真实已发布版本更新依赖，发布分支不保留本地替换。
 4. 每一层用 `GOWORK=off go list -m all` 核对最终选择的版本。出现不一致时暂停切换，回退整套依赖与二进制。已下发的变更按执行记录和设备回读处理，不能因软件回退而重放命令。

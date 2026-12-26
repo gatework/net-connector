@@ -12,6 +12,7 @@
 | `transfer` | 上传预约、取消、接收与回执，包含只收 TFTP 服务端 | netops 存储及失败码 |
 | `terminal` | Grammar/Rule/Signature/Procedure 数据模型；Session 引擎：登录、提权、模式切换、命令执行、规程判定、渲染与解码 | expect、netops `failure`、`secret` |
 | `driver` | `Driver`（平台键 + Grammar）与可选能力接口；内建平台通过私有字段组合能力；`Registry`（有序、实现 netops `inventory.Classifier`）；`Override` 站点定制 | `terminal` |
+| `profiles` | 按平台提供配置方言、接口别名、设备事实与邻居探针、描述命令语法 | netops 的纯领域包、gotextfsm |
 | `vendors/*` | 各厂商家族：方言组装、规程构造、HA 角色解析、清单识别 | `driver`、`terminal`、`vendors/internal/family` |
 | `connector` | `Dialer` 配置凭据、选定会话的传输和目标，负责登录与并发准入。`Session` 实现 `ops.Session`，持有设备操作权限和当前候选配置的所有权。 | 以上全部（除具体厂商与传输实现） |
 

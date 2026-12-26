@@ -23,7 +23,7 @@ type environmentOptions struct {
 	identity connector.IdentityPolicy
 	policies []connector.Policy
 	observe  connector.Observer
-	recorder terminal.Recorder
+	recorder func(map[string]string) (terminal.Recorder, error)
 }
 
 // WithIdentity sets the device hostname verification policy.
@@ -46,7 +46,26 @@ func WithObserver(observe connector.Observer) EnvironmentOption {
 // Passing nil disables recording. Deployments pinned with WithCredentialFile
 // always suppress session recordings.
 func WithRecorder(open terminal.Recorder) EnvironmentOption {
-	return func(o *environmentOptions) { o.recorder = open }
+	return func(o *environmentOptions) {
+		o.recorder = func(map[string]string) (terminal.Recorder, error) { return open, nil }
+	}
+}
+
+// WithRecorderProvider lets an application use the same merged settings as
+// the dialer while keeping offline reads free of credential and recording I/O.
+// A provider receives a private copy of ordinary settings, never pinned
+// deployment credentials. A nil provider or nil opener disables recording.
+// The last recorder option wins.
+func WithRecorderProvider[T terminal.Recording](provider func(map[string]string) (func(string) (T, error), error)) EnvironmentOption {
+	if provider == nil {
+		return WithRecorder(nil)
+	}
+	return func(o *environmentOptions) {
+		o.recorder = func(env map[string]string) (terminal.Recorder, error) {
+			open, err := provider(maps.Clone(env))
+			return terminal.RecordWith(open), err
+		}
+	}
 }
 
 // FromEnvironment resolves credentials for online access.
@@ -72,16 +91,22 @@ func environmentDialer(profile nboot.Environment, effective map[string]string, o
 			opt(&hooks)
 		}
 	}
-	// Pinned deployments retain the native receipt only.
-	if pinned {
-		hooks.recorder = nil
+	// Pinned deployments retain the native receipt only. Their credentials
+	// must never reach an application recorder provider.
+	var recorder terminal.Recorder
+	if !pinned && hooks.recorder != nil {
+		var err error
+		recorder, err = hooks.recorder(effective)
+		if err != nil {
+			return nil, failure.Wrap(failure.CodeInvalid, "configure recording", err)
+		}
 	}
 	s := profile.SSH
 	return SSH(ssh.Options{
 		KnownHosts: s.KnownHosts, HostKeys: ssh.Policy(s.HostKeyPolicy),
 		Jump: s.Jump, Timeout: s.LoginTimeout, Legacy: s.Legacy,
 	}, s.ConnectRetries, connector.Options{
-		Port: s.Port, Timeout: s.CommandTimeout, Recorder: hooks.recorder,
+		Port: s.Port, Timeout: s.CommandTimeout, Recorder: recorder,
 		Identity: hooks.identity, Policies: hooks.policies, Observe: hooks.observe,
 	}, effective)
 }

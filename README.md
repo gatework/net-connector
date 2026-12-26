@@ -10,6 +10,7 @@ net-connector ─────────────────── 实现 �
   script     YAML 交互脚本
   transfer   上传契约；transfer/tftp 只收 TFTP 服务端（一次性文件名、回执）
   vendors    12 个内建平台 + 注册表（清单识别顺序）
+  profiles   平台探针、接口别名、配置方言和描述命令语法
   driver     平台契约与可选能力接口
   terminal   CLI 对话引擎：Grammar 数据 + 唯一解释器
   transport  ssh（x/crypto/ssh）、telnet
@@ -39,6 +40,8 @@ opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Sessi
 ```
 
 `vendors.Builtin()` 同时实现 netops `inventory.Classifier`，可直接注入 `inventory.Netdisco` 做平台识别。
+
+v0.25.0 使用 netops v1。应用可以独立使用 `profiles` 包解析已有回显。升级前请核对[端口和数据迁移](docs/migration.md)及[平台能力迁移](docs/migration.md#使用-netops-v1-的平台能力)。
 
 ## 内建平台
 
@@ -107,7 +110,7 @@ Junos 保留普通提交。无法可靠识别目标提交时，禁止启动回�
 
 ## 应用录像
 
-默认不录像。需要回溯交互时，应用通过 `connector.Options.Recorder` 或 `bootstrap.WithRecorder` 为每个会话创建独立实现。`terminal.Recording` 只接收脱敏后的收发数据，会话刷新尾部后关闭它。存储位置、格式、时间限制和过期清理由应用管理。见[迁移说明](docs/migration.md#应用接管会话录像)。
+默认不录像。需要回溯交互时，应用通过 `connector.Options.Recorder` 或 `bootstrap.WithRecorder` 为每个会话创建独立实现。需要读取有效设置时可注入 `bootstrap.WithRecorderProvider`。使用固定部署凭据时始终禁用环境录像。`terminal.Recording` 只接收脱敏后的收发数据，会话刷新尾部后关闭它。存储位置、格式、时间限制和过期清理由应用管理。见[迁移说明](docs/migration.md#应用接管会话录像)。
 
 ## 跨仓联调
 
@@ -117,4 +120,4 @@ Junos 保留普通提交。无法可靠识别目标提交时，禁止启动回�
 
 ## 依赖
 
-expect（流匹配、应答与脱敏）、netops（领域模型与端口）、golang.org/x/crypto/ssh、skeema/knownhosts、golang.org/x/text + saintfish/chardet（编码）、charmbracelet/x/ansi（控制序列）、pin/tftp/v3（TFTP 接收）、pkg/sftp（SFTP 拉取）、go.yaml.in/yaml/v3（脚本）、google/renameio（原子落盘）。测试使用 gliderlabs/ssh 与 goleak。
+expect（流匹配、应答与脱敏）、netops（领域模型与端口）、gotextfsm（平台探针模板）、golang.org/x/crypto/ssh、skeema/knownhosts、golang.org/x/text + saintfish/chardet（编码）、charmbracelet/x/ansi（控制序列）、pin/tftp/v3（TFTP 接收）、pkg/sftp（SFTP 拉取）、go.yaml.in/yaml/v3（脚本）、google/renameio（原子落盘）。测试使用 gliderlabs/ssh 与 goleak。

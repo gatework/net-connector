@@ -2,6 +2,12 @@
 
 ## 未发布
 
+## v0.25.0（2026-12-25）
+
+- 依赖升级到 `netops v1.0.0`，继续使用 `expect v0.10.0`。netops 的配置读取端口、计划和私有数据目录发生变化。升级前请核对[迁移指南](docs/migration.md)。
+- 新增 `profiles` 包，承接平台探针、接口别名、配置方言与描述语法。配置脱敏覆盖带空格及未知编码的值。邻居解析拒绝记录与总数相矛盾的回显。
+- `terminal.RecordWith` 支持返回具体类型的录像工厂。`bootstrap.WithRecorderProvider` 延迟解析合并后的普通环境设置。默认不录像，固定部署凭据的会话不调用提供函数。
+
 ## v0.24.0（2026-12-25）
 
 - 使用 `expect v0.10.0` 和 `netops v0.26.0`。强制身份校验拒绝无证据的前缀。发送命令、密码和自动应答前复核待处理输入。
@@ -133,12 +139,6 @@
   - `ConfigRead.CleanConfig` 的空配置错误改为 `driver.ErrIncomplete`。
 
 - 未确认的提交保留已收到的回执。
-
-
-## 未发布
-
-- 破坏性变更。默认不再录制会话，移除 `connector.RecorderFromEnv`、内置 cast 回放和对 `expect/record` 的依赖。应用显式注入 `terminal.Recorder`。见[录像迁移](docs/migration.md#应用接管会话录像)。
-- 在读取设备首包前注册凭据与配置密文规则。关闭会话时先交付脱敏尾部，再关闭应用提供的接收器。
 
 ## v0.11.0（2026-11-30）
 

@@ -119,12 +119,17 @@ func TestFromEnvironmentExplicitRecorder(t *testing.T) {
 	t.Parallel()
 	addr := recordingPeer(t, nil)
 	for _, tc := range []struct {
-		name          string
-		inject, reset bool
+		name   string
+		inject bool
+		reset  bootstrap.EnvironmentOption
 	}{
-		{"default", false, false},
-		{"injected", true, false},
-		{"reset", true, true},
+		{"default", false, nil},
+		{"injected", true, nil},
+		{"reset", true, bootstrap.WithRecorder(nil)},
+		{"nil provider", true, bootstrap.WithRecorderProvider[*recording](nil)},
+		{"nil opener", true, bootstrap.WithRecorderProvider(func(map[string]string) (func(string) (*recording, error), error) {
+			return nil, nil
+		})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -144,8 +149,8 @@ func TestFromEnvironmentExplicitRecorder(t *testing.T) {
 			if tc.inject {
 				opts = append(opts, bootstrap.WithRecorder(rec.open))
 			}
-			if tc.reset {
-				opts = append(opts, bootstrap.WithRecorder(nil))
+			if tc.reset != nil {
+				opts = append(opts, tc.reset)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -163,7 +168,7 @@ func TestFromEnvironmentExplicitRecorder(t *testing.T) {
 					t.Fatalf("recording touched %s: %v", path, err)
 				}
 			}
-			if tc.inject && !tc.reset {
+			if tc.inject && tc.reset == nil {
 				if rec.label != d.Label() || rec.closes != 1 || !strings.Contains(rec.received.String(), "<core-1>") || !strings.Contains(rec.sent.String(), "quit") {
 					t.Fatal("missing or incomplete application recording")
 				}
@@ -234,14 +239,27 @@ func TestEnvironmentPortSeparatesCredentialsAndRecording(t *testing.T) {
 	users := make(chan string, 8)
 	addr := recordingPeer(t, users)
 	home := t.TempDir()
-	var rec recording
+	var recordings []*recording
 	env := nboot.Env{Home: home, Environ: map[string]string{
 		"NC_DEVICE_USERNAME": "reader", "NC_DEVICE_PASSWORD": "fixture",
 	}}
 	profile := nboot.Environment{SSH: nboot.SSHSettings{KnownHosts: filepath.Join(home, "known_hosts"), HostKeyPolicy: "accept-new", Port: int(addr.Port())}}
-	port := bootstrap.EnvironmentPort(env, profile, bootstrap.WithRecorder(rec.open))
+	var calls int
+	provider := bootstrap.WithRecorderProvider(func(settings map[string]string) (func(string) (*recording, error), error) {
+		calls++
+		if settings["NC_DEVICE_USERNAME"] != "reader" {
+			t.Fatal("deployment credentials reached the recorder provider")
+		}
+		delete(settings, "NC_DEVICE_PASSWORD")
+		return func(label string) (*recording, error) {
+			rec := &recording{label: label}
+			recordings = append(recordings, rec)
+			return rec, nil
+		}, nil
+	})
+	port := bootstrap.EnvironmentPort(env, profile, provider)
 	dev := device.Device{ID: "test", Mgmt: addr.Addr(), Platform: "h3c"}.Normalize()
-	for _, user := range []string{"reader", "a", "b", "reader"} {
+	for _, user := range []string{"a", "reader", "b", "reader"} {
 		ctx := t.Context()
 		if user != "reader" {
 			ctx = pinnedEnvironment(t, user)
@@ -256,8 +274,13 @@ func TestEnvironmentPortSeparatesCredentialsAndRecording(t *testing.T) {
 			t.Errorf("session selected the wrong identity for %s", user)
 		}
 	}
-	if rec.closes != 2 {
-		t.Fatalf("want only two ordinary session recordings, got %d", rec.closes)
+	if calls != 1 || len(recordings) != 2 {
+		t.Fatalf("want one provider setup and two ordinary recordings, got %d and %d", calls, len(recordings))
+	}
+	for _, rec := range recordings {
+		if rec.closes != 1 || rec.label != dev.Label() {
+			t.Fatal("each ordinary session must own and close its recording")
+		}
 	}
 }
 
@@ -311,5 +334,42 @@ func TestFromEnvironmentPinnedIdentityGuard(t *testing.T) {
 	}
 	if rec.closes != 0 || rec.label != "" {
 		t.Fatal("recorded a deployment session")
+	}
+}
+
+func TestRecorderProviderSeesMergedSettingsLazily(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	profile := nboot.Environment{EnvFile: filepath.Join(home, "app.env")}
+	if err := os.WriteFile(profile.EnvFile, []byte("SESSION_OPTION=file\nSECOND_OPTION=extra\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := nboot.Env{Home: home, Environ: map[string]string{"SESSION_OPTION": "process"}}
+	calls := 0
+	bad := errors.New("private recording settings")
+	opt := bootstrap.WithRecorderProvider(func(settings map[string]string) (func(string) (*recording, error), error) {
+		calls++
+		if settings["SESSION_OPTION"] != "process" || settings["SECOND_OPTION"] != "extra" {
+			t.Fatal("lost effective application settings")
+		}
+		settings["SESSION_OPTION"] = "mutated"
+		return nil, bad
+	})
+	port := bootstrap.EnvironmentPort(env, profile, opt)
+	if calls != 0 {
+		t.Fatal("recorder provider evaluated before connection")
+	}
+	if err, _ := port.Open(t.Context(), device.Device{}, func(context.Context, ops.Session) error { return nil }); !errors.Is(err, bad) ||
+		failure.Primary(err) != failure.CodeInvalid || strings.Contains(err.Error(), "private") {
+		t.Fatalf("provider error: %v", err)
+	}
+	if calls != 1 || env.Environ["SESSION_OPTION"] != "process" {
+		t.Fatal("recorder changed caller settings")
+	}
+	if _, err := bootstrap.FromEnvironment(pinnedEnvironment(t, "writer"), env, profile, opt); err != nil || calls != 1 {
+		t.Fatalf("pinned dialer called the recorder provider: %v", err)
+	}
+	if _, err := bootstrap.FromEnvironment(t.Context(), env, profile, opt, bootstrap.WithRecorder(nil)); err != nil || calls != 1 {
+		t.Fatalf("recorder override failed: %v", err)
 	}
 }

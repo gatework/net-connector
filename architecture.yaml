@@ -12,6 +12,7 @@ declared:
   - ./transfer
   - ./transfer/tftp
   - ./driver
+  - ./profiles
   - ./vendors
   - ./vendors/centec
   - ./vendors/cisco
@@ -42,7 +43,11 @@ rules:
 
   - name: applications own recording formats and storage
     packages: [./...]
-    deny: [github.com/gatework/expect/record, github.com/gatework/netops/store/environment]
+    deny: [github.com/gatework/expect/record, github.com/gatework/netops/store/environment, github.com/gatework/netops/store/recording]
+
+  - name: platform profiles are data and pure decoders
+    packages: [./profiles]
+    deny: [./..., os, net, net/http, database/sql, github.com/gatework/netops/ops, github.com/gatework/netops/store/...]
 
   - name: transport moves bytes only
     packages: [./transport, ./transport/...]
@@ -71,7 +76,7 @@ rules:
 
   - name: connector does not select vendors
     packages: [./connector]
-    deny: [./vendors, ./vendors/..., ./transport/ssh, ./transport/telnet, ./connectortest]
+    deny: [./profiles, ./vendors, ./vendors/..., ./transport/ssh, ./transport/telnet, ./connectortest]
 
   - name: netops reaches devices only through connector
     packages: [./transport, ./transport/..., ./terminal, ./driver, ./vendors, ./vendors/...]

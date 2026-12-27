@@ -87,3 +87,49 @@ func TestDialectMasksCredentialTail(t *testing.T) {
 		}
 	}
 }
+
+func TestDialectsHaveIndependentRules(t *testing.T) {
+	t.Parallel()
+	for _, newDialect := range []func() config.Dialect{profiles.Cisco, profiles.Comware} {
+		a, b := newDialect(), newDialect()
+		if a.Volatile[0] == b.Volatile[0] || a.Sensitive[0] == b.Sensitive[0] {
+			t.Fatal("matching modes must be private")
+		}
+		if len(a.SensitiveBlocks) > 0 && (a.SensitiveBlocks[0].Ancestor == b.SensitiveBlocks[0].Ancestor || a.SensitiveBlocks[0].Child == b.SensitiveBlocks[0].Child) {
+			t.Fatal("shared block expressions")
+		}
+		original := b.Sensitive[0].String()
+		if err := a.Sensitive[0].UnmarshalText([]byte("synthetic")); err != nil {
+			t.Fatal(err)
+		}
+		if b.Sensitive[0].String() != original || newDialect().Sensitive[0].String() != original {
+			t.Fatal("rule edit escaped dialect")
+		}
+		clear(a.Terminators)
+		clear(a.Comments)
+		clear(a.Separators)
+		clear(a.Volatile)
+		clear(a.Sensitive)
+		clear(a.SensitiveBlocks)
+		if b.Terminators[0] == "" || b.Volatile[0] == nil || b.Sensitive[0] == nil ||
+			(len(b.Comments) != 0 && b.Comments[0] == "") || (len(b.Separators) != 0 && b.Separators[0] == "") ||
+			(len(b.SensitiveBlocks) != 0 && b.SensitiveBlocks[0].Ancestor == nil) {
+			t.Fatalf("%s shared mutable rule slices", b.Name)
+		}
+	}
+}
+
+func BenchmarkDialects1000Devices(b *testing.B) {
+	for name, build := range map[string]func() config.Dialect{"Comware": profiles.Comware, "Cisco": profiles.Cisco} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for range 1000 {
+					if len(build().Sensitive) == 0 {
+						b.Fatal("missing mask rules")
+					}
+				}
+			}
+		})
+	}
+}

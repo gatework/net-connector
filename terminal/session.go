@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,8 +19,8 @@ import (
 
 	"github.com/gatework/expect"
 	"github.com/gatework/net-connector/internal/extension"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // Credentials are what a login may send.
@@ -35,15 +36,17 @@ type Credentials struct {
 type Options struct {
 	// Timeout is the default bound of one command; zero means 2 minutes.
 	Timeout time.Duration
-	// MaxOutput bounds the login banner and each command response in
-	// bytes; zero means 64 MiB.
+	// MaxOutput bounds input and retained UTF-8 response bytes per dialogue,
+	// including the rendered query prompt. Zero selects 64 MiB.
 	MaxOutput int
+	// BudgetHost identifies the device for a request budget in ctx.
+	BudgetHost netip.Addr
 	// Logger receives lifecycle events without stream lengths or device output.
 	Logger *slog.Logger
 	// Recorder receives redacted traffic when provided. A nil factory
 	// disables recording.
 	Recorder Recorder
-	// Label names the device in transcripts and log attributes.
+	// Label names the device in transcripts only.
 	Label string
 	// Now is the clock; nil uses time.Now.
 	Now func() time.Time
@@ -79,11 +82,14 @@ type Options struct {
 // run at a time. Concurrent operations fail with CodeBusy. Close and
 // read-only state queries may run alongside an operation.
 type Session struct {
-	x     *expect.Session
-	close func() error
-	c     *compiled
-	o     Options
-	creds Credentials
+	x         *expect.Session
+	close     func() error
+	c         *compiled
+	o         Options
+	creds     Credentials
+	recording *recordingGate
+	redactor  secret.Redactor
+	secrets   []secret.Secret
 	// The operation owner accounts for each login credential across
 	// the transport, in-band login and password-protected mode edges.
 	offered [SecretPassword + 1]bool
@@ -145,6 +151,8 @@ func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*S
 	}
 	s := &Session{c: c, o: o, creds: creds}
 	s.offered[SecretPassword] = creds.PasswordUsed
+	s.remember(creds.Password)
+	s.remember(creds.Enable)
 	if err := s.pin(""); err != nil {
 		return nil, err
 	}
@@ -287,7 +295,7 @@ func (s *Session) Prompt() string {
 	return s.prompt
 }
 
-// Banner returns the text received before the first prompt.
+// Banner returns the text before the first prompt with registered credentials masked.
 func (s *Session) Banner() string {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
@@ -345,7 +353,7 @@ func (s *Session) Run(ctx context.Context, cmd Command) (Response, error) {
 	if err == nil && r.OK() {
 		err = s.checkMode(cmd.ExpectMode)
 	}
-	return r, err
+	return cmd.project(r), err
 }
 
 // String identifies the session without device data.
@@ -395,7 +403,8 @@ func (s *Session) start(stream io.ReadWriteCloser) error {
 		if err != nil {
 			return err
 		}
-		opts = append(opts, expect.WithTap(rec))
+		s.recording = &recordingGate{dst: rec}
+		opts = append(opts, expect.WithTap(s.recording))
 	}
 	input := &sessionStream{ReadWriteCloser: stream, allowWrite: s.o.AllowWrite}
 	x, err := expect.NewSession(input, opts...)

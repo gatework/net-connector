@@ -2,7 +2,7 @@ package connector
 
 import (
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // StageStatus is the strongest evidence available for a procedure.

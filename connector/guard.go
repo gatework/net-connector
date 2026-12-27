@@ -6,7 +6,8 @@ import (
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // A prefix alone cannot distinguish leaf1 from leaf10. A documented
@@ -35,12 +36,25 @@ func (s *Session) matchesIdentity() bool {
 	return len(matches) == 1 && strings.EqualFold(matches[0][index], name)
 }
 
-func (s *Session) checkIdentity(ctx context.Context, p IdentityPolicy) {
-	if p == IdentityOff || s.matchesIdentity() {
+func (s *Session) checkIdentity(ctx context.Context, suppressWarning bool) {
+	switch {
+	case s.t.Host() == "" || s.dev.Name == "":
+		s.identity = cache.IdentityUnavailable
+	case s.matchesIdentity():
+		s.identity = cache.IdentityMatched
 		return
+	default:
+		s.identity = cache.IdentityMismatch
 	}
-	s.log.WarnContext(ctx, "connector: device hostname unconfirmed", "platform", s.drv.Platform())
-	s.identityMismatch = p == IdentityEnforce
+	if !suppressWarning {
+		s.log.WarnContext(ctx, "connector: device hostname unconfirmed", "identity", string(s.identity))
+	}
+}
+
+// writeEligible combines the observed HA role and the authenticated
+// hostname. Command policies and authorization must still pass at send time.
+func (s *Session) writeEligible() bool {
+	return s.State().Writable && s.identity == cache.IdentityMatched
 }
 
 // guardWrite refuses changes on a non-writable HA member or when the
@@ -57,7 +71,7 @@ func (s *Session) guardWrite(op string) error {
 		}
 		return failure.New(failure.CodeUnsupported, op).Because("ha_" + role)
 	}
-	if s.identityMismatch {
+	if s.identity != cache.IdentityMatched {
 		return failure.New(failure.CodeDrifted, "connector: identity").Because("identity_mismatch")
 	}
 	return nil
@@ -113,7 +127,7 @@ func (s *Session) updateRole(ctx context.Context, next driver.LoginState) {
 		return
 	}
 	s.state.Store(&next)
-	s.emit(ctx, Event{Kind: RoleChanged, Role: safeRole(next.Role), Writable: next.Writable && !s.identityMismatch})
+	s.emit(ctx, Event{Kind: RoleChanged, Role: safeRole(next.Role), Writable: next.Writable && s.identity == cache.IdentityMatched})
 }
 
 func safeRole(role string) string {

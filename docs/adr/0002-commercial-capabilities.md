@@ -30,7 +30,7 @@
 
    `Session.Backup(ViaTFTP)` 要求服务端回执，并且与设备回显的字节数一致。
 9. **身份钉扎、逐设备传输与并发、观测**：
-   - `Options.Identity` 比对提示符主机名与清单名称，提示符可能截断，前缀匹配即可；
+   - 早期方案使用 `Options.Identity` 比对前缀。自 v0.29.0 起，写入必须符合[强制身份核验规则](../design.md)，单独的前缀匹配不足以证明身份。
    - `TransportFor`/`PortFor` 按设备选择传输与端口；`transport.Fallback` 只在认证前的失败上降级；
    - `PerDevice` 限制每台设备的并发会话，防止耗尽 VTY；
    - `Observer` 接收逐命令事件，不含设备原文。

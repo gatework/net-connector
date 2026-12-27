@@ -8,8 +8,8 @@ import (
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // OnError is what Apply does when the device rejects a line.

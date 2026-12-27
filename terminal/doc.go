@@ -21,6 +21,6 @@
 //     output.
 //
 // Recording defaults to off. When an application supplies Options.Recorder,
-// the session masks credentials, sensitive commands and Grammar.Redact
-// matches before forwarding text.
+// the session masks credentials and Grammar.Redact matches. Before a
+// sensitive send it permanently stops publishing text to that recording.
 package terminal

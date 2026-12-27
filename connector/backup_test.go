@@ -20,10 +20,10 @@ import (
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // receiver is a transfer.Receiver whose upload "arrives" with fixed
@@ -97,7 +97,7 @@ func TestBackupViaTFTP(t *testing.T) {
 	dv := dev("cisco_ios")
 	dv.Name = "sw1"
 	opErr, closeErr := d.Open(t.Context(), dv, func(ctx context.Context, s *connector.Session) error {
-		if _, err := s.Backup(ctx, connector.BackupOptions{Via: connector.Via(255), Save: true}); code(err) != failure.CodeInvalid {
+		if _, err := s.Backup(ctx, connector.BackupOptions{Via: connector.Via(255)}); code(err) != failure.CodeInvalid {
 			t.Fatalf("unknown backup method: %v", err)
 		}
 		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})

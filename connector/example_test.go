@@ -9,7 +9,7 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/credential"
+	"github.com/gatework/netops/v2/credential"
 )
 
 func ExamplePolicy() {

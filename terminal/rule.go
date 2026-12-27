@@ -5,7 +5,7 @@ import (
 	"slices"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // Secret names a credential a Reply sends.

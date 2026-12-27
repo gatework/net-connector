@@ -10,12 +10,19 @@ import (
 // or diagnostic tails. Preserve the application logger's own attributes.
 type streamLog struct{ slog.Handler }
 
+func streamAttr(key string) bool {
+	switch key {
+	case "session", "op", "scope", "err_class", "cause", "close_err", "duration", "lifetime",
+		"waited", "idle_for", "timeout", "waits", "failures", "charset", "terminal_filter":
+		return true
+	}
+	return false
+}
+
 func (h streamLog) Handle(ctx context.Context, r slog.Record) error {
 	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
 	r.Attrs(func(a slog.Attr) bool {
-		switch a.Key {
-		case "op", "scope", "err_class", "cause", "close_err", "duration", "lifetime",
-			"waited", "idle_for", "timeout", "waits", "failures", "charset", "terminal_filter":
+		if streamAttr(a.Key) {
 			out.AddAttrs(a)
 		}
 		return true
@@ -24,7 +31,16 @@ func (h streamLog) Handle(ctx context.Context, r slog.Record) error {
 }
 
 func (h streamLog) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return streamLog{h.Handler.WithAttrs(attrs)}
+	var safe []slog.Attr
+	for _, a := range attrs {
+		if streamAttr(a.Key) {
+			safe = append(safe, a)
+		}
+	}
+	if len(safe) == 0 {
+		return h
+	}
+	return streamLog{h.Handler.WithAttrs(safe)}
 }
 
 func (h streamLog) WithGroup(name string) slog.Handler {

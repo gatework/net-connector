@@ -15,9 +15,9 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // journal records hook calls in order.
@@ -145,7 +145,7 @@ func TestSession_HooksPreserveInputs(t *testing.T) {
 			op, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
 				switch method {
 				case "Collect":
-					_, err := s.Collect(ctx, commands)
+					_, err := s.Collect(ctx, commands, nil)
 					return err
 				case "Run":
 					r, err := s.Run(ctx, cmd)
@@ -339,7 +339,7 @@ func TestReadEntrypointsRejectChanges(t *testing.T) {
 		if _, err := s.Show(ctx, "reboot"); failure.Reason(err) != "not_read_only" {
 			t.Fatal(err)
 		}
-		if _, err := s.Collect(ctx, []string{"display clock", "system-view"}); failure.Reason(err) != "not_read_only" {
+		if _, err := s.Collect(ctx, []string{"display clock", "system-view"}, nil); failure.Reason(err) != "not_read_only" {
 			t.Fatal(err)
 		}
 		return nil

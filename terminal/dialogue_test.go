@@ -8,7 +8,7 @@ import (
 
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Command.Fail adds to the grammar's errors for one call.

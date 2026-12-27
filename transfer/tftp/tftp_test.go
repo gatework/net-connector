@@ -18,7 +18,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/gatework/net-connector/transfer/tftp"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }

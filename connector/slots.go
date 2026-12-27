@@ -6,7 +6,7 @@ import (
 	"sync"
 
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Limiter bounds connections across dialers sharing a service. Its zero value
@@ -32,9 +32,9 @@ type limiterKey struct{}
 
 // WithLimiter supplies the same service-wide limits to Dial, Open and Detect.
 // A session keeps these limits for independent file connections even if the
-// caller uses a different context for Backup. Nil leaves ctx unchanged.
+// caller uses a different context for Backup. An outer limiter takes precedence.
 func WithLimiter(ctx context.Context, l *Limiter) context.Context {
-	if l == nil {
+	if l == nil || ctx.Value(limiterKey{}) != nil {
 		return ctx
 	}
 	return context.WithValue(ctx, limiterKey{}, l)

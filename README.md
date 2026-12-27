@@ -33,15 +33,22 @@ report, err := ops.Collect(ctx, ops.CollectRequest{Dialer: d.Port(), ...})
 
 // 或直接使用会话
 opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Session) error {
-    cfg, err := s.Config(ctx)
-    ...
-    return s.Save(ctx)
+    if s.Identity() != cache.IdentityMatched {
+        // 在查询结果中保留身份状态，阻止后续变更。
+        return failure.New(failure.CodeDrifted, "device identity")
+    }
+    _, err := s.Collect(ctx, commands, budget.FromContext(ctx))
+    return err
 })
 ```
 
 `vendors.Builtin()` 同时实现 netops `inventory.Classifier`，可直接注入 `inventory.Netdisco` 做平台识别。
 
-v0.25.0 使用 netops v1。应用可以独立使用 `profiles` 包解析已有回显。升级前请核对[端口和数据迁移](docs/migration.md)及[平台能力迁移](docs/migration.md#使用-netops-v1-的平台能力)。
+v0.29.0 使用 netops v2.0.0 和 expect v0.12.0。应用可以独立使用 `profiles` 包解析已有回显。升级前请核对[端口和数据迁移](docs/migration.md)及[平台能力迁移](docs/migration.md#使用-netops-v1-的平台能力)。
+
+## 会话约束
+
+写操作要求清单名称与设备身份一致且 HA 角色允许写入。只读诊断可通过 `Session.Identity()` 查看 `matched`、`mismatch` 或 `unavailable`。外部传入的请求预算覆盖登录、准备、识别、命令读取和文件传输。普通备份从不执行保存。单独保存需先审批设备、配置和厂商规程，再通过 `SaveReviewed` 在首条保存命令前登记执行意图。详见[升级步骤](docs/migration.md#迁移到-netops-v2)。
 
 ## 内建平台
 

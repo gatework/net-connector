@@ -19,10 +19,10 @@ import (
 	"github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/terminal"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 )
 
 func TestDialerRetriesWithCurrentContext(t *testing.T) {
@@ -227,8 +227,8 @@ func TestEnvironmentPortPinsArePerInvocation(t *testing.T) {
 	dev := device.Device{Platform: "h3c"}
 	for _, first := range []context.Context{read, incomplete, write} {
 		port := bootstrap.EnvironmentPort(env, nboot.Environment{})
-		_ = port.CanConnect(first, dev)
-		if !port.CanConnect(read, dev) || port.CanConnect(incomplete, dev) || !port.CanConnect(write, dev) {
+		_ = port.CheckCredentials(first, dev)
+		if port.CheckCredentials(read, dev) != nil || failure.Primary(port.CheckCredentials(incomplete, dev)) != failure.CodeNoCreds || port.CheckCredentials(write, dev) != nil {
 			t.Fatal("credential availability crossed invocation boundaries")
 		}
 	}
@@ -247,7 +247,7 @@ func TestEnvironmentPortSeparatesCredentialsAndRecording(t *testing.T) {
 	var calls int
 	provider := bootstrap.WithRecorderProvider(func(settings map[string]string) (func(string) (*recording, error), error) {
 		calls++
-		if settings["NC_DEVICE_USERNAME"] != "reader" {
+		if settings["NC_DEVICE_USERNAME"] != "" || settings["NC_DEVICE_PASSWORD"] != "" {
 			t.Fatal("deployment credentials reached the recorder provider")
 		}
 		delete(settings, "NC_DEVICE_PASSWORD")
@@ -301,7 +301,7 @@ func TestEnvironmentPortConcurrentPins(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			for range 4 {
-				if port.CanConnect(tc.ctx, dev) != tc.want {
+				if (port.CheckCredentials(tc.ctx, dev) == nil) != tc.want {
 					t.Fatal("credential availability changed across requests")
 				}
 			}
@@ -321,13 +321,14 @@ func TestFromEnvironmentPinnedIdentityGuard(t *testing.T) {
 	ctx, cancel := context.WithTimeout(pinnedEnvironment(t, "deployer"), 10*time.Second)
 	defer cancel()
 	var rec recording
-	d, err := bootstrap.FromEnvironment(ctx, env, profile, bootstrap.WithIdentity(connector.IdentityEnforce), bootstrap.WithRecorder(rec.open))
+	d, err := bootstrap.FromEnvironment(ctx, env, profile, bootstrap.WithRecorder(rec.open))
 	if err != nil {
 		t.Fatal(err)
 	}
 	dev := device.Device{ID: "test", Name: "other", Mgmt: addr.Addr(), Platform: "h3c"}.Normalize()
 	opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Session) error {
-		return s.Save(ctx)
+		_, saveErr := s.Save(ctx)
+		return saveErr
 	})
 	if failure.Primary(opErr) != failure.CodeDrifted || failure.Reason(opErr) != "identity_mismatch" || closeErr != nil {
 		t.Fatalf("save=%v, close=%v", opErr, closeErr)
@@ -341,18 +342,18 @@ func TestRecorderProviderSeesMergedSettingsLazily(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
 	profile := nboot.Environment{EnvFile: filepath.Join(home, "app.env")}
-	if err := os.WriteFile(profile.EnvFile, []byte("SESSION_OPTION=file\nSECOND_OPTION=extra\n"), 0o600); err != nil {
+	if err := os.WriteFile(profile.EnvFile, []byte("EXPECT_RECORD_FORMATS=file\nEXPECT_RECORD_MAX_SIZE=extra\nNC_DEVICE_PASSWORD=fake\nEXPECT_RECORD_SECRET=fake\nOTHER=fake\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := nboot.Env{Home: home, Environ: map[string]string{"SESSION_OPTION": "process"}}
+	env := nboot.Env{Home: home, Environ: map[string]string{"EXPECT_RECORD_FORMATS": "process"}}
 	calls := 0
 	bad := errors.New("private recording settings")
 	opt := bootstrap.WithRecorderProvider(func(settings map[string]string) (func(string) (*recording, error), error) {
 		calls++
-		if settings["SESSION_OPTION"] != "process" || settings["SECOND_OPTION"] != "extra" {
+		if settings["NC_DEVICE_PASSWORD"] != "" || settings["EXPECT_RECORD_SECRET"] != "" || settings["OTHER"] != "" || settings["EXPECT_RECORD_FORMATS"] != "process" || settings["EXPECT_RECORD_MAX_SIZE"] != "extra" {
 			t.Fatal("lost effective application settings")
 		}
-		settings["SESSION_OPTION"] = "mutated"
+		settings["EXPECT_RECORD_FORMATS"] = "mutated"
 		return nil, bad
 	})
 	port := bootstrap.EnvironmentPort(env, profile, opt)
@@ -363,7 +364,7 @@ func TestRecorderProviderSeesMergedSettingsLazily(t *testing.T) {
 		failure.Primary(err) != failure.CodeInvalid || strings.Contains(err.Error(), "private") {
 		t.Fatalf("provider error: %v", err)
 	}
-	if calls != 1 || env.Environ["SESSION_OPTION"] != "process" {
+	if calls != 1 || env.Environ["EXPECT_RECORD_FORMATS"] != "process" {
 		t.Fatal("recorder changed caller settings")
 	}
 	if _, err := bootstrap.FromEnvironment(pinnedEnvironment(t, "writer"), env, profile, opt); err != nil || calls != 1 {

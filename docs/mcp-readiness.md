@@ -9,8 +9,8 @@ MCP 只调用已登记的领域操作。领域模块核对授权、环境、设�
 - 通过 `Dialer.Open` 或 `Dialer.Port().Open` 限定会话所有权。调用方分别处理操作错误和关闭错误。手动使用 `Dial` 的调用方负责关闭会话。
 - 服务启动时构造 `connector.NewLimiter`，每次请求通过 `connector.WithLimiter` 注入同一个实例，跨拨号器限制总连接和每个地址的连接。拨号器内的 `PerDevice` 仍然生效。独立 SFTP 连接也计入配额，详见[路由、连接数和回收](design.md#路由连接数和回收)。会话同一时间只接纳一个业务操作。取消、超时或失步后应检查错误与回执，不能重放不确定的写入。
 - `Collect` 在发送前检查整批命令的只读属性。驱动规则控制分页、未知问题和成功证据。单条命令的期限覆盖模式切换、分页和自动应答。登录横幅和每条响应分别受 `MaxOutput` 约束。
-- 在每个顶层请求创建 `budget.New(budget.Limits{})`，用 `budget.WithContext` 传递。命令的 `MaxOutput` 只能降低会话上限。采集、配置读取和只读查询按实际响应消耗额度。每条发送前检查余额，收取后再次原子核对。文件传输仍使用其独立大小上限。共享连接池不意味着共享不同请求的字节额度。
-- 装饰会话且重写 `Collect` 时，优先用命名字段。嵌入具体会话会自动提升 `CollectBounded`，可能使调用方绕过额外的验证或归档。确需实现该接口时保持两条路径的业务语义相同。
+- 在每个顶层请求创建 `budget.New(budget.Limits{})`，用 `budget.WithContext` 传递。命令的 `MaxOutput` 只能降低会话上限。登录、准备、识别与采集按实际响应消耗额度。每次交互都要先取得在途额度，读取时限制待匹配和输出字节，保留前原子核对余额。文件传输还受独立大小上限约束。共享连接池不意味着共享不同请求的字节额度。
+- 会话装饰器统一实现 `Collect(ctx, commands, b)`，转发时保留请求上下文和显式预算。将 `Session.Identity()` 传给查询结果，避免把未核验身份的采集结果当成变更授权。
 - 观察者接收元数据。策略可以否决操作，不能修改即将发送的命令。原始输出和凭据不得进入服务错误或遥测。
 
 ## 本轮修正
@@ -35,6 +35,8 @@ golangci-lint run -j 1 ./...
 
 | 验收项 | 回归测试 |
 |---|---|
+| 校验身份和保存规程，登记失败零发送 | `TestIdentityAlwaysGuardsWrites`、`TestReviewedSave` |
+| 预算覆盖登录、识别、文件及嵌套读取 | `TestPreparationAndDetectionShareBudget`、`TestSFTPUsesAvailableBudgetWithoutWaiting`、`TestCollectionBudget` |
 | 整批只读预检、回调复用切片、重复命令顺序 | `TestReadEntrypointsRejectChanges`、`TestCollectKeepsReviewedCommands` |
 | 路由端口校验和回调隔离 | `TestInvalidRouteDoesNotLookupCredentials`、`TestRouteCallbacksReceiveIndependentDevices` |
 | 跨拨号器配额、独立文件连接和等待取消 | `TestSharedLimiter`、`TestFileConnectionDoesNotWaitOnOwnSlot`、`TestLimiterWaiterHoldsNeitherPool` |

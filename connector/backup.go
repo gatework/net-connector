@@ -15,8 +15,9 @@ import (
 	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // Via is how a backup reaches the operator.
@@ -48,9 +49,6 @@ func (v Via) String() string {
 // BackupOptions configure Backup.
 type BackupOptions struct {
 	Via Via
-	// Save saves the running configuration before a ViaTFTP or ViaSFTP
-	// transfer. It requires a writable session.
-	Save bool
 	// VRF is the management VRF the device uploads through.
 	VRF string
 	// AnySource accepts the upload from any address, for devices that
@@ -85,9 +83,6 @@ type Backup struct {
 	// owns any file at Received.Path and must remove it when done, even
 	// when Backup returns a validation error.
 	Received *transfer.Receipt `json:"received,omitempty"`
-	// SaveStage records the outcome of an optional save independently of
-	// the transfer. Retain it on failure to avoid replaying a device write.
-	SaveStage *StageResult `json:"save_stage,omitempty"`
 
 	pending transfer.RecoverableReservation
 }
@@ -123,15 +118,14 @@ func (b Backup) ReleaseReceipt() error {
 // recover a late receipt with WaitReceipt or call ReleaseReceipt to
 // abandon any unclaimed file.
 func (s *Session) Backup(ctx context.Context, o BackupOptions) (result Backup, err error) {
-	save := o.Save && (o.Via == ViaTFTP || o.Via == ViaSFTP)
-	ctx, done, err := s.acquireOp(ctx, &operation{kind: OpBackup, via: o.Via, save: save}, false)
+	ctx, done, err := s.acquireOp(ctx, &operation{kind: OpBackup, via: o.Via}, false)
 	if err != nil {
 		return Backup{}, err
 	}
 	defer func() { done(err) }()
 
 	var b Backup
-	err = s.op(ctx, OpBackup, nil, save, func(ctx context.Context) error {
+	err = s.op(ctx, OpBackup, nil, false, func(ctx context.Context) error {
 		var err error
 		s.emit(ctx, Event{Kind: TransferStarted})
 		b, err = s.backup(ctx, o)
@@ -203,13 +197,6 @@ func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	if err != nil {
 		return b, err
 	}
-	if o.Save {
-		stage, err := s.saveStage(ctx)
-		b.SaveStage = &stage
-		if err != nil {
-			return b, err
-		}
-	}
 	rec, err := s.runExport(ctx, plan, res.File())
 	b.Device = &rec
 	if err != nil {
@@ -226,6 +213,22 @@ func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	b.Received = &got
 	if got.File != res.File() || peer.IsValid() && got.Peer.Unmap() != peer {
 		return b, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("receipt_mismatch")
+	}
+	if got.Bytes > s.maxOutput {
+		return b, failure.New(failure.CodeLimit, "connector: backup").Because("file_too_large")
+	}
+	if budget := budget.FromContext(ctx); budget != nil && got.Bytes > 0 {
+		limit, release, err := budget.TryAcquire(ctx, s.dev.Mgmt, got.Bytes)
+		if err != nil {
+			return b, err
+		}
+		defer release()
+		if got.Bytes > limit {
+			return b, failure.New(failure.CodeLimit, "connector: backup").Because("output_budget")
+		}
+		if err := budget.Charge(ctx, s.dev.Mgmt, got.Bytes); err != nil {
+			return b, err
+		}
 	}
 	b.Text, err = readUpload(ctx, got, rec.Values)
 	return b, err

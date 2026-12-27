@@ -15,8 +15,8 @@ import (
 // Command is one line sent to the device.
 type Command struct {
 	Text string
-	// Sensitive commands carry a secret; their text is redacted from
-	// diagnostics and from the response echo.
+	// Sensitive commands stop recording before the write. Public responses
+	// omit all body text and retain the verdict and write receipt.
 	Sensitive bool
 	// Rules answer questions specific to this command, before the
 	// grammar's rules.
@@ -312,4 +312,15 @@ func (c *captures) take(sigs []Signature, body string) bool {
 		return true
 	}
 	return false
+}
+
+// Public receipts retain the verdict and the exact write proof. Sensitive
+// bodies are available only during in-memory evidence classification.
+func (c Command) project(r Response) Response {
+	if c.Sensitive {
+		r.Body = nil
+		r.Raw = ""
+		r.Prompt = ""
+	}
+	return r
 }

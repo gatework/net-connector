@@ -5,7 +5,7 @@ import (
 	"io"
 
 	"github.com/gatework/net-connector/internal/extension"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // EventKind identifies a transport lifecycle boundary.

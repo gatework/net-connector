@@ -11,8 +11,8 @@ import (
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 func TestJunosRemoteExportPasswordIsScopedAndMasked(t *testing.T) {
@@ -144,7 +144,7 @@ func TestBackupViaFixedFilename(t *testing.T) {
 				if _, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "other.xml"}); failure.Primary(err) != failure.CodeInvalid {
 					t.Fatalf("incompatible fixed destination: %v", err)
 				}
-				b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP, AnySource: tc.anySource, Save: tc.want != failure.CodeUnset})
+				b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP, AnySource: tc.anySource})
 				if err == nil && (b.Text != "<cfg/>" || b.Device == nil || b.Received == nil || b.Received.Peer != target.Mgmt || b.Received.File != name) {
 					t.Fatalf("fixed backup: %+v", b)
 				}

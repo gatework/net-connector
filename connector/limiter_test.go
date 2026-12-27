@@ -11,7 +11,7 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestSharedLimiter(t *testing.T) {
@@ -31,6 +31,7 @@ func TestSharedLimiter(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := connector.WithLimiter(t.Context(), l)
+			ctx = connector.WithLimiter(ctx, new(connector.Limiter)) // cannot reset the outer limit
 			first, err := connector.NewDialer(options(t, connectortest.NewDialer(t, append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n")))))
 			if err != nil {
 				t.Fatal(err)
@@ -106,8 +107,8 @@ func TestFileConnectionDoesNotWaitOnOwnSlot(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			for range 2 {
-				b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Save: tc.want == failure.CodeBusy, Path: "startup.cfg"})
-				if ctx.Err() != nil || code(err) != tc.want || b.SaveStage != nil || (b.Received != nil) != (tc.want == failure.CodeUnset) || (f.path != "") != (tc.want == failure.CodeUnset) {
+				b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "startup.cfg"})
+				if ctx.Err() != nil || code(err) != tc.want || (b.Received != nil) != (tc.want == failure.CodeUnset) || (f.path != "") != (tc.want == failure.CodeUnset) {
 					t.Fatalf("fetch: %v, path %q, receipt %v", err, f.path, b.Received)
 				}
 			}

@@ -23,8 +23,8 @@ import (
 
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/transport/ssh"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -447,5 +447,19 @@ func TestMissingCredentialsBeforeNetwork(t *testing.T) {
 	_, err = dial(t, ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh")}, addr, transport.Auth{})
 	if failure.Primary(err) != failure.CodeNoCreds {
 		t.Fatalf("invalid credentials: %v", err)
+	}
+}
+
+func TestJumpValidatedBeforeDial(t *testing.T) {
+	t.Parallel()
+	for _, jump := range []string{"ops@host:22trailing", "host:0", "host:65536", "user@", "a@b@c", "host:bad", "host\nname", "[bad", ":22", "@host", "host:-3"} {
+		if _, err := ssh.New(ssh.Options{Jump: jump}); failure.Primary(err) != failure.CodeInvalid {
+			t.Errorf("invalid jump %q accepted", jump)
+		}
+	}
+	for _, jump := range []string{"user@host:22", "[2001:db8::1]:22", "2001:db8::1", "host"} {
+		if _, err := ssh.New(ssh.Options{Jump: jump}); err != nil {
+			t.Errorf("valid jump %q: %v", jump, err)
+		}
 	}
 }

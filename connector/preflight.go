@@ -5,8 +5,8 @@ import (
 	"slices"
 
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // OpPreflight identifies a batch check that cannot send any device bytes.

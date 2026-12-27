@@ -7,7 +7,8 @@ import (
 
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // OpKind names a session operation in hooks.
@@ -98,6 +99,7 @@ const (
 // Event contains only bounded metadata and opaque correlation identifiers.
 // It never contains a session, command, error, receipt, device or raw response.
 type Event struct {
+	Identity                        cache.IdentityStatus
 	SessionID, CorrelationID        string
 	Step                            int
 	Sequence, OperationID, ParentID uint64
@@ -127,6 +129,7 @@ type lifecycle struct {
 // operation lives only for a call, including its nested procedures. The
 // terminal receives the same context, even in expect's response handlers.
 type operation struct {
+	beforeSend                     func(context.Context) error
 	callback                       *callbackContext
 	proof                          *CommitProof
 	id                             uint64
@@ -197,7 +200,7 @@ func outcome(kind EventKind, err error) Event {
 	ev := Event{Kind: kind, Code: failure.Primary(err)}
 	// Neither third-party errors nor script-defined signature names are trusted.
 	switch r := failure.Reason(err); r {
-	case "vetoed", "identity_mismatch", "ha_backup", "ha_fault", "ha_passive", "ha_standby", "ha_suspended", "ha_non-functional", "ha_unknown",
+	case "output_budget", "procedure_changed", "vetoed", "identity_mismatch", "ha_backup", "ha_fault", "ha_passive", "ha_standby", "ha_suspended", "ha_non-functional", "ha_unknown",
 		"config_truncated", "desynced", "no_success_evidence", "login_failed", "account_locked", "enable_failed", "password_expired",
 		"not_read_only", "no_path", "unexpected_mode", "input_changed", "candidate_closed", "candidate_open", "candidate_control", "candidate_isolation", "candidate_edit", "candidate_discard_only", "invalid_commit_proof", "commit_mismatch", "confirmed_commit", "unanswered_question", "disruptive_question",
 		"destination_mismatch", "receipt_mismatch", "size_mismatch", "digest_mismatch", "not_received", "per_device_limit", "connection_limit", "closing", "policy_panic":
@@ -270,7 +273,7 @@ func (s *Session) checkWith(ctx, filtered context.Context, c Check) error {
 	c.SessionID, c.OperationID, c.ParentID, c.CorrelationID = s.life.id, op.id, op.parentID(), correlationID(ctx)
 	c.DeviceID, c.Platform = s.dev.ID, s.dev.Platform
 	state := s.State()
-	c.Role, c.Writable = safeRole(state.Role), state.Writable && !s.identityMismatch
+	c.Role, c.Writable = safeRole(state.Role), state.Writable && s.identity == cache.IdentityMatched
 	c.Op, c.Write, c.Via, c.Save = op.kind, op.write, op.via, op.save
 	if err := s.allowed(ctx, c.Write); err != nil {
 		return err
@@ -312,5 +315,15 @@ func (s *Session) guard(ctx context.Context, cmd terminal.CommandCheck) error {
 	} else {
 		op.step++
 	}
-	return s.check(ctx, Check{Phase: CheckSend, Step: op.step, Text: cmd.Text, Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Risk})
+	if err := s.check(ctx, Check{Phase: CheckSend, Step: op.step, Text: cmd.Text, Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Risk}); err != nil {
+		return err
+	}
+	if fn := op.beforeSend; fn != nil {
+		op.beforeSend = nil
+		if err := fn(ctx); err != nil {
+			return failure.Wrap(failure.Primary(err), "connector: register save", err)
+		}
+		return s.allowed(ctx, op.write)
+	}
+	return nil
 }

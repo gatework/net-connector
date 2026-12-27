@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Script is an operator-defined dialogue: commands sent in order, each
@@ -238,6 +238,9 @@ func (sc Script) compile() ([]compiledStep, error) {
 }
 
 func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
+	if st.Sensitive && len(st.Capture) > 0 {
+		return compiledStep{}, fmt.Errorf("sensitive step cannot export captures")
+	}
 	text, err := expandVars(st.Send, known)
 	if err != nil {
 		return compiledStep{}, err
@@ -350,7 +353,7 @@ func (s *Session) step(ctx context.Context, i int, st compiledStep, vars map[str
 		}
 	}
 	r, err := s.run(ctx, cmd, st.until...)
-	sr.Response = r
+	sr.Response = cmd.project(r)
 	if err != nil {
 		sr.Failure, sr.Reason = failure.Primary(err), Reason(failure.Reason(err))
 		return sr, err

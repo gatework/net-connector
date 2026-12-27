@@ -7,7 +7,7 @@ import (
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // A reviewed procedure is private to this call. The execution path takes
@@ -86,14 +86,6 @@ func (s *Session) planSave(ctx context.Context) (*procedurePlan, error) {
 		return nil, failure.New(failure.CodeUnsupported, "connector: save")
 	}
 	return s.prepareProcedure(ctx, OpSave, sv.SaveProcedure(), true)
-}
-
-func (s *Session) saveStage(ctx context.Context) (StageResult, error) {
-	plan, err := s.planSave(ctx)
-	if err != nil {
-		return stageOf(terminal.Receipt{}, err), err
-	}
-	return s.executeStage(ctx, plan)
 }
 
 func (s *Session) planCheckpoint(ctx context.Context, kind OpKind, name string) (*procedurePlan, error) {

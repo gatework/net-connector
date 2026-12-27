@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Mode is the CLI mode a prompt indicates. The well-known modes below
@@ -282,7 +282,7 @@ func (g Grammar) RecordedResponse(cmd Command, body []string) (Response, error) 
 			return Response{}, failure.New(failure.CodeIncomplete, "terminal: recorded pager")
 		}
 	}
-	return c.classifyBody(cmd, Response{Command: cmd.Text}, slices.Clone(body)), nil
+	return cmd.project(c.classifyBody(cmd, Response{Command: cmd.Text}, slices.Clone(body))), nil
 }
 
 // validateActions checks commands sent without calling Session.Run.

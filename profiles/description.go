@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/describe"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/describe"
+	"github.com/gatework/netops/v2/parse"
 )
 
 type descriptionSpec struct {
@@ -60,13 +60,13 @@ func tree(dialect func() config.Dialect) func(context.Context, string) (map[stri
 		}
 		ports := map[string]describe.Port{}
 		for _, sec := range doc.Sections("interface") {
-			name := strings.TrimSpace(strings.TrimPrefix(sec.Text, "interface"))
+			name := strings.TrimSpace(strings.TrimPrefix(sec.Text(), "interface"))
 			if name == "" {
 				continue
 			}
 			p := describe.Port{Name: name}
 			for _, c := range sec.ChildrenWithPrefix("description") {
-				desc := strings.TrimSpace(strings.TrimPrefix(c.Text, "description"))
+				desc := strings.TrimSpace(strings.TrimPrefix(c.Text(), "description"))
 				if desc == "" || p.Description != "" && p.Description != desc {
 					return nil, describe.ErrParse
 				}

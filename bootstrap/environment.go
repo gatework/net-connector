@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"os"
 	"slices"
@@ -10,25 +11,32 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport/ssh"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 )
 
 // EnvironmentOption adds application configuration to a profile.
 type EnvironmentOption func(*environmentOptions)
 
 type environmentOptions struct {
-	identity connector.IdentityPolicy
-	policies []connector.Policy
-	observe  connector.Observer
-	recorder func(map[string]string) (terminal.Recorder, error)
+	logger          *slog.Logger
+	suppressWarning bool
+	policies        []connector.Policy
+	observe         connector.Observer
+	recorder        func(map[string]string) (terminal.Recorder, error)
 }
 
-// WithIdentity sets the device hostname verification policy.
-func WithIdentity(policy connector.IdentityPolicy) EnvironmentOption {
-	return func(o *environmentOptions) { o.identity = policy }
+// WithLogger supplies the application logger for filtered lifecycle events.
+func WithLogger(logger *slog.Logger) EnvironmentOption {
+	return func(o *environmentOptions) { o.logger = logger }
+}
+
+// WithoutIdentityWarning suppresses only the hostname warning log.
+// Session identity is still recorded and unverified writes remain forbidden.
+func WithoutIdentityWarning() EnvironmentOption {
+	return func(o *environmentOptions) { o.suppressWarning = true }
 }
 
 // WithPolicies appends vetoes in order. The input slice is copied immediately.
@@ -51,18 +59,22 @@ func WithRecorder(open terminal.Recorder) EnvironmentOption {
 	}
 }
 
-// WithRecorderProvider lets an application use the same merged settings as
-// the dialer while keeping offline reads free of credential and recording I/O.
-// A provider receives a private copy of ordinary settings, never pinned
-// deployment credentials. A nil provider or nil opener disables recording.
-// The last recorder option wins.
+// WithRecorderProvider lazily supplies recording options for ordinary sessions.
+// Only recognized EXPECT_RECORD settings, HOME and GATEWORK_ENVIRONMENT are
+// copied. Pinned deployments bypass the provider. The last recorder option wins.
 func WithRecorderProvider[T terminal.Recording](provider func(map[string]string) (func(string) (T, error), error)) EnvironmentOption {
 	if provider == nil {
 		return WithRecorder(nil)
 	}
 	return func(o *environmentOptions) {
 		o.recorder = func(env map[string]string) (terminal.Recorder, error) {
-			open, err := provider(maps.Clone(env))
+			settings := make(map[string]string)
+			for _, key := range []string{"EXPECT_RECORD", "EXPECT_RECORD_DIR", "EXPECT_RECORD_REQUIRED", "EXPECT_RECORD_MAX_SIZE", "EXPECT_RECORD_MAX_AGE", "EXPECT_RECORD_FORMATS", "HOME", "GATEWORK_ENVIRONMENT"} {
+				if value, ok := env[key]; ok {
+					settings[key] = value
+				}
+			}
+			open, err := provider(settings)
 			return terminal.RecordWith(open), err
 		}
 	}
@@ -107,7 +119,7 @@ func environmentDialer(profile nboot.Environment, effective map[string]string, o
 		Jump: s.Jump, Timeout: s.LoginTimeout, Legacy: s.Legacy,
 	}, s.ConnectRetries, connector.Options{
 		Port: s.Port, Timeout: s.CommandTimeout, Recorder: recorder,
-		Identity: hooks.identity, Policies: hooks.policies, Observe: hooks.observe,
+		Logger: hooks.logger, SuppressIdentityWarning: hooks.suppressWarning, Policies: hooks.policies, Observe: hooks.observe,
 	}, effective)
 }
 
@@ -133,13 +145,12 @@ func newEnvironmentConnection(env nboot.Env, profile nboot.Environment, opts ...
 	return &environmentConnection{env: env, profile: profile, opts: slices.Clone(opts), setup: make(chan struct{}, 1)}
 }
 
-func (c *environmentConnection) CanConnect(ctx context.Context, d device.Device) bool {
+func (c *environmentConnection) CheckCredentials(ctx context.Context, d device.Device) error {
 	dialer, err := c.dialer(ctx)
 	if err != nil {
-		// Let Open report a configuration error under its own code.
-		return ctx.Err() == nil && failure.Primary(err) != failure.CodeNoCreds
+		return err
 	}
-	return dialer.CanConnect(ctx, d)
+	return dialer.CheckCredentials(ctx, d)
 }
 
 func (c *environmentConnection) Open(ctx context.Context, d device.Device, run func(context.Context, ops.Session) error) (error, error) {

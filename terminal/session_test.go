@@ -20,8 +20,8 @@ import (
 	"github.com/gatework/expect"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -102,7 +102,7 @@ func TestSensitiveSendLengthsOmittedFromDebugLog(t *testing.T) {
 	stream, _ := connectortest.Start(t, steps(connectortest.Reply(command+"\n", command+"\r\nsw1#"))...)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Logger: logger, PromptSettle: -1})
+	s, err := terminal.New(stream, grammar(), creds(), terminal.Options{Logger: logger.With("app", "suite"), Label: "private-device-label", PromptSettle: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestSensitiveSendLengthsOmittedFromDebugLog(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(logs.String(), command) || strings.Contains(logs.String(), "s3cret") {
+	if strings.Contains(logs.String(), "private-device-label") || !strings.Contains(logs.String(), "suite") || strings.Contains(logs.String(), command) || strings.Contains(logs.String(), "s3cret") {
 		t.Fatal("private text reached session log")
 	}
 	sends := 0
@@ -221,7 +221,7 @@ func TestSensitiveCommandRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := s.Run(t.Context(), terminal.Command{Text: text, Sensitive: true})
-	if err != nil || r.Command != secret.Mask || r.Raw != "" || r.Text() != "accepted" {
+	if err != nil || r.Command != secret.Mask || r.Raw != "" || !r.OK() || len(r.Body) != 0 {
 		t.Fatal("sensitive response lost its verdict or exposed its echo", err)
 	}
 	fixed, err := grammar().RecordedResponse(terminal.Command{Text: text, Sensitive: true}, r.Body)
@@ -235,7 +235,7 @@ func TestSensitiveCommandRecording(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if log := rec.text(); strings.Contains(log, marker) || !strings.Contains(log, "accepted") || !strings.Contains(log, expect.Mask) {
+	if log := rec.text(); strings.Contains(log, marker) || strings.Contains(log, "accepted") || !strings.Contains(log, expect.Mask) {
 		t.Fatal("recording did not protect the sensitive exchange")
 	}
 }

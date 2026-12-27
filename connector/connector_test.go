@@ -15,12 +15,12 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/net-connector/vendors/cisco"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/secret"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -52,13 +52,17 @@ func TestNewDialerFromEnv(t *testing.T) {
 	env := map[string]string{"EXPECT_RECORD": "invalid", "NC_DEVICE_USERNAME": "operator", "NC_DEVICE_PASSWORD": "test"}
 	d, err := connector.NewDialerFromEnv(opts, env)
 	delete(env, "NC_DEVICE_USERNAME")
-	if err != nil || !d.CanConnect(t.Context(), dev("cisco_nxos")) {
+	if err != nil || d.CheckCredentials(t.Context(), dev("cisco_nxos")) != nil {
 		t.Fatalf("environment credentials with unrelated recording settings: %v", err)
 	}
 }
 
 func dev(platform string) device.Device {
-	return device.Device{ID: "d1", Mgmt: netip.MustParseAddr("192.0.2.10"), Platform: platform}.Normalize()
+	names := map[string]string{
+		"h3c": "core-1", "h3c_wireless": "ac-1", "cisco_ios": "sw1", "cisco_nxos": "leaf-1",
+		"juniper": "mx1", "huawei": "HUAWEI", "palo_alto": "fw", "hillstone": "SG-6000", "centec": "core",
+	}
+	return device.Device{ID: "d1", Name: names[platform], Mgmt: netip.MustParseAddr("192.0.2.10"), Platform: platform}.Normalize()
 }
 
 // bye is the logout the session sends on Close; the device hangs up.
@@ -122,7 +126,7 @@ func TestH3C(t *testing.T) {
 				t.Fatalf("%s: %v", c, err)
 			}
 		}
-		if err := s.Save(ctx); err != nil {
+		if _, err := s.Save(ctx); err != nil {
 			t.Errorf("save: %v", err)
 		}
 		rec, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "core-1.cfg"})
@@ -155,7 +159,8 @@ func TestCiscoIOSEnableAndExport(t *testing.T) {
 		if err != nil || rec.Values["bytes"] != "4123" {
 			t.Errorf("export: %+v %v", rec, err)
 		}
-		return s.Save(ctx)
+		_, saveErr := s.Save(ctx)
+		return saveErr
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +201,7 @@ func TestHuaweiSaveAnswersOnlyItsQuestion(t *testing.T) {
 		reply("\x03", "\r\n<HUAWEI>"),
 	}
 	err := open(t, "huawei", script, func(ctx context.Context, s *connector.Session) error {
-		if err := s.Save(ctx); err != nil {
+		if _, err := s.Save(ctx); err != nil {
 			return err
 		}
 		// The same Y/N shape outside the save procedure is never answered.
@@ -290,7 +295,8 @@ func TestHillstoneSave(t *testing.T) {
 		if st := s.State(); st.Role != "master" || !st.Writable {
 			t.Errorf("state = %+v", st)
 		}
-		return s.Save(ctx)
+		_, saveErr := s.Save(ctx)
+		return saveErr
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -320,11 +326,8 @@ func TestHillstoneBackupAdmitsOnlyReads(t *testing.T) {
 				t.Fatalf("backup operation = %v", err)
 			}
 		}
-		requireBackup(s.Save(ctx))
-		for _, via := range []connector.Via{connector.ViaTFTP, connector.ViaSFTP} {
-			_, err := s.Backup(ctx, connector.BackupOptions{Via: via, Save: true})
-			requireBackup(err)
-		}
+		_, saveErr := s.Save(ctx)
+		requireBackup(saveErr)
 		if rcv.peer.IsValid() {
 			t.Fatal("write guard ran after reserving the upload")
 		}
@@ -352,7 +355,7 @@ func TestHillstoneBackupAdmitsOnlyReads(t *testing.T) {
 		}
 		_, err = s.Show(ctx, "configure")
 		requireBackup(err)
-		c, err := s.Collect(ctx, []string{"show clock", "configure"})
+		c, err := s.Collect(ctx, []string{"show clock", "configure"}, nil)
 		requireBackup(err)
 		if len(c.Outputs) != 1 || c.Outputs[0].Command != "configure" || c.Outputs[0].Failure != failure.CodeUnsupported {
 			t.Fatalf("backup capture = %+v", c)
@@ -465,7 +468,7 @@ func TestCollect(t *testing.T) {
 	var c ops.Session
 	opErr, closeErr := d.Port().Open(t.Context(), dev("h3c_wireless"), func(ctx context.Context, s ops.Session) error {
 		c = s
-		got, err := s.Collect(ctx, []string{"display wlan client", "display wlan bogus"})
+		got, err := s.Collect(ctx, []string{"display wlan client", "display wlan bogus"}, nil)
 		if err != nil {
 			return err
 		}
@@ -493,8 +496,8 @@ func TestDialFailures(t *testing.T) {
 	if _, err := nd.Dial(t.Context(), dev("h3c")); code(err) != failure.CodeNoCreds {
 		t.Errorf("no credentials: %v", err)
 	}
-	if nd.CanConnect(t.Context(), dev("h3c")) {
-		t.Error("CanConnect without credentials")
+	if nd.CheckCredentials(t.Context(), dev("h3c")) == nil {
+		t.Error("CheckCredentials without credentials")
 	}
 }
 
@@ -559,7 +562,7 @@ func TestHillstoneBackupRefusesChanges(t *testing.T) {
 		reply("terminal length 0\n", "terminal length 0\r\nSG-6000(B)# "),
 	}
 	err := open(t, "hillstone", script, func(ctx context.Context, s *connector.Session) error {
-		if err := s.Save(ctx); code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_backup" {
+		if _, err := s.Save(ctx); code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_backup" {
 			t.Errorf("save on backup: %v", err)
 		}
 		if err := s.Write(ctx, change.Command{Text: "hostname x"}); code(err) != failure.CodeUnsupported {

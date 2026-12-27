@@ -9,7 +9,7 @@ import (
 	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 func TestClassify(t *testing.T) {

@@ -27,7 +27,7 @@ import (
 	pin "github.com/pin/tftp/v3"
 
 	"github.com/gatework/net-connector/transfer"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Options configure a Server.

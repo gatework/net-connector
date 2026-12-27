@@ -374,3 +374,45 @@ func TestRecorderProviderSeesMergedSettingsLazily(t *testing.T) {
 		t.Fatalf("recorder override failed: %v", err)
 	}
 }
+
+func TestCredentialSettingsUseSelectedDocument(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	file := filepath.Join(dir, ".env")
+	if err := os.WriteFile(file, []byte("EXPECT_RECORD_FORMATS=jsonl\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, file, want string
+		disabled         bool
+	}{
+		{"selected", "", "jsonl", false},
+		{"disabled", "", "", true},
+		{"explicit", file, "jsonl", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			called := 0
+			record := bootstrap.WithRecorderProvider(func(settings map[string]string) (func(string) (*recording, error), error) {
+				called++
+				if settings["EXPECT_RECORD_FORMATS"] != tc.want {
+					t.Error("wrong recording settings")
+				}
+				return nil, nil
+			})
+			env := nboot.Env{Home: t.TempDir(), App: "example", Environ: map[string]string{"NC_DEVICE_USERNAME": "test", "NC_DEVICE_PASSWORD": "test"}}
+			port := bootstrap.EnvironmentPort(env, nboot.Environment{EnvFile: tc.file}, bootstrap.WithCredentialSettings(filepath.Join(dir, "tool.yml"), tc.disabled), record)
+			if called != 0 {
+				t.Fatal("eager loading")
+			}
+			for range 2 {
+				if err, _ := port.Open(t.Context(), device.Device{Platform: "unknown"}, func(context.Context, ops.Session) error { t.Fatal("unexpected session"); return nil }); failure.Primary(err) != failure.CodeUnsupported {
+					t.Fatalf("setup failed: %v", err)
+				}
+			}
+			if called != 1 {
+				t.Fatalf("recording provider called %d times", called)
+			}
+		})
+	}
+}

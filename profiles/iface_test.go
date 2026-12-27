@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/iface"
+	"github.com/gatework/netops/v2/iface"
 )
 
 func TestNames(t *testing.T) {

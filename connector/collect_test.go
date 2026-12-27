@@ -38,7 +38,7 @@ func TestCollectKeepsReviewedCommands(t *testing.T) {
 	}
 	op, closed := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
 		calls = 0
-		c, err := s.Collect(ctx, commands)
+		c, err := s.Collect(ctx, commands, nil)
 		if commands[1] == cmd || len(c.Outputs) != 2 || c.Outputs[0].Command != cmd || c.Outputs[1].Command != cmd ||
 			!strings.Contains(c.Outputs[0].Raw, "10:00") || !strings.Contains(c.Outputs[1].Raw, "10:01") {
 			t.Error("reviewed order or distinct observations lost")

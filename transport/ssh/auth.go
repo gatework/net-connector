@@ -7,7 +7,7 @@ import (
 	xssh "golang.org/x/crypto/ssh"
 
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // authentication belongs to one SSH route. An offer or successful

@@ -10,9 +10,9 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 )
 
 // A telemetry inventory may use an alias. Its archived body and online
@@ -52,7 +52,7 @@ func TestAliasConfigurationEvidence(t *testing.T) {
 				connectortest.Hangup("quit\n"))
 			o := options(t, connectortest.NewDialer(t, script))
 			o.Registry = reg
-			o.Identity = connector.IdentityEnforce
+
 			d, err := connector.NewDialer(o)
 			if err != nil {
 				t.Fatal(err)

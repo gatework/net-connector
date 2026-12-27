@@ -6,8 +6,8 @@ import (
 	"slices"
 
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // ConfigPlan describes the ordered read for one resolved driver. A zero

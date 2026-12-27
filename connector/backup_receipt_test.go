@@ -2,7 +2,6 @@ package connector_test
 
 import (
 	"context"
-	"encoding/json"
 	"net/netip"
 	"slices"
 	"testing"
@@ -11,7 +10,7 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // The device can acknowledge its upload before the spool commit completes.
@@ -64,20 +63,18 @@ func TestBackupCanSettleLateReceiptAfterClose(t *testing.T) {
 				script[5] = reply("sw1-1.cfg\n", "\r\nsw1#")
 				r.waits = 1 // Receipt has already been published.
 			}
-			script = slices.Insert(script, 3, reply("copy running-config startup-config\n", "\r\n[OK]\r\nsw1#"))
 			d := tftpDialer(t, r, script)
 			dev := dev("cisco_ios")
 			dev.Name = "sw1"
 			var b connector.Backup
 			op, closeErr := d.Open(t.Context(), dev, func(ctx context.Context, s *connector.Session) error {
 				var err error
-				b, err = s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP, Save: true})
+				b, err = s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
 				return err
 			})
 			if code(op) != failure.CodeUnconfirmed || closeErr != nil || b.Device == nil || b.Text != "" || b.Received != nil || r.cancels != 1 {
 				t.Fatalf("lost device receipt, op=%v, close=%v, cancellations=%d", op, closeErr, r.cancels)
 			}
-			checkSaveEvidence(t, b)
 			if tc.abandon {
 				if err := b.ReleaseReceipt(); err != nil || !r.released {
 					t.Fatalf("release: %v", err)
@@ -95,42 +92,7 @@ func TestBackupCanSettleLateReceiptAfterClose(t *testing.T) {
 	}
 }
 
-func checkSaveEvidence(t *testing.T, b connector.Backup) {
-	t.Helper()
-	data, err := json.Marshal(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		t.Fatal(err)
-	}
-	if fields["save_stage"] == nil || b.SaveStage == nil || b.SaveStage.Status != connector.StageConfirmed || !b.SaveStage.Sent || b.SaveStage.NeedsReview() {
-		t.Error("save evidence was lost after a transfer failure")
-	}
-}
-
-func TestBackupReportsSaveBeforePullFailure(t *testing.T) {
-	t.Parallel()
-	script := append(slices.Clone(h3cLogin),
-		reply("save force\n", "save force\r\nSaved the current configuration to mainboard device successfully.\r\n<core-1>"),
-		connectortest.Hangup("quit\n"))
-	f := &fetching{Dialer: connectortest.NewDialer(t, script)}
-	d, err := connector.NewDialer(options(t, f))
-	if err != nil {
-		t.Fatal(err)
-	}
-	op, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
-		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Save: true, Path: "config"})
-		checkSaveEvidence(t, b)
-		return err
-	})
-	if code(op) != failure.CodeIncomplete || closeErr != nil {
-		t.Fatalf("backup=%v, close=%v", op, closeErr)
-	}
-}
-
-func TestBackupRejectsMissingRouteBeforeSave(t *testing.T) {
+func TestBackupRejectsMissingRoute(t *testing.T) {
 	t.Parallel()
 	script := append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n"))
 	primary := &fetching{data: "must not be fetched"}
@@ -144,7 +106,7 @@ func TestBackupRejectsMissingRouteBeforeSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	op, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
-		_, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Save: true, Path: "config"})
+		_, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "config"})
 		return err
 	})
 	if code(op) != failure.CodeUnsupported || failure.Reason(op) != "no_sftp_transport" || primary.path != "" || closeErr != nil {
@@ -152,7 +114,7 @@ func TestBackupRejectsMissingRouteBeforeSave(t *testing.T) {
 	}
 }
 
-func TestBackupStopsAfterUnsuccessfulSave(t *testing.T) {
+func TestUnsuccessfulSaveReceipt(t *testing.T) {
 	t.Parallel()
 	const save = "save force\n"
 	for _, tc := range []struct {
@@ -182,10 +144,10 @@ func TestBackupStopsAfterUnsuccessfulSave(t *testing.T) {
 				t.Fatal(err)
 			}
 			op, closeErr := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
-				b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Save: true, Path: "config"})
+				b, err := s.Save(ctx)
 				sent := tc.status != connector.StageNotAttempted
-				if b.SaveStage == nil || b.SaveStage.Status != tc.status || b.SaveStage.Sent != sent || b.SaveStage.NeedsReview() != sent {
-					t.Errorf("save evidence=%+v, want %s", b.SaveStage, tc.status)
+				if b.Attempted != sent || b.Sent != sent || b.Confirmed || b.StartupVerified || b.Uncertain != sent {
+					t.Errorf("save evidence=%+v, want %s", b, tc.status)
 				}
 				return err
 			})
@@ -210,7 +172,7 @@ func TestBackupReleasesMismatchedFixedReservation(t *testing.T) {
 	script := []step{send("admin@s1>"), reply("set cli pager off\n", "\r\nadmin@s1>")}
 	d := tftpDialer(t, r, append(script, bye(t, "palo_alto")...))
 	op, closeErr := d.Open(t.Context(), dev("palo_alto"), func(ctx context.Context, s *connector.Session) error {
-		_, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP, Save: true})
+		_, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
 		return err
 	})
 	if code(op) != failure.CodeInvalid || failure.Reason(op) != "reservation_mismatch" || closeErr != nil {

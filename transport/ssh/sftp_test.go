@@ -18,7 +18,7 @@ import (
 	"github.com/pkg/sftp"
 
 	"github.com/gatework/net-connector/transport/ssh"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // sftpServer serves dir read-only over the SFTP subsystem; sftp=false

@@ -6,19 +6,21 @@ package ssh
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	xssh "golang.org/x/crypto/ssh"
 
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Options configure the SSH transport.
@@ -44,8 +46,10 @@ type Options struct {
 
 // Dialer is the SSH transport. It is immutable and safe for concurrent use.
 type Dialer struct {
-	o     Options
-	trust *trust
+	jump     transport.Target
+	jumpUser string
+	o        Options
+	trust    *trust
 }
 
 var _ transport.Dialer = (*Dialer)(nil)
@@ -70,7 +74,10 @@ func New(o Options) (*Dialer, error) {
 	if o.HostKeys == Replace && !explicit {
 		return nil, failure.New(failure.CodeInvalid, "ssh: replace needs an explicit known_hosts")
 	}
-	if o.Timeout <= 0 {
+	if o.Timeout < 0 {
+		return nil, failure.New(failure.CodeInvalid, "ssh: timeout")
+	}
+	if o.Timeout == 0 {
 		o.Timeout = 30 * time.Second
 	}
 	if o.KeepAlive == 0 {
@@ -80,7 +87,15 @@ func New(o Options) (*Dialer, error) {
 		auth := *o.JumpAuth
 		o.JumpAuth = &auth
 	}
-	return &Dialer{o: o, trust: &trust{path: o.KnownHosts, policy: o.HostKeys}}, nil
+	d := &Dialer{o: o, trust: &trust{path: o.KnownHosts, policy: o.HostKeys}}
+	if o.Jump != "" {
+		var err error
+		d.jump, d.jumpUser, err = parseJump(o.Jump)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return d, nil
 }
 
 // Dial connects, authenticates, requests a PTY of size w and starts a
@@ -202,19 +217,33 @@ func classifyHandshake(err error) error {
 }
 
 func parseJump(s string) (transport.Target, string, error) {
+	invalid := func() (transport.Target, string, error) {
+		return transport.Target{}, "", failure.New(failure.CodeInvalid, "ssh: jump host")
+	}
+	if strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return invalid()
+	}
 	user, hostport, ok := strings.Cut(s, "@")
 	if !ok {
 		user, hostport = "", s
+	} else if user == "" || strings.Contains(hostport, "@") {
+		return invalid()
 	}
 	host, port := hostport, 0
 	if h, p, err := net.SplitHostPort(hostport); err == nil {
-		host = h
-		if _, err := fmt.Sscanf(p, "%d", &port); err != nil {
-			return transport.Target{}, "", failure.New(failure.CodeInvalid, "ssh: jump host")
+		v, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || v == 0 {
+			return invalid()
 		}
+		host, port = h, int(v)
 	}
-	if host == "" {
-		return transport.Target{}, "", failure.New(failure.CodeInvalid, "ssh: jump host")
+	if host == "" || strings.ContainsAny(host, "[]/") {
+		return invalid()
+	}
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return invalid()
+		}
 	}
 	return transport.Target{Host: host, Port: port}, user, nil
 }
@@ -281,16 +310,12 @@ func (d *Dialer) connect(ctx context.Context, t transport.Target, a transport.Au
 	}
 	first, firstAuth, peer := t, a, transport.PeerTarget
 	if d.o.Jump != "" {
-		jump, user, err := parseJump(d.o.Jump)
-		if err != nil {
-			return nil, nil, err
-		}
-		first, peer = jump, transport.PeerJump
+		first, peer = d.jump, transport.PeerJump
 		if d.o.JumpAuth != nil {
 			firstAuth = *d.o.JumpAuth
 		}
-		if user != "" {
-			firstAuth.Username = user
+		if d.jumpUser != "" {
+			firstAuth.Username = d.jumpUser
 		}
 	}
 

@@ -7,7 +7,7 @@ import (
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 type testPlatform struct {

@@ -9,7 +9,8 @@ import (
 	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // pull fetches o.Path over SFTP. The receipt's Path is empty: the file is
@@ -22,31 +23,40 @@ func (s *Session) pull(ctx context.Context, o BackupOptions) (Backup, error) {
 	if !terminal.SafeWord(o.Path) {
 		return b, failure.New(failure.CodeInvalid, "connector: backup").Because("path")
 	}
+	budget := budget.FromContext(ctx)
+	limit := s.maxOutput
+	if budget != nil {
+		var release func()
+		var err error
+		limit, release, err = budget.TryAcquire(ctx, s.dev.Mgmt, limit)
+		if err != nil {
+			return b, err
+		}
+		defer release()
+	}
 	// Fetch opens another connection while the CLI is still active. Never
-	// wait on ourselves or save a configuration before securing the slot.
+	// wait on ourselves for a second slot.
 	release, err := s.limits.reserve(ctx, s.dev.Mgmt, false)
 	if err != nil {
 		return b, err
 	}
 	defer release()
-	if o.Save {
-		stage, err := s.saveStage(ctx)
-		b.SaveStage = &stage
-		if err != nil {
-			return b, err
-		}
-	}
 	ctx, cancel := s.transferContext(ctx, o)
 	defer cancel()
 	if err := s.allowed(ctx, false); err != nil {
 		return b, err
 	}
-	data, err := s.fetch(s.trace(ctx), o.Path)
+	data, err := s.fetch(s.trace(ctx), o.Path, limit)
 	if err != nil {
 		return b, err
 	}
 	if err := ctx.Err(); err != nil {
 		return b, extension.Failure("connector: backup", err, "")
+	}
+	if budget != nil {
+		if err := budget.Charge(ctx, s.dev.Mgmt, int64(len(data))); err != nil {
+			return b, err
+		}
 	}
 	sum := sha256.Sum256(data)
 	rec := transfer.Receipt{

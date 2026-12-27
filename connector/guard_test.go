@@ -18,10 +18,10 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 type events struct {
@@ -54,7 +54,7 @@ func TestIdentityEnforce(t *testing.T) {
 		connectortest.Hangup("quit\n"))
 	ev := &events{}
 	o := options(t, connectortest.NewDialer(t, script))
-	o.Identity, o.Observe = connector.IdentityEnforce, ev.Observe
+	o.Observe = ev.Observe
 	d, err := connector.NewDialer(o)
 	if err != nil {
 		t.Fatal(err)
@@ -97,15 +97,6 @@ func TestSession_GuardMasksUnknownRole(t *testing.T) {
 	}
 }
 
-func TestNewDialer_RejectsUnknownIdentityPolicy(t *testing.T) {
-	t.Parallel()
-	o := options(t, connectortest.NewDialer(t))
-	o.Identity = connector.IdentityPolicy(255)
-	if _, err := connector.NewDialer(o); code(err) != failure.CodeInvalid || failure.Reason(err) != "identity_policy" {
-		t.Fatalf("unknown identity policy = %v", err)
-	}
-}
-
 type abbreviatedHost struct{ driver.Driver }
 
 func (abbreviatedHost) PromptTruncation() (int, *regexp.Regexp) {
@@ -136,7 +127,7 @@ func TestIdentityEnforcePromptEvidence(t *testing.T) {
 			}
 			script = append(script, connectortest.Hangup("quit\n"))
 			o := options(t, connectortest.NewDialer(t, script))
-			o.Identity = connector.IdentityEnforce
+
 			if tc.declared {
 				base, err := o.Registry.Lookup("h3c")
 				if err != nil {
@@ -166,7 +157,7 @@ func TestIdentityEnforcePromptEvidence(t *testing.T) {
 func TestIdentityEnforceHostlessPrompt(t *testing.T) {
 	t.Parallel()
 	o := options(t, connectortest.NewDialer(t, []step{send(">> Main# ")}))
-	o.Identity = connector.IdentityEnforce
+
 	d, err := connector.NewDialer(o)
 	if err != nil {
 		t.Fatal(err)

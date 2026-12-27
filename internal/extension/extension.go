@@ -6,7 +6,7 @@ import (
 	"errors"
 	"reflect"
 
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Nil detects missing capabilities, including typed nils in interfaces.

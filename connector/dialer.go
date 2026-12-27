@@ -14,10 +14,10 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 )
 
 // Options configure a Dialer.
@@ -40,14 +40,16 @@ type Options struct {
 	// so batch jobs do not exhaust a device's VTY lines; zero means no
 	// bound. A Dial waits for a free slot until ctx ends.
 	PerDevice int
-	// Identity checks the hostname the prompt shows against
-	// device.Device.Name, so a reassigned address is not configured as the
-	// wrong device.
-	Identity IdentityPolicy
+	// SuppressIdentityWarning silences the diagnostic only. Missing or
+	// mismatched hostnames always block writes and remain in the receipt.
+	SuppressIdentityWarning bool
 	// Policies run in registration order after built-in checks.
 	Policies []Policy
 	// Observe is nil by default. No events are buffered or persisted.
 	Observe Observer
+	// LoginTimeout bounds transport establishment and terminal login together.
+	// Zero keeps the transport and platform defaults.
+	LoginTimeout time.Duration
 	// Timeout bounds one command; zero means 2 minutes.
 	Timeout time.Duration
 	// MaxOutput bounds the login banner, each response and each SFTP
@@ -65,20 +67,6 @@ type Options struct {
 	Recorder terminal.Recorder
 	Now      func() time.Time
 }
-
-// IdentityPolicy is what a session does when the device's hostname is not
-// the inventory name.
-type IdentityPolicy uint8
-
-// Identity policies.
-const (
-	// IdentityOff does not compare.
-	IdentityOff IdentityPolicy = iota
-	// IdentityWarn logs a mismatch.
-	IdentityWarn
-	// IdentityEnforce requires a confirmed identity for every change. Reads proceed.
-	IdentityEnforce
-)
 
 // Dialer opens sessions. It is safe for concurrent use.
 type Dialer struct {
@@ -100,15 +88,18 @@ func NewDialer(o Options) (*Dialer, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.LoginTimeout < 0 || o.Timeout < 0 || o.MaxOutput < 0 {
+		return nil, failure.New(failure.CodeInvalid, "connector: negative session limit")
+	}
 	if o.Port < 0 || o.Port > 65535 {
 		return nil, failure.New(failure.CodeInvalid, "connector: port")
+	}
+	if o.MaxOutput == 0 {
+		o.MaxOutput = 64 << 20
 	}
 	slots, err := NewLimiter(0, o.PerDevice)
 	if err != nil {
 		return nil, err
-	}
-	if o.Identity > IdentityEnforce {
-		return nil, failure.New(failure.CodeInvalid, "connector: identity").Because("identity_policy")
 	}
 	o.Policies = slices.Clone(o.Policies)
 	if slices.ContainsFunc(o.Policies, func(p Policy) bool { return p == nil }) {
@@ -121,10 +112,10 @@ func NewDialer(o Options) (*Dialer, error) {
 	return &Dialer{o: o, slots: slots}, nil
 }
 
-// CanConnect reports whether credentials exist for dev.
-func (d *Dialer) CanConnect(ctx context.Context, dev device.Device) bool {
+// CheckCredentials checks device access without opening a connection.
+func (d *Dialer) CheckCredentials(ctx context.Context, dev device.Device) error {
 	_, err := d.credentials(ctx, dev)
-	return err == nil
+	return err
 }
 
 // Dial opens and logs in a session to dev. The caller must Close it.
@@ -164,7 +155,7 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session,
 	if err := d.initialize(ctx, s); err != nil {
 		return nil, err
 	}
-	s.emit(ctx, Event{Kind: SessionReady, Role: safeRole(s.State().Role), Writable: s.State().Writable && !s.identityMismatch})
+	s.emit(ctx, Event{Kind: SessionReady, Identity: s.identity, Role: safeRole(s.State().Role), Writable: s.writeEligible()})
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -205,7 +196,7 @@ func (d *Dialer) credentials(ctx context.Context, dev device.Device) (credential
 }
 
 func (d *Dialer) newSession(dev device.Device) *Session {
-	s := &Session{dev: dev.Clone(), now: d.o.Now, log: d.o.Logger, rcv: d.o.Receiver}
+	s := &Session{dev: dev.Clone(), maxOutput: int64(d.o.MaxOutput), now: d.o.Now, log: d.o.Logger, rcv: d.o.Receiver}
 	s.life.observe, s.life.policies = d.o.Observe, d.o.Policies
 	if s.instrumented() {
 		s.life.id = rand.Text()
@@ -255,8 +246,8 @@ func (d *Dialer) initialize(ctx context.Context, s *Session) error {
 		}
 		s.updateRole(ctx, state)
 	}
-	s.checkIdentity(ctx, d.o.Identity)
-	s.emit(ctx, Event{Kind: IdentityChecked, Writable: s.State().Writable && !s.identityMismatch})
+	s.checkIdentity(ctx, d.o.SuppressIdentityWarning)
+	s.emit(ctx, Event{Kind: IdentityChecked, Identity: s.identity, Writable: s.writeEligible()})
 	commands := d.o.Preparation[s.dev.Platform]
 	for _, cmd := range commands {
 		if err := s.requireRead(cmd); err != nil {
@@ -309,6 +300,11 @@ func (d *Dialer) transport(dev device.Device) (deviceTransport, error) {
 
 // login transfers ownership only after terminal construction succeeds.
 func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g terminal.Grammar) error {
+	if d.o.LoginTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d.o.LoginTimeout)
+		defer cancel()
+	}
 	cr, err := d.credentials(ctx, s.dev)
 	if err != nil {
 		return err
@@ -317,7 +313,7 @@ func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g 
 	if err != nil {
 		return err
 	}
-	opts := terminal.Options{Timeout: d.o.Timeout, MaxOutput: d.o.MaxOutput, Logger: d.o.Logger, Recorder: d.o.Recorder,
+	opts := terminal.Options{BudgetHost: s.dev.Mgmt, Timeout: d.o.Timeout, MaxOutput: d.o.MaxOutput, Logger: d.o.Logger, Recorder: d.o.Recorder,
 		Label: s.dev.Label(), Now: d.o.Now, Guard: s.guard, ValidateCommand: s.checkRaw, AllowWrite: s.allowWrite}
 	if s.life.observe != nil {
 		opts.Observe = s.terminalEvent
@@ -347,20 +343,16 @@ func (p port) Open(ctx context.Context, dev device.Device, fn func(context.Conte
 	return p.d.Open(ctx, dev, func(ctx context.Context, s *Session) error { return fn(ctx, s) })
 }
 
-func (p port) CanConnect(ctx context.Context, dev device.Device) bool {
-	return p.d.CanConnect(ctx, dev)
+func (p port) CheckCredentials(ctx context.Context, dev device.Device) error {
+	return p.d.CheckCredentials(ctx, dev)
 }
 
 // fetcher binds a pull to the established route and the original endpoint.
-func (d *Dialer) fetcher(dev device.Device, target transport.Target, f transport.Fetcher) func(context.Context, string) ([]byte, error) {
+func (d *Dialer) fetcher(dev device.Device, target transport.Target, f transport.Fetcher) func(context.Context, string, int64) ([]byte, error) {
 	if extension.Nil(f) {
 		return nil
 	}
-	limit := int64(d.o.MaxOutput)
-	if limit <= 0 {
-		limit = 64 << 20
-	}
-	return func(ctx context.Context, path string) ([]byte, error) {
+	return func(ctx context.Context, path string, limit int64) ([]byte, error) {
 		cr, err := d.credentials(ctx, dev)
 		if err != nil {
 			return nil, err

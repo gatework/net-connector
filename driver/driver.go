@@ -10,8 +10,8 @@ import (
 
 	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // ErrUnsupported reports a capability the platform does not declare.

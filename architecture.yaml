@@ -48,11 +48,11 @@ rules:
 
   - name: applications own recording formats and storage
     packages: [./...]
-    deny: [github.com/gatework/expect/record, github.com/gatework/netops/store/environment, github.com/gatework/netops/store/recording]
+    deny: [github.com/gatework/expect/record, github.com/gatework/netops/v2/store/environment, github.com/gatework/netops/v2/store/recording]
 
   - name: platform profiles are data and pure decoders
     packages: [./profiles]
-    deny: [./..., os, net, net/http, database/sql, github.com/gatework/netops/ops, github.com/gatework/netops/store/...]
+    deny: [./..., os, net, net/http, database/sql, github.com/gatework/netops/v2/ops, github.com/gatework/netops/v2/store/...]
 
   - name: transport moves bytes only
     packages: [./transport, ./transport/...]
@@ -85,5 +85,5 @@ rules:
 
   - name: netops reaches devices only through connector
     packages: [./transport, ./transport/..., ./terminal, ./driver, ./vendors, ./vendors/...]
-    deny: [github.com/gatework/netops/ops, github.com/gatework/netops/apply, github.com/gatework/netops/store,
-           github.com/gatework/netops/store/archive, github.com/gatework/netops/store/journal, github.com/gatework/netops/store/snapshot]
+    deny: [github.com/gatework/netops/v2/ops, github.com/gatework/netops/v2/apply, github.com/gatework/netops/v2/store,
+           github.com/gatework/netops/v2/store/archive, github.com/gatework/netops/v2/store/journal, github.com/gatework/netops/v2/store/snapshot]

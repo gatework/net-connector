@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/facts"
+	"github.com/gatework/netops/v2/facts"
 )
 
 // The outputs follow the vendors' published command references (carried

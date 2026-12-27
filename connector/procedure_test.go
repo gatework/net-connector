@@ -6,8 +6,8 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/failure"
 )
 
 const (
@@ -138,7 +138,7 @@ func TestCentecSaveEvidence(t *testing.T) {
 			const prompt = "\r\ncore# "
 			script := []step{send(prompt), reply("terminal length 0\n", prompt),
 				reply("copy running-config startup-config\n", tt.result+prompt)}
-			err := open(t, "centec", script, func(ctx context.Context, s *connector.Session) error { return s.Save(ctx) })
+			err := open(t, "centec", script, func(ctx context.Context, s *connector.Session) error { _, saveErr := s.Save(ctx); return saveErr })
 			if code(err) != tt.want {
 				t.Fatalf("got %v, want %v", err, tt.want)
 			}
@@ -176,7 +176,7 @@ func TestComwareAndVRPErrorLines(t *testing.T) {
 
 func TestNXOSCheckpointNeedsCompletionLine(t *testing.T) {
 	t.Parallel()
-	const prompt = "\r\nleaf# "
+	const prompt = "\r\nleaf-1# "
 	script := []step{send(prompt), reply("terminal length 0\n", prompt), reply("terminal width 511\n", prompt),
 		reply("checkpoint first\n", "Note: success is indicated by the completion message."+prompt),
 		reply("checkpoint second\n", "ERROR: checkpoint already exists"+prompt),

@@ -16,9 +16,9 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 )
 
 type lookupFunc func(context.Context, device.Device) (credential.Credentials, error)
@@ -53,7 +53,7 @@ func TestCredentialBoundary(t *testing.T) {
 			}
 			target := dev("h3c")
 			target.Labels = map[string]string{"site": "original"}
-			if d.CanConnect(t.Context(), target) || target.Labels["site"] != "original" {
+			if err := d.CheckCredentials(t.Context(), target); code(err) != tc.want || !errors.Is(err, tc.err) || target.Labels["site"] != "original" {
 				t.Fatal("credential lookup changed caller inventory")
 			}
 			_, err = d.Dial(t.Context(), target)

@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // ModeSpec declares what a mode is, beyond the prompts that show it.
@@ -339,12 +339,20 @@ func (s *Session) authorize(ctx context.Context, e edge) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.o.Timeout)
 	defer cancel()
-	r, err := s.x.Exchange(ctx, e.Send, cases, expect.WithEmptyInput(), expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput))
+	bound, err := s.reserveOutput(ctx, 0)
+	if err != nil {
+		return err
+	}
+	defer bound.release()
+	r, err := s.x.Exchange(ctx, e.Send, cases, append(bound.options(), expect.WithEmptyInput())...)
 	if err != nil {
 		return s.fail("terminal: enable", err)
 	}
 	if err := s.arrive(ctx, r); err != nil {
 		return s.fail("terminal: enable", err)
+	}
+	if err := bound.charge(ctx, len(r.Output)); err != nil {
+		return err
 	}
 	for _, line := range render(r.Output) {
 		if _, ok := match(e.failed, line); ok {

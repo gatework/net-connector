@@ -15,9 +15,9 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/vendors/h3c"
 	"github.com/gatework/net-connector/vendors/juniper"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/failure"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestHookIsolation(t *testing.T) {

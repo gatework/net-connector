@@ -2,10 +2,11 @@ package terminal
 
 import (
 	"io"
+	"sync"
 
 	"github.com/gatework/expect"
 	"github.com/gatework/net-connector/internal/extension"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Recorder opens one recording per session. The application chooses the
@@ -82,4 +83,37 @@ func recordingCall(fn func() error) error {
 		return &expect.CallbackError{Kind: expect.CallbackExited}
 	}
 	return err
+}
+
+// A recorder cannot recover clear framing from read-ahead, delayed line
+// filters or terminal redraws. Before a sensitive write, drain any callback
+// in progress and permanently stop publishing payloads for this session.
+// The owner still closes the underlying recording and reports its error.
+type recordingGate struct {
+	mu  sync.Mutex
+	dst Recording
+}
+
+func (g *recordingGate) Received(p []byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.dst == nil {
+		return nil
+	}
+	return g.dst.Received(p)
+}
+
+func (g *recordingGate) Sent(p []byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.dst == nil {
+		return nil
+	}
+	return g.dst.Sent(p)
+}
+
+func (g *recordingGate) stop() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.dst = nil
 }

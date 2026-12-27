@@ -1,6 +1,6 @@
 package profiles
 
-import "github.com/gatework/netops/iface"
+import "github.com/gatework/netops/v2/iface"
 
 // Interfaces returns the shared, immutable CLI interface spelling table.
 func Interfaces() iface.Names { return spellings }

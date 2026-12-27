@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 )
 
 // One caller may be blocked in environment setup. Other callers must be

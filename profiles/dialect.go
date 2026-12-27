@@ -3,7 +3,7 @@ package profiles
 import (
 	"regexp"
 
-	"github.com/gatework/netops/config"
+	"github.com/gatework/netops/v2/config"
 )
 
 // Cisco returns the dialect of IOS, IOS-XE and NX-OS running configurations.
@@ -20,6 +20,14 @@ func Cisco() config.Dialect {
 			regexp.MustCompile(`^\s*ntp clock-period\s`),
 		},
 		Sensitive: commonSensitive(),
+		SensitiveBlocks: []config.SensitiveBlock{{
+			Ancestor: regexp.MustCompile(`(?i)^(?:tacacs|radius)(?:-|[ \t]+)server(?:[ \t]|$)`),
+			Child:    regexp.MustCompile(`(?i)^key(?:[ \t]|$)`),
+		}, {
+			// Hide continuations under a flat credential statement as well.
+			Ancestor: regexp.MustCompile(`(?i)^(?:tacacs|radius)(?:-|[ \t]+)server\b.*\bkey\b`),
+			Child:    regexp.MustCompile(`^`),
+		}},
 	}
 }
 
@@ -45,7 +53,7 @@ func commonSensitive() []*regexp.Regexp {
 		regexp.MustCompile(`(?i)\b(?:password|secret|passphrase|preshared-key|pre-shared-key|key-string|auth-key|authentication-key)[ \t]+(?:(?:pass-phrase|raw|cipher|simple|hash|encrypted|plain|[056789])[ \t]+){0,2}([^\r\n]+)`),
 		regexp.MustCompile(`(?i)\bsnmp-agent[ \t]+community[ \t]+(?:read|write)[ \t]+(?:(?:cipher|simple)[ \t]+)?([^\r\n]+)`),
 		regexp.MustCompile(`(?im)\bsnmp-server[ \t]+community[ \t]+([^\r\n]+?)(?:[ \t]+(?:ro|rw))?[ \t]*\r?$`),
-		regexp.MustCompile(`(?i)\b(?:tacacs-server|radius-server)\b.*?\bkey[ \t]+(?:\d[ \t]+)?([^\r\n]+)`),
+		regexp.MustCompile(`(?i)\b(?:tacacs|radius)(?:-|[ \t]+)server\b.*?\bkey[ \t]+(?:\d[ \t]+)?([^\r\n]+)`),
 		regexp.MustCompile(`(?i)\bkey[ \t]+(?:cipher|simple)[ \t]+([^\r\n]+)`),
 	}
 }

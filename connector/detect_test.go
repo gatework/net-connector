@@ -6,7 +6,7 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Detect logs in once, without preparation, and tries each distinct probe

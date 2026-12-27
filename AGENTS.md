@@ -16,7 +16,7 @@ net-connector 是设备交互模块：传输、CLI 对话、多厂商驱动，�
 - 每个凭据每次登录最多发送一次；第二次出现密码提示即认证失败（`auth_failed`），锁定单独报告（`locked`），均不重试。只有认证前的连接失败可重试。
 - 未登记的问题（`[Y/N]`、`[confirm]` 等）一律中止（`interaction`），不猜测；`RiskDisruptive` 规则只在命令显式 `Allow` 时应答。
 - 保存、提交、检查点、传输只以正向签名为成功；回到提示符不算证据（`unconfirmed`）。失败签名按行锚定，避免把提示性文字误判为失败。
-- 写入一旦发出不重放；HA 备机（`LoginState.Writable=false`）与身份不符（`Options.Identity` 为 Enforce 时）在发送前拒绝一切变更（Write/Save/Commit/Checkpoint/Rollback/Apply/非只读脚本）；Export 只读，不受限。
+- 写入一旦发出不重放；身份未核实、不匹配或 HA 角色不允许写入时，在发送前拒绝一切变更（Write/Save/Commit/Checkpoint/Rollback/Apply/非只读脚本）；Export 只读，不受限。
 - 会话失步（超时、流关闭、中止后未回到提示符）即熔断：之后不再发送任何字节，报 `desynced`。
 - 钩子（`connector.Hooks`）在内建守卫之后执行，只能否决不能改写；否决不发送任何字节，会话保持可用。
 - `CommitOptions.Confirm` 只做带回滚的提交，绝不在同一流程内自行确认；确认必须经 `ConfirmCommit`。

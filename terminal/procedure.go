@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Procedure is a save, commit, checkpoint or transfer that needs affirmative evidence.
@@ -64,6 +64,9 @@ func (p Procedure) compile() (Procedure, error) {
 	for i, cmd := range p.Steps {
 		if p.Steps[i], err = cmd.compile(); err != nil {
 			return fail(err)
+		}
+		if cmd.Sensitive && len(cmd.Capture) > 0 {
+			return fail(fmt.Errorf("sensitive step cannot export captures"))
 		}
 		if p.Steps[i].Capture, err = compileCaptures(cmd.Capture); err != nil {
 			return fail(err)
@@ -146,10 +149,7 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 	caps := newCaptures(p.Steps)
 	lastRequired := p.lastRequiredStep()
 	defer func() {
-		if rec.Evidence != "" {
-			rec.Values = maps.Clone(caps.values)
-			maps.Copy(rec.Values, values)
-		}
+		rec.publishValues(p, caps.values, values)
 	}()
 	for i, cmd := range p.Steps {
 		if cmd.Text, err = caps.expand(cmd.Text); err != nil {
@@ -158,7 +158,7 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 		forgetOutputs(caps.values, cmd.Capture)
 		r, err := s.run(ctx, cmd)
 		if err == nil || r.Verdict == Unanswered {
-			rec.Responses = append(rec.Responses, r)
+			rec.Responses = append(rec.Responses, cmd.project(r))
 		}
 		if err != nil {
 			return rec, err
@@ -276,4 +276,14 @@ func appendLines(out *strings.Builder, hasLines *bool, lines []string) {
 		out.WriteString(line)
 		*hasLines = true
 	}
+}
+
+// Captured values from a cross-step signature cannot be attributed to
+// individual steps. Keep them private if any contributing step was sensitive.
+func (r *Receipt) publishValues(p Procedure, captured, values map[string]string) {
+	if r.Evidence == "" || slices.ContainsFunc(p.Steps, func(cmd Command) bool { return cmd.Sensitive }) {
+		return
+	}
+	r.Values = maps.Clone(captured)
+	maps.Copy(r.Values, values)
 }

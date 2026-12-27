@@ -10,7 +10,7 @@ import (
 
 	"github.com/gatework/net-connector/profiles"
 
-	"github.com/gatework/netops/neighbor"
+	"github.com/gatework/netops/v2/neighbor"
 )
 
 // legacy-neighbors.json holds the synthetic one-neighbor outputs of the

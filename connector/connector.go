@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -10,14 +9,16 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 )
 
 // Session is one logged-in device session. Concurrent operations fail
@@ -33,7 +34,7 @@ type Session struct {
 	now               func() time.Time
 	log               *slog.Logger
 	rcv               transfer.Receiver
-	identityMismatch  bool
+	identity          cache.IdentityStatus
 	candidatePlatform bool
 	limits            connectionLimits
 	release           func()
@@ -44,7 +45,8 @@ type Session struct {
 	pending atomic.Pointer[CommitProof]
 	// fetch pulls a device file over the session's transport, when it
 	// implements transport.Fetcher.
-	fetch func(ctx context.Context, path string) ([]byte, error)
+	maxOutput int64
+	fetch     func(ctx context.Context, path string, limit int64) ([]byte, error)
 }
 
 var (
@@ -58,7 +60,12 @@ func (s *Session) Device() device.Device { return s.dev.Clone() }
 // Driver returns the platform driver.
 func (s *Session) Driver() driver.Driver { return s.drv }
 
-// State reports the latest observed HA role. Loss of write access is sticky.
+// Identity returns the result of the inventory check for this session.
+func (s *Session) Identity() cache.IdentityStatus { return s.identity }
+
+// State reports only the observed HA role. Writable does not establish
+// hostname identity, policy approval or permission to dispatch a change.
+// Loss of HA write access is sticky.
 func (s *Session) State() driver.LoginState { return *s.state.Load() }
 
 // Prompt returns the current prompt.
@@ -108,11 +115,7 @@ func (s *Session) Run(ctx context.Context, cmd terminal.Command) (result termina
 	changes := s.changesCommand(cmd)
 	err = s.op(ctx, OpCommand, []terminal.Command{cmd}, changes, func(ctx context.Context) error {
 		var err error
-		if changes {
-			r, err = s.t.Run(ctx, cmd)
-		} else {
-			r, err = s.readResponse(ctx, cmd)
-		}
+		r, err = s.t.Run(ctx, cmd)
 		return err
 	})
 	return r, err
@@ -132,7 +135,7 @@ func (s *Session) Show(ctx context.Context, command string) (result string, err 
 	}
 	var text string
 	err = s.op(ctx, OpCommand, []terminal.Command{{Text: command}}, false, func(ctx context.Context) error {
-		r, err := s.readResponse(ctx, terminal.Command{Text: command})
+		r, err := s.t.Run(ctx, terminal.Command{Text: command})
 		if err != nil {
 			return err
 		}
@@ -148,14 +151,8 @@ func (s *Session) Show(ctx context.Context, command string) (result string, err 
 // Collect runs read commands into a capture. A rejected command is a
 // failed output, not an error; a session failure stops collection and
 // returns the partial capture with the error. All commands must be declared reads
-// before any probes run.
-func (s *Session) Collect(ctx context.Context, commands []string) (result capture.Capture, err error) {
-	return s.CollectBounded(ctx, commands, budget.FromContext(ctx))
-}
-
-// CollectBounded shares a capture budget across commands and stages. An
-// existing request budget takes precedence over the supplied fallback.
-func (s *Session) CollectBounded(ctx context.Context, commands []string, b *budget.Budget) (result capture.Capture, err error) {
+// before any probes run. An existing request budget takes precedence over b.
+func (s *Session) Collect(ctx context.Context, commands []string, b *budget.Budget) (result capture.Capture, err error) {
 	ctx = budget.WithContext(ctx, b)
 	// Use a single snapshot for validation, review and execution. Even an
 	// uninstrumented session can invoke application code between commands.
@@ -204,13 +201,14 @@ func (s *Session) Write(ctx context.Context, cmd change.Command) (err error) {
 	})
 }
 
-// Config reads and cleans the running configuration.
+// Config reads and cleans the private running configuration. Preserve it
+// for authorized recovery only. Use a masked projection for display.
 func (s *Session) Config(ctx context.Context) (string, error) {
 	text, _, err := s.ConfigCapture(ctx)
 	return text, err
 }
 
-// ConfigCapture returns the driver-verified configuration and the underlying
+// ConfigCapture returns the private driver-verified configuration and the underlying
 // command responses in execution order, including partial reads on failure.
 func (s *Session) ConfigCapture(ctx context.Context) (text string, raw capture.Capture, err error) {
 	ctx, done, err := s.acquire(ctx, OpConfig, false)
@@ -219,18 +217,6 @@ func (s *Session) ConfigCapture(ctx context.Context) (text string, raw capture.C
 	}
 	defer func() { done(err) }()
 	return s.configCapture(ctx)
-}
-
-// Save persists the running configuration and requires the platform's
-// affirmative evidence. HA members that must not be changed refuse.
-func (s *Session) Save(ctx context.Context) (err error) {
-	ctx, done, err := s.acquire(ctx, OpSave, false)
-	if err != nil {
-		return err
-	}
-	defer func() { done(err) }()
-	_, err = s.saveStage(ctx)
-	return err
 }
 
 // Commit loads body into the candidate configuration and commits it. With
@@ -378,32 +364,10 @@ func (s *Session) runExport(ctx context.Context, plan *procedurePlan, file strin
 	})
 }
 
-// readResponse applies the same cumulative allowance to standalone reads,
-// configuration procedures and collections. Never admit a response that lost
-// a race for the remaining bytes to another device.
-func (s *Session) readResponse(ctx context.Context, cmd terminal.Command) (terminal.Response, error) {
-	b := budget.FromContext(ctx)
-	if b == nil {
-		return s.t.Run(ctx, cmd)
-	}
-	left := b.Remaining(s.dev.Mgmt)
-	if left <= 0 {
-		return terminal.Response{}, failure.New(failure.CodeLimit, "collect").Because("output_budget")
-	}
-	if cmd.MaxOutput == 0 || left < cmd.MaxOutput {
-		cmd.MaxOutput = left
-	}
-	r, err := s.t.Run(ctx, cmd)
-	if chargeErr := b.Charge(ctx, s.dev.Mgmt, int64(len(r.Raw))); chargeErr != nil {
-		return terminal.Response{WriteReceipt: r.WriteReceipt}, errors.Join(chargeErr, err)
-	}
-	return r, err
-}
-
 func (s *Session) collect(ctx context.Context, commands []terminal.Command, c *capture.Capture) error {
 	for _, cmd := range commands {
 		start, before := s.now(), s.Prompt()
-		r, err := s.readResponse(ctx, cmd)
+		r, err := s.t.Run(ctx, cmd)
 		if err != nil && !r.Sent && failure.Primary(err) == failure.CodeLimit {
 			return err
 		}
@@ -428,7 +392,7 @@ func (s *Session) config(ctx context.Context, plan driver.ConfigPlan, steps []te
 	rs := make([]terminal.Response, 0, len(steps))
 	for _, step := range steps {
 		started, before := s.now(), s.Prompt()
-		r, err := s.readResponse(ctx, step)
+		r, err := s.t.Run(extension.ForConfiguration(ctx), step)
 		if err != nil && !r.Sent && failure.Primary(err) == failure.CodeLimit {
 			return "", s.leave(ctx, err)
 		}

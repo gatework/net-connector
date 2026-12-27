@@ -1,5 +1,25 @@
 # net-connector 迁移指南
 
+## 迁移到 netops v2
+
+v0.29.0 与 `github.com/gatework/netops/v2` v2.0.0 及 `github.com/gatework/expect` v0.12.0 一起构建。升级应用时，先暂停变更并清点未决回执。在独立工作区完成下列迁移，再用模拟设备验证。回退前应人工确认已经发送的命令，禁止重放。
+
+| 旧调用 | 更新方式 |
+|---|---|
+| `CanConnect(ctx, d) bool` | `CheckCredentials(ctx, d) error` 保留认证失败、凭据缺失、超时和取消的分类。自动刷新命中缓存或处于退避期时跳过检查。 |
+| `Collect(ctx, commands)`、`CollectBounded` | 统一为 `Collect(ctx, commands, b)`。显式传入 `nil` 仍继承上下文预算。自定义会话要在保留每条结果前完成扣减。 |
+| 使用默认选项绕过身份核对 | 所有写入要求已核验身份。未配置清单名称、无主机名提示符、匹配失败或 HA 角色无写权限都会拒绝写入。读取结果保留 `Session.Identity()` 与 `cache.Receipt.Identity`。 |
+| `BackupOptions.Save`、`Backup.SaveStage` | 已移除。备份按所选来源读取现有内容。需要保存时，另建审批和回执，独立判断传输结果。 |
+| `Options.Identity`、`IdentityPolicy`、`WithIdentity` | 移除身份强度选项。静默告警使用 `Options.SuppressIdentityWarning` 或 `bootstrap.WithoutIdentityWarning()`。告警与写入资格独立。 |
+| `Save(ctx) error`、`ops.Saver` | 已审批部署与独立保存使用 `ops.ReviewedSaver`。先用 `CheckSave` 核对摘要，意图持久化后用 `ops.ConfirmSave` 调用 `SaveReviewed`。失败也要保留回执。直接调用底层 `Session.Save` 不提供审批保证。 |
+| 从敏感命令正文读取结果 | 使用 `Verdict`、`Issues` 和规程的正向证据。敏感步骤省略正文、拒绝命名数据捕获，录像在第一次敏感写入前永久停止。 |
+| 从通用采集恢复配置 | 使用授权的 `ConfigCapture` 或 `Backup`。普通查询可能已屏蔽会话凭据，有独立的查询摘要。 |
+| 依赖原始环境或日志标签 | `WithRecorderProvider` 仅读取以下白名单。通过 `WithLogger` 注入应用日志，使用应用维护的关联标识，禁止把会话标签写入日志。 |
+
+创建独立保存计划时调用 `connector.SaveDigest(driver)`。将摘要、目标设备、配置基线与调用方授权范围一起纳入计划。执行时获取目标租约，核对实时配置和获批摘要，并将获批规程摘要传给 `session.SaveReviewed(ctx, approved, register)`。回调 `register` 在策略允许首条业务命令后执行一次，持久化失败即终止。执行时不重新签发批准。
+
+`Attempted` 表示传输层已经接手命令，`Sent` 表示完整写出，`Confirmed` 表示收到了驱动声明的成功证据。当前驱动没有独立回读启动配置，`StartupVerified` 保持为假。若 `Uncertain` 为真，先查询设备和执行记录再做人工处置。关闭失败单独报告。
+
 ## 从 v0.24.0 升级到 v0.25.0
 
 本版要求 `github.com/gatework/netops v1.0.0`，沿用 `github.com/gatework/expect v0.10.0`。由于 netops 的模块路径不变，同一个构建中直接依赖 netops 的包也会选择 v1。请先读[切换与恢复手册](https://github.com/gatework/netops/blob/v1.0.0/docs/v1.md)，再在隔离分支验证。
@@ -32,7 +52,7 @@ GOWORK=off go test -race ./...
 
 `terminal.RecordWith(open)` 适配返回具体录像类型的工厂。直接提供工厂可使用 `bootstrap.WithRecorder`。依赖合并后环境设置的应用可使用 `bootstrap.WithRecorderProvider`。两者以最后一个选项为准。返回 nil 工厂表示禁用录像。已启用的工厂每次打开都必须返回有效对象或错误。
 
-`EnvironmentPort` 首次普通在线初始化成功后复用拨号器。提供函数收到的私有副本可能包含凭据，仅交给可信应用，禁止记录或转发整份设置。离线构造端口不解析设置。经 `WithCredentialFile` 固定部署凭据时不调用提供函数，也不启用录像。
+`EnvironmentPort` 首次普通在线初始化成功后复用拨号器。提供函数只收到独立的设置副本，键限于 `EXPECT_RECORD`、`EXPECT_RECORD_DIR`、`EXPECT_RECORD_REQUIRED`、`EXPECT_RECORD_MAX_SIZE`、`EXPECT_RECORD_MAX_AGE`、`EXPECT_RECORD_FORMATS`、`HOME` 和 `GATEWORK_ENVIRONMENT`。离线构造端口不解析设置。经 `WithCredentialFile` 固定部署凭据时不调用提供函数，也不启用录像。
 
 使用 netops v1 的应用可以显式注入 `netops/store/recording`。需要录像时，在应用的有效环境中设置 `EXPECT_RECORD=on`。
 
@@ -53,7 +73,7 @@ port := ncboot.EnvironmentPort(env, profile, ncboot.WithRecorderProvider(target.
 
 | 原调用或做法 | 新入口 |
 | --- | --- |
-| 环境构造后自行核对提示符 | 构造时传入 `bootstrap.WithIdentity(connector.IdentityEnforce)`。 |
+| 环境构造后自行核对提示符 | 连接器强制核对身份。仅需关闭警告时使用 `bootstrap.WithoutIdentityWarning()`。 |
 | 自行包装驱动或复制厂商实现以匹配别名 | `Registry.WithAliases` 返回新注册表，保留原有能力。 |
 | 应用解析终端语法或构造 `terminal.Response` | `driver.ReadConfigPlan(d)` 提供有序的 `Commands()` 和单步归档核验 `Verify(command, prompt, body)`。多步读取需运行完整过程。内建平台无提示符的旧资料仍可用 `bootstrap.CleanConfig`。 |
 
@@ -73,7 +93,7 @@ port := ncboot.EnvironmentPort(env, profile, ncboot.WithRecorderProvider(target.
 | `Apply` 或 `Commit` 直接操作 PAN-OS | 先 `PreflightSharedCommit` 和 `PreflightSharedLocks`。业务侧管理审批、配置版本与归属，`LockShared` 接受 `driver.SharedLock`，`CommitShared` 接受 `[]change.Command`。连接器无法替调用方确认双锁。发现失锁或不明结果时停止，禁止重放 |
 | 只检查 `Saved`、`RolledBack`、`Commit` | 同时检查 `err`、`NeedsReview()`、`CheckpointStage`、`SaveStage`、`RollbackStage`、`CommitStage`。空指针表示无该阶段回执。已证明的效果即使清理报错也要保留 |
 | `transport.FetcherOf(d)` | 使用 `transport.Dial(ctx, d, target, auth, window)` 返回的 `Connection.Fetcher`，或由自定义拨号器显式设置。禁止回退到未拨通的端点 |
-| 备份报错后直接忽略返回对象 | 先检查 `Backup.SaveStage`。可恢复 TFTP 通过 `WaitReceipt(ctx)` 领取迟到文件或 `ReleaseReceipt()` 放弃。仅在当前进程中有效。已交接的文件包含校验失败时的 `Received.Path`，清理由调用方负责，重复领取同一路径不产生新文件 |
+| 备份报错后直接忽略返回对象 | 可恢复 TFTP 通过 `WaitReceipt(ctx)` 领取迟到文件或 `ReleaseReceipt()` 放弃。仅在当前进程中有效。已交接的文件包含校验失败时的 `Received.Path`，清理由调用方负责，重复领取同一路径不产生新文件 |
 
 ### 升级顺序
 

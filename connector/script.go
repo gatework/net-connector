@@ -5,7 +5,7 @@ import (
 	"slices"
 
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // RunScript runs an interactive script. A step with a configurable reply,

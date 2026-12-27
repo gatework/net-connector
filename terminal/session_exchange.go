@@ -10,8 +10,9 @@ import (
 	"time"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/net-connector/internal/extension"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // stopError ends an Expect loop from a handler; err says why.
@@ -87,11 +88,12 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 	x := &exchange{s: s, cmd: cmd, counts: map[string]int{}}
 	cases := s.promptCases()
 	handlers := x.cases(slices.Concat(cmd.Rules, s.c.g.Rules))
-	limit := s.o.MaxOutput
-	if cmd.MaxOutput > 0 && cmd.MaxOutput < int64(limit) {
-		limit = int(cmd.MaxOutput)
+	bound, err := s.reserveOutput(ctx, cmd.MaxOutput)
+	if err != nil {
+		return Response{}, err
 	}
-	opts := []expect.MatchOption{expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(limit)}
+	defer bound.release()
+	opts := bound.options()
 	if len(until) > 0 {
 		// A requested dialogue stop takes precedence over automatic replies,
 		// even if the grammar's question pattern starts earlier.
@@ -105,6 +107,7 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 	}
 	for _, rule := range cmd.Rules {
 		if !rule.Reply.Value.Empty() {
+			s.remember(rule.Reply.Value)
 			if err := s.x.Redact(rule.Reply.Value.Reveal()); err != nil {
 				return Response{}, s.fail("terminal: redact", err)
 			}
@@ -127,20 +130,17 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 			return pending, pending.unanswered(s.fail("terminal: command", err))
 		}
 	}
-	// The stream tap receives masked credentials. Cover command results
-	// too, including a session password echoed by a device.
-	secrets := x.sent
-	for _, rule := range cmd.Rules {
-		if !rule.Reply.Value.Empty() {
-			secrets = append(secrets, rule.Reply.Value)
-		}
-	}
-	raw := secret.NewRedactor(0, secrets...).Redact(r.Output)
 	prompt := r.Match
 	if s.question != "" {
 		prompt = ""
 	}
-	resp := s.response(cmd, raw, prompt)
+	resp, size, err := s.boundedResponse(cmd, r.Output, prompt, bound.limit, extension.Configuration(ctx))
+	if err != nil {
+		return pending, pending.unanswered(err)
+	}
+	if err := bound.charge(ctx, size); err != nil {
+		return pending, pending.unanswered(err)
+	}
 	if s.question != "" {
 		resp.Prompt = ""
 		resp.Notices = append(resp.Notices, Issue{Reason: s.question, Line: len(resp.Body)})
@@ -154,6 +154,9 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 // write separate from writes made by response handlers during the wait.
 func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.Case, opts ...expect.MatchOption) (expect.Result, Response, error) {
 	if cmd.Sensitive {
+		if s.recording != nil {
+			s.recording.stop()
+		}
 		if err := s.x.Redact(cmd.Text); err != nil {
 			return expect.Result{}, Response{}, s.fail("terminal: redact", err)
 		}
@@ -223,7 +226,7 @@ func (s *Session) abort(ctx context.Context) (ok bool) {
 	if _, err := s.x.Send(ctx, key); err != nil {
 		return false
 	}
-	r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(expect.NoTimeout))
+	r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(expect.NoTimeout), expect.WithPendingLimit(s.pendingLimit(ctx)))
 	return err == nil && s.arrive(ctx, r) == nil
 }
 
@@ -264,7 +267,7 @@ func (s *Session) discardStale(ctx context.Context) error {
 // Inspect all matching lines in order, including earlier loss of access
 // followed by an immediate promotion. Only a final prompt proves sync.
 func (s *Session) readPending(ctx context.Context) (bool, error) {
-	r, err := s.x.Poll(ctx, []expect.Case{{Name: "stale", Pattern: anything}})
+	r, err := s.x.Poll(ctx, []expect.Case{{Name: "stale", Pattern: anything}}, expect.WithPendingLimit(s.pendingLimit(ctx)))
 	if errors.Is(err, expect.ErrTimeout) {
 		return false, nil
 	}
@@ -338,6 +341,9 @@ func classify(op string, err error) error {
 // failed classifies a failed command and resynchronizes the session when
 // the device may still be waiting on a question or streaming output.
 func (s *Session) failed(ctx context.Context, err error) error {
+	if errors.Is(err, expect.ErrBufferLimit) {
+		return s.fail("terminal: pending limit", err)
+	}
 	if errors.Is(err, expect.ErrIdleTimeout) {
 		return s.resync(ctx, failure.Wrap(failure.CodeInteraction, "terminal: command", err).Because(string(ReasonStalled)))
 	}
@@ -381,6 +387,7 @@ func (x *exchange) answer(r Reply) (text string, ok bool) {
 	if v.Empty() || slices.Contains(x.sent, v) || validateText("credential", v.Reveal()) != nil {
 		return "", false
 	}
+	x.s.remember(v)
 	x.sent = append(x.sent, v)
 	return v.Reveal(), true
 }

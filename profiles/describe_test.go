@@ -10,10 +10,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/describe"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/neighbor"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/describe"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/neighbor"
 )
 
 const comwareLLDP = `System Name Local Interface Chassis ID Port ID

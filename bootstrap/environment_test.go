@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/gatework/net-connector/bootstrap"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
 )
 
 func TestEnvironmentPortSnapshotsSettings(t *testing.T) {
@@ -23,7 +23,7 @@ func TestEnvironmentPortSnapshotsSettings(t *testing.T) {
 	if err := os.WriteFile(profile.EnvFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !port.CanConnect(t.Context(), device.Device{Platform: "cisco_ios"}) {
+	if port.CheckCredentials(t.Context(), device.Device{Platform: "cisco_ios"}) != nil {
 		t.Fatal("caller mutation changed the selected environment")
 	}
 }

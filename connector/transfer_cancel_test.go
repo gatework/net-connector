@@ -14,8 +14,8 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Keep the CLI synchronized during the independent data transfer. Close

@@ -2,6 +2,8 @@ package terminal
 
 import (
 	"bytes"
+	"io"
+	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -12,16 +14,25 @@ import (
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
+	"golang.org/x/text/transform"
 
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // decode returns raw as UTF-8 and the source encoding. Valid UTF-8 is kept
 // as is; otherwise the detected Chinese legacy encoding is used when it
 // decodes strictly and round-trips, and invalid bytes are replaced last.
 func decode(input string) (string, string) {
+	text, enc, _ := decodeWithin(input, math.MaxInt)
+	return text, enc
+}
+
+func decodeWithin(input string, limit int) (string, string, error) {
+	if len(input) > limit {
+		return "", "", outputLimit()
+	}
 	if utf8.ValidString(input) {
-		return input, "utf-8"
+		return input, "utf-8", nil
 	}
 	raw := []byte(input)
 	candidates := []struct {
@@ -35,15 +46,41 @@ func decode(input string) (string, string) {
 		candidates[0], candidates[1] = candidates[1], candidates[0]
 	}
 	for _, c := range candidates {
-		out, err := c.enc.NewDecoder().Bytes(raw)
+		// Never materialize an unbounded decoded expansion.
+		source := transform.NewReader(bytes.NewReader(raw), c.enc.NewDecoder())
+		out, err := io.ReadAll(io.LimitReader(source, int64(min(limit, math.MaxInt-1))+1))
+		if len(out) > limit {
+			// A truncated decode cannot be used to choose an alternative
+			// encoding. Never turn overflow into a shorter replacement.
+			return "", "", outputLimit()
+		}
 		if err != nil || !utf8.Valid(out) {
 			continue
 		}
 		if back, err := c.enc.NewEncoder().Bytes(out); err == nil && bytes.Equal(back, raw) {
-			return string(out), c.name
+			return string(out), c.name, nil
 		}
 	}
-	return strings.ToValidUTF8(input, "�"), "invalid"
+	// Match strings.ToValidUTF8: one replacement for each invalid run.
+	size := 0
+	invalid := false
+	for rest := input; len(rest) > 0; {
+		r, n := utf8.DecodeRuneInString(rest)
+		if r == utf8.RuneError && n == 1 {
+			if !invalid {
+				size += len("�")
+			}
+			invalid = true
+		} else {
+			size += n
+			invalid = false
+		}
+		if size > limit {
+			return "", "", outputLimit()
+		}
+		rest = rest[n:]
+	}
+	return strings.ToValidUTF8(input, "�"), "invalid", nil
 }
 
 // DetectAll sorts by confidence, but ties depend on goroutine scheduling.
@@ -77,20 +114,29 @@ func render(text string) []string {
 }
 
 // transcript joins rendered output and its closing prompt in one allocation.
-func transcript(lines []string, prompt string) string {
+func transcript(lines []string, prompt string, limit int) (string, error) {
 	prompt = strings.TrimSpace(strings.Trim(prompt, "\r\n\x00"))
 	if prompt == "" {
-		return strings.Join(lines, "\n")
+		if bodySize(lines) > limit {
+			return "", outputLimit()
+		}
+		return strings.Join(lines, "\n"), nil
 	}
 	for len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
 	if len(lines) == 0 {
-		return "\n" + prompt
+		if len(prompt) >= limit {
+			return "", outputLimit()
+		}
+		return "\n" + prompt, nil
 	}
 	size := len(prompt) + len(lines)
 	for _, line := range lines {
 		size += len(line)
+	}
+	if size > limit {
+		return "", outputLimit()
 	}
 	var b strings.Builder
 	b.Grow(size)
@@ -99,7 +145,7 @@ func transcript(lines []string, prompt string) string {
 		b.WriteByte('\n')
 	}
 	b.WriteString(prompt)
-	return b.String()
+	return b.String(), nil
 }
 
 // cook renders one line: "\r" returns to column 0 and overwrites, "\b"
@@ -166,24 +212,69 @@ func (s *Session) echoes(line string, cmd Command) bool {
 	return slices.ContainsFunc(s.prompts, func(p modePrompt) bool { return p.re.MatchString(prefix) })
 }
 
-// response renders and classifies the output of cmd.
+// remember extends the session's response projection. Only the dialogue
+// owner can register a new value or classify a response.
+func (s *Session) remember(v secret.Secret) {
+	if v.Empty() || slices.Contains(s.secrets, v) {
+		return
+	}
+	s.secrets = append(s.secrets, v)
+	s.redactor = secret.NewRedactor(0, s.secrets...)
+}
+
 func (s *Session) response(cmd Command, raw, prompt string) Response {
-	text, enc := decode(raw)
+	r, _, _ := s.boundedResponse(cmd, raw, prompt, math.MaxInt, false)
+	return r
+}
+
+func (s *Session) boundedResponse(cmd Command, raw, prompt string, limit int, original bool) (Response, int, error) {
+	text, enc, err := decodeWithin(raw, limit)
+	if err != nil {
+		return Response{}, 0, err
+	}
 	if s.o.Charset != nil {
 		enc = charsetName(s.o.Charset)
 	}
 	lines := render(text)
 	if s.c.g.EchoSync && len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
-		lines = lines[1:] // the line ending after the synchronized echo
+		lines = lines[1:]
 	}
 	resp := Response{Command: cmd.Text, Prompt: s.prompt, Mode: s.mode, Encoding: enc}
 	if !cmd.Sensitive {
-		resp.Raw = transcript(lines, prompt)
+		resp.Raw, err = transcript(lines, prompt, limit)
+		if err != nil {
+			return Response{}, 0, err
+		}
 	}
 	if len(lines) > 0 && s.echoes(lines[0], cmd) {
 		lines = lines[1:]
 	}
-	return s.c.classifyBody(cmd, resp, lines)
+	// Classification always sees the actual reply. A credential coinciding
+	// with an error signature must never turn rejection into acceptance.
+	resp = s.c.classifyBody(cmd, resp, lines)
+	if !original {
+		resp.Raw = s.redactor.Redact(resp.Raw)
+		resp.Prompt = s.redactor.Redact(resp.Prompt)
+		for i, line := range resp.Body {
+			resp.Body[i] = s.redactor.Redact(line)
+		}
+	}
+	size := len(resp.Raw)
+	if cmd.Sensitive {
+		size = max(len(text), bodySize(resp.Body))
+	}
+	if size > limit {
+		return Response{}, 0, outputLimit()
+	}
+	return resp, size, nil
+}
+
+func bodySize(lines []string) int {
+	n := max(0, len(lines)-1)
+	for _, line := range lines {
+		n += len(line)
+	}
+	return n
 }
 
 // classifyBody owns lines and compacts it in place, keeping issue line

@@ -3,7 +3,7 @@ package connector
 import (
 	"maps"
 
-	"github.com/gatework/netops/credential"
+	"github.com/gatework/netops/v2/credential"
 )
 
 // NewDialerFromEnv fills unspecified credentials from the application

@@ -9,8 +9,8 @@ import (
 
 	"github.com/sirikothe/gotextfsm"
 
-	"github.com/gatework/netops/facts"
-	"github.com/gatework/netops/neighbor"
+	"github.com/gatework/netops/v2/facts"
+	"github.com/gatework/netops/v2/neighbor"
 )
 
 //go:embed facts/*.textfsm neighbor/*.textfsm

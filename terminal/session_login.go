@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Login authenticates, learns the hostname, escalates privilege when the
@@ -63,7 +63,12 @@ func (s *Session) login(ctx context.Context) error {
 	cases = append(cases, d.cases()...)
 	// The prompt is omitted. Collect every earlier turn under one budget,
 	// including input consumed by banner and credential handlers.
-	r, err := s.x.Expect(ctx, cases, expect.WithEmptyInput(), expect.WithTimeout(expect.NoTimeout), expect.WithOutputLimit(s.o.MaxOutput))
+	bound, err := s.reserveOutput(ctx, 0)
+	if err != nil {
+		return err
+	}
+	defer bound.release()
+	r, err := s.x.Expect(ctx, cases, append(bound.options(), expect.WithEmptyInput())...)
 	if err != nil {
 		if errors.Is(context.Cause(ctx), expect.ErrTimeout) {
 			// Some devices print the refusal and go quiet without prompting again.
@@ -83,8 +88,12 @@ func (s *Session) login(ctx context.Context) error {
 			return s.fail("terminal: login", err)
 		}
 	}
+	banner := s.redactor.Redact(r.Output)
+	if err := bound.charge(ctx, len(banner)); err != nil {
+		return s.fail("terminal: login", err)
+	}
 	s.stateMu.Lock()
-	s.banner = r.Output
+	s.banner = banner
 	s.stateMu.Unlock()
 	if err := s.arrive(ctx, r); err != nil {
 		return s.fail("terminal: login", err)

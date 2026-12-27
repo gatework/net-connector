@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/parse"
 )
 
 const comware = `#
@@ -32,14 +32,14 @@ func TestParse_comware(t *testing.T) {
 		t.Fatal(err)
 	}
 	top := []string{}
-	for _, n := range doc.Root().Children {
-		top = append(top, n.Text)
+	for n := range doc.Root().Children() {
+		top = append(top, n.Text())
 	}
 	want := []string{"version 7.1.064, Release 5474", "sysname AC1", "interface Vlan-interface10", "wlan service-template corp"}
 	if !slices.Equal(top, want) {
 		t.Errorf("top = %q", top)
 	}
-	if n, ok := doc.Section("wlan service-template corp", "service-template enable"); !ok || n.Line.Number != 11 {
+	if n, ok := doc.Section("wlan service-template corp", "service-template enable"); !ok || n.Line().Number != 11 {
 		t.Error("Section lookup")
 	}
 	masked := strings.Join(doc.Masked(), "\n")

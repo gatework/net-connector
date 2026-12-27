@@ -22,10 +22,18 @@ type EnvironmentOption func(*environmentOptions)
 
 type environmentOptions struct {
 	logger          *slog.Logger
+	settingsPath    string
+	noSettings      bool
 	suppressWarning bool
 	policies        []connector.Policy
 	observe         connector.Observer
 	recorder        func(map[string]string) (terminal.Recorder, error)
+}
+
+// WithCredentialSettings resolves the optional .env beside the selected tool
+// document. Disabling discovery does not disable an explicit profile EnvFile.
+func WithCredentialSettings(path string, disabled bool) EnvironmentOption {
+	return func(o *environmentOptions) { o.settingsPath, o.noSettings = path, disabled }
 }
 
 // WithLogger supplies the application logger for filtered lifecycle events.
@@ -83,9 +91,10 @@ func WithRecorderProvider[T terminal.Recording](provider func(map[string]string)
 // FromEnvironment resolves credentials for online access.
 func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environment, opts ...EnvironmentOption) (*connector.Dialer, error) {
 	if pinned, ok := nboot.PinnedCredentials(ctx); ok {
-		return environmentDialer(profile, pinned, opts, true)
+		return environmentDialer(profile, pinned, options(opts), true)
 	}
-	effective, err := env.LoadCredentials(ctx, env.ConfigPath(), profile.EnvFile, false)
+	hooks := options(opts)
+	effective, err := env.LoadCredentials(ctx, hooks.settingsPath, profile.EnvFile, hooks.noSettings)
 	if err != nil {
 		code := failure.CodeInvalid
 		if errors.Is(err, os.ErrNotExist) {
@@ -93,16 +102,20 @@ func FromEnvironment(ctx context.Context, env nboot.Env, profile nboot.Environme
 		}
 		return nil, failure.Wrap(code, "load environment credentials", err)
 	}
-	return environmentDialer(profile, effective, opts, false)
+	return environmentDialer(profile, effective, hooks, false)
 }
 
-func environmentDialer(profile nboot.Environment, effective map[string]string, opts []EnvironmentOption, pinned bool) (*connector.Dialer, error) {
+func options(opts []EnvironmentOption) environmentOptions {
 	var hooks environmentOptions
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&hooks)
 		}
 	}
+	return hooks
+}
+
+func environmentDialer(profile nboot.Environment, effective map[string]string, hooks environmentOptions, pinned bool) (*connector.Dialer, error) {
 	// Pinned deployments retain the native receipt only. Their credentials
 	// must never reach an application recorder provider.
 	var recorder terminal.Recorder
@@ -166,7 +179,7 @@ func (c *environmentConnection) dialer(ctx context.Context) (*connector.Dialer, 
 		return nil, err
 	}
 	if pinned, ok := nboot.PinnedCredentials(ctx); ok {
-		return environmentDialer(c.profile, pinned, c.opts, true)
+		return environmentDialer(c.profile, pinned, options(c.opts), true)
 	}
 	// Serialize lazy setup without making a cancelled caller wait for I/O.
 	select {

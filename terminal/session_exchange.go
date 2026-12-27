@@ -174,7 +174,7 @@ func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.C
 	start := s.o.Now()
 	r, err := s.x.Exchange(ctx, cmd.Text, cases, opts...)
 	pending := Response{Command: maskIf(cmd), Verdict: Unanswered, Duration: s.o.Now().Sub(start),
-		WriteReceipt: WriteReceipt{Started: start.UTC(), Written: r.Written, Sent: r.Sent}}
+		Started: start.UTC(), Written: r.Written, Sent: r.Sent}
 	if _, admitted := errors.AsType[*expect.WriteError](err); !admitted && errors.Is(err, expect.ErrPendingInput) {
 		err = s.inputChanged(ctx, r.Sent || s.question != "" || cmd.RequireMode != ModeAny)
 		if r.Sent {

@@ -73,7 +73,7 @@ func TestReceiveDoesNotPublishFailedUploads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			u := upload{incoming: incoming{Reader: bytes.NewReader([]byte("abc")), peer: peer}, declared: tt.size}
+			u := upload{Reader: bytes.NewReader([]byte("abc")), peer: peer, declared: tt.size}
 			if tt.code == failure.CodeCancelled {
 				u.finish = r.Cancel
 			}
@@ -149,7 +149,7 @@ func TestCancelReleasesActiveReservation(t *testing.T) {
 	}
 	var next transfer.Reservation
 	u := upload{
-		incoming: incoming{Reader: bytes.NewReader([]byte("old")), peer: peer},
+		Reader: bytes.NewReader([]byte("old")), peer: peer,
 		declared: 3,
 		finish: func() {
 			first.Cancel()

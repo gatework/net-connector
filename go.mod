@@ -1,6 +1,6 @@
 module github.com/gatework/net-connector
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be // indirect
@@ -19,8 +19,8 @@ require (
 
 require (
 	github.com/charmbracelet/x/ansi v0.12.0
-	github.com/gatework/expect v0.10.2
-	github.com/gatework/netops v1.2.0
+	github.com/gatework/expect v0.11.0
+	github.com/gatework/netops v1.3.0
 	github.com/gliderlabs/ssh v0.3.8
 	github.com/google/go-cmp v0.7.0
 	github.com/google/renameio/v2 v2.0.2

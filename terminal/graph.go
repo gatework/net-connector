@@ -208,10 +208,10 @@ func (gr *graph) derive(g Grammar, enable edge) {
 		switch {
 		case gr.configuring(m):
 			if g.Config.Leave != "" {
-				gr.edges = append(gr.edges, edge{Edge: Edge{From: m, Send: g.Config.Leave}, loose: true})
+				gr.edges = append(gr.edges, edge{From: m, Send: g.Config.Leave, loose: true})
 			}
 		case g.Config.Enter != "" && (p == nil || m != p.From):
-			gr.edges = append(gr.edges, edge{Edge: Edge{From: m, To: ModeConfig, Send: g.Config.Enter}, loose: true})
+			gr.edges = append(gr.edges, edge{From: m, To: ModeConfig, Send: g.Config.Enter, loose: true})
 		}
 	}
 }

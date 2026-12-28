@@ -2,7 +2,7 @@
 # Source of truth: github.com/gatework/go-standards/golangci.yml
 # Distributed to each repository as .golangci.yml by scripts/sync; do not edit
 # the copies. Rule IDs refer to STANDARD.md.
-# standard-version: 1.3.0
+# standard-version: 1.4.0
 version: "2"
 
 run:

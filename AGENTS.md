@@ -1,6 +1,6 @@
 # net-connector 开发说明
 
-遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.3.0/STANDARD.md)；提交前运行 `make check`。
+遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.4.0/STANDARD.md)；提交前运行 `make check`。
 
 net-connector 是设备交互模块：传输、CLI 对话、多厂商驱动，并实现 netops 的 `ops.Dialer`/`ops.Session` 端口。设计见 [docs/design.md](docs/design.md)，重写决策见 [docs/adr/0001-rewrite.md](docs/adr/0001-rewrite.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。旧实现保留在 `../net-connector-legacy`，只作行为与证据参考，不复制代码。
 

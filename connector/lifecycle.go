@@ -75,7 +75,12 @@ func (s *Session) admit(ctx context.Context) (*flight, context.Context, error) {
 		s.candidate = nil
 		return nil, ctx, failure.New(failure.CodeClosed, "connector: session").Because("desynced")
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	var cancel context.CancelFunc
+	if s.deviceDeadline.IsZero() {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithDeadline(ctx, s.deviceDeadline)
+	}
 	s.gate.active = &flight{cancel: cancel, done: make(chan struct{})}
 	return s.gate.active, ctx, nil
 }

@@ -24,6 +24,7 @@ import (
 // Session is one logged-in device session. Concurrent operations fail
 // with CodeBusy. Close and state queries may run alongside an operation.
 type Session struct {
+	deviceDeadline    time.Time
 	dev               device.Device
 	drv               driver.Driver
 	t                 *terminal.Session

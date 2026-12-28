@@ -44,6 +44,12 @@ opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Sessi
 
 `vendors.Builtin()` 同时实现 netops `inventory.Classifier`，可直接注入 `inventory.Netdisco` 做平台识别。
 
+### 前台只读采集的连接与输出预算
+
+独立命令在解析实际并发数后调用一次 `bootstrap.LocalCollection(ctx, workers)`，将返回的上下文传给本轮所有设备和分组。先调用 `ServiceLimits.Local` 会保留较小的外层限制。MCP、托管任务、写操作和定时任务仍使用原有入口。
+
+设备任务由调用方的工作池调度。前台连接池至少保留 16 个会话槽，每个管理地址仍限 2 个会话。普通终端对话默认按 64 MiB 预留在途额度。50 路按 3,200 MiB 记账，按需使用，不预先分配缓冲区。本地整轮累计原始输出上限随并发数增长，最低 256 MiB，最高 1 GiB。单设备仍为 128 MiB，编码结果仍为 32 MiB。调用方传入的连接池和输出预算优先，不能通过嵌套采集重置。
+
 v0.30.0 使用 netops v2.1.0 和 expect v0.12.0。应用可用 `bootstrap.ServiceLimits` 管理并发和请求预算，用 `bootstrap.WithCredentialSettings` 绑定当前设置文件。应用可以独立使用 `profiles` 包解析已有回显。升级前请核对[端口和数据迁移](docs/migration.md)及[平台能力迁移](docs/migration.md#使用-netops-v1-的平台能力)。
 
 ## 会话约束

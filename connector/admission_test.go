@@ -12,6 +12,7 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/netops/v2/admission"
+	"github.com/gatework/netops/v2/cache"
 )
 
 func TestCollectionLiveCounters(t *testing.T) {
@@ -58,11 +59,16 @@ func TestDeviceDeadlineIncludesQueue(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		ctx, finish, err := admission.Begin(t.Context(), admission.Config{Dir: dir, Module: "fabric", ModuleParallel: 1, Parallel: 1, MaxParallel: 1, DeviceTimeout: time.Second})
+		ctx, finish, err := admission.Begin(t.Context(), admission.Config{Dir: dir, Module: "fabric", Publication: "fabric", ModuleParallel: 1, Parallel: 1, MaxParallel: 1, DeviceTimeout: time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer finish()
+		ctx, flush, err := admission.Refresh(ctx, time.Minute, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer flush()
 		p, err := admission.Acquire(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -80,6 +86,25 @@ func TestDeviceDeadlineIncludesQueue(t *testing.T) {
 		s, _ := admission.Current(ctx)
 		if s.Commands != 0 || s.Online != 0 || s.Waiting != 0 || s.Active != 1 {
 			t.Errorf("queued login was counted as live: %+v", s)
+		}
+		key := cache.DeviceKey(dev("h3c"), "")
+		if last, _ := admission.RetryFailure(ctx, key); !last.IsZero() {
+			t.Fatal("queue timeout created a device failure", last)
+		}
+		p.Release()
+		if _, err := d.Dial(ctx, dev("h3c")); err == nil {
+			t.Fatal("invalid transport unexpectedly succeeded")
+		}
+		last, _ := admission.RetryFailure(ctx, key)
+		if last.IsZero() {
+			t.Fatal("transport failure missing")
+		}
+		time.Sleep(time.Second)
+		if _, err := d.Dial(ctx, dev("h3c")); err == nil {
+			t.Fatal("retry during backoff succeeded")
+		}
+		if again, _ := admission.RetryFailure(ctx, key); !last.Equal(again) {
+			t.Fatal("rejection renewed device backoff")
 		}
 	})
 }

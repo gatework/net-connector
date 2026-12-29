@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
@@ -26,49 +27,53 @@ func TestSharedLimiter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			l, err := connector.NewLimiter(tc.total, tc.perDevice)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx := connector.WithLimiter(t.Context(), l)
-			ctx = connector.WithLimiter(ctx, new(connector.Limiter)) // cannot reset the outer limit
-			first, err := connector.NewDialer(options(t, connectortest.NewDialer(t, append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n")))))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, err := first.Dial(ctx, dev("h3c"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			other, err := connector.NewDialer(options(t, refusing{failure.CodeUnreachable}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			target := dev("h3c")
-			target.Mgmt = netip.MustParseAddr(tc.other)
-			for _, detect := range []bool{false, true} {
-				wait, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-				if detect {
-					_, err = other.Detect(wait, target)
-				} else {
-					_, err = other.Dial(wait, target)
+			// Advance the deadline only once the wait is blocked. A busy
+			// host can otherwise expire 25ms before Detect reaches the limiter.
+			synctest.Test(t, func(t *testing.T) {
+				l, err := connector.NewLimiter(tc.total, tc.perDevice)
+				if err != nil {
+					t.Fatal(err)
 				}
-				cancel()
-				if code(err) != failure.CodeBusy || !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("detect %t bypassed shared limit: %v", detect, err)
+				ctx := connector.WithLimiter(t.Context(), l)
+				ctx = connector.WithLimiter(ctx, new(connector.Limiter)) // cannot reset the outer limit
+				first, err := connector.NewDialer(options(t, connectortest.NewDialer(t, append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n")))))
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			if err := s.Close(); err != nil {
-				t.Fatal(err)
-			}
-			next, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			for range 3 {
-				if _, err := other.Dial(next, target); code(err) != failure.CodeUnreachable {
-					t.Fatalf("failed dial retained slot: %v", err)
+				s, err := first.Dial(ctx, dev("h3c"))
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
+				defer s.Close()
+				other, err := connector.NewDialer(options(t, refusing{failure.CodeUnreachable}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				target := dev("h3c")
+				target.Mgmt = netip.MustParseAddr(tc.other)
+				for _, detect := range []bool{false, true} {
+					wait, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+					if detect {
+						_, err = other.Detect(wait, target)
+					} else {
+						_, err = other.Dial(wait, target)
+					}
+					cancel()
+					if code(err) != failure.CodeBusy || !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("detect %t bypassed shared limit: %v", detect, err)
+					}
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				next, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				for range 3 {
+					if _, err := other.Dial(next, target); code(err) != failure.CodeUnreachable {
+						t.Fatalf("failed dial retained slot: %v", err)
+					}
+				}
+			})
 		})
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
 	quota "github.com/gatework/netops/v2/admission"
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/credential"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
@@ -122,6 +123,20 @@ func (d *Dialer) CheckCredentials(ctx context.Context, dev device.Device) error 
 // Dial opens and logs in a session to dev. The caller must Close it.
 func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session, err error) {
 	s := d.newSession(dev)
+	if _, managed := quota.Current(ctx); managed {
+		key := cache.DeviceKey(dev, dev.Labels["view"])
+		last, after := quota.RetryFailure(ctx, key)
+		policy := cache.Policy{Backoff: after}
+		if !policy.RetryAt(time.Now(), cache.Status{LastAttempt: last, Failure: failure.CodeUnreachable}).IsZero() {
+			return nil, failure.New(failure.CodeBusy, "collection").Because("refresh_backoff")
+		}
+		defer func() {
+			// Queue time and local setup failures say nothing about the device.
+			if s.dialAttempted {
+				quota.RecordConnection(ctx, key, err)
+			}
+		}()
+	}
 	ctx, cancel := quota.DeviceContext(ctx)
 	defer cancel()
 	if _, ok := quota.Current(ctx); ok {
@@ -177,7 +192,12 @@ func (d *Dialer) Open(ctx context.Context, dev device.Device, fn func(context.Co
 	if err != nil {
 		return err, nil
 	}
-	defer func() { closeErr = s.CloseContext(ctx) }()
+	defer func() {
+		closeErr = s.CloseContext(ctx)
+		if opErr != nil || closeErr != nil {
+			quota.RecordConnection(ctx, cache.DeviceKey(dev, dev.Labels["view"]), errors.Join(opErr, closeErr))
+		}
+	}()
 	return fn(ctx, s), nil
 }
 
@@ -214,6 +234,9 @@ func (d *Dialer) newSession(dev device.Device) *Session {
 }
 
 func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (err error) {
+	if err := quota.WaitTurn(ctx, s.dev.Mgmt.String()); err != nil {
+		return err
+	}
 	s.emit(ctx, Event{Kind: SlotWaiting})
 	shared, _ := ctx.Value(limiterKey{}).(*Limiter)
 	s.limits = connectionLimits{local: d.slots, shared: shared}
@@ -328,6 +351,7 @@ func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g 
 	if err != nil {
 		return err
 	}
+	s.dialAttempted = true
 	link, err := transport.Dial(s.trace(ctx), conn.dialer, conn.target, transportAuth(cr), transport.Window{Width: g.LineWidth(), Height: 24})
 	if err != nil {
 		return err

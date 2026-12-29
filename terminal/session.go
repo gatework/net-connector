@@ -32,8 +32,15 @@ type Credentials struct {
 	PasswordUsed bool
 }
 
+// DefaultMaxOutput bounds one dialogue when no smaller output limit is set.
+const DefaultMaxOutput = 64 << 20
+
 // Options configure a Session.
 type Options struct {
+	// CommandSent is invoked only after a business command has actually been
+	// written, before waiting for the reply. The returned callback, if any,
+	// runs when the exchange ends. Neither callback receives device content.
+	CommandSent func() func()
 	// Timeout is the default bound of one command; zero means 2 minutes.
 	Timeout time.Duration
 	// MaxOutput bounds input and retained UTF-8 response bytes per dialogue,
@@ -82,14 +89,17 @@ type Options struct {
 // run at a time. Concurrent operations fail with CodeBusy. Close and
 // read-only state queries may run alongside an operation.
 type Session struct {
-	x         *expect.Session
-	close     func() error
-	c         *compiled
-	o         Options
-	creds     Credentials
-	recording *recordingGate
-	redactor  secret.Redactor
-	secrets   []secret.Secret
+	// Only the operation owner can send. expect delivers OpSend synchronously.
+	awaitingSend bool
+	commandDone  func()
+	x            *expect.Session
+	close        func() error
+	c            *compiled
+	o            Options
+	creds        Credentials
+	recording    *recordingGate
+	redactor     secret.Redactor
+	secrets      []secret.Secret
 	// The operation owner accounts for each login credential across
 	// the transport, in-band login and password-protected mode edges.
 	offered [SecretPassword + 1]bool
@@ -135,7 +145,7 @@ func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*S
 		o.Timeout = 2 * time.Minute
 	}
 	if o.MaxOutput <= 0 {
-		o.MaxOutput = 64 << 20
+		o.MaxOutput = DefaultMaxOutput
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
@@ -391,6 +401,16 @@ func (s *Session) start(stream io.ReadWriteCloser) error {
 		// Prompts, pagers and questions are matched on the text a screen
 		// shows. The tap can still see redacted terminal control sequences.
 		expect.WithTerminalFilter(),
+	}
+	if s.o.CommandSent != nil {
+		opts = append(opts, expect.WithObserver(func(ev expect.Event) {
+			if ev.Op == expect.OpSend && s.awaitingSend {
+				s.awaitingSend = false
+				if ev.Err == expect.ClassNone {
+					s.commandDone = s.o.CommandSent()
+				}
+			}
+		}))
 	}
 	if s.o.Charset != nil {
 		opts = append(opts, expect.WithCharset(s.o.Charset))

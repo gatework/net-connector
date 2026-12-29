@@ -21,7 +21,7 @@ require (
 require (
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/gatework/expect v0.12.1
-	github.com/gatework/netops/v2 v2.9.0
+	github.com/gatework/netops/v2 v2.12.0
 	github.com/gliderlabs/ssh v0.3.8
 	github.com/google/go-cmp v0.7.0
 	github.com/google/renameio/v2 v2.0.2

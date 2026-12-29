@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
+	quota "github.com/gatework/netops/v2/admission"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 )
@@ -22,6 +23,8 @@ const probeTimeout = 30 * time.Second
 // output. Probes are read commands; a device rejecting one just moves on.
 // The credential is still sent at most once.
 func (d *Dialer) Detect(ctx context.Context, dev device.Device) (platform string, err error) {
+	ctx, cancel := quota.DeviceContext(ctx)
+	defer cancel()
 	s := d.newSession(dev)
 	ctx = s.start(ctx, OpDetect)
 	defer func() { s.finish(ctx, err) }()

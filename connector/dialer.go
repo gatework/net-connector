@@ -14,6 +14,8 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/net-connector/transport"
+	quota "github.com/gatework/netops/v2/admission"
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/credential"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
@@ -95,7 +97,7 @@ func NewDialer(o Options) (*Dialer, error) {
 		return nil, failure.New(failure.CodeInvalid, "connector: port")
 	}
 	if o.MaxOutput == 0 {
-		o.MaxOutput = 64 << 20
+		o.MaxOutput = terminal.DefaultMaxOutput
 	}
 	slots, err := NewLimiter(0, o.PerDevice)
 	if err != nil {
@@ -121,6 +123,25 @@ func (d *Dialer) CheckCredentials(ctx context.Context, dev device.Device) error 
 // Dial opens and logs in a session to dev. The caller must Close it.
 func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session, err error) {
 	s := d.newSession(dev)
+	if _, managed := quota.Current(ctx); managed {
+		key := cache.DeviceKey(dev, dev.Labels["view"])
+		last, after := quota.RetryFailure(ctx, key)
+		policy := cache.Policy{Backoff: after}
+		if !policy.RetryAt(time.Now(), cache.Status{LastAttempt: last, Failure: failure.CodeUnreachable}).IsZero() {
+			return nil, failure.New(failure.CodeBusy, "collection").Because("refresh_backoff")
+		}
+		defer func() {
+			// Queue time and local setup failures say nothing about the device.
+			if s.dialAttempted {
+				quota.RecordConnection(ctx, key, err)
+			}
+		}()
+	}
+	ctx, cancel := quota.DeviceContext(ctx)
+	defer cancel()
+	if _, ok := quota.Current(ctx); ok {
+		s.deviceDeadline, _ = ctx.Deadline()
+	}
 	ctx = s.start(ctx, OpLogin)
 	// Until the completion observer returns the caller has no session
 	// handle. An abnormal exit here must still relinquish the device slot.
@@ -165,11 +186,18 @@ func (d *Dialer) Dial(ctx context.Context, dev device.Device) (session *Session,
 // Open runs fn with a logged-in session to dev and closes it. It reports
 // the operation error and the stream close error separately.
 func (d *Dialer) Open(ctx context.Context, dev device.Device, fn func(context.Context, *Session) error) (opErr, closeErr error) {
+	ctx, cancel := quota.DeviceContext(ctx)
+	defer cancel()
 	s, err := d.Dial(ctx, dev)
 	if err != nil {
 		return err, nil
 	}
-	defer func() { closeErr = s.CloseContext(ctx) }()
+	defer func() {
+		closeErr = s.CloseContext(ctx)
+		if opErr != nil || closeErr != nil {
+			quota.RecordConnection(ctx, cache.DeviceKey(dev, dev.Labels["view"]), errors.Join(opErr, closeErr))
+		}
+	}()
 	return fn(ctx, s), nil
 }
 
@@ -206,10 +234,15 @@ func (d *Dialer) newSession(dev device.Device) *Session {
 }
 
 func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (err error) {
+	if err := quota.WaitTurn(ctx, s.dev.Mgmt.String()); err != nil {
+		return err
+	}
 	s.emit(ctx, Event{Kind: SlotWaiting})
 	shared, _ := ctx.Value(limiterKey{}).(*Limiter)
 	s.limits = connectionLimits{local: d.slots, shared: shared}
+	endWait := quota.Waiting(ctx)
 	s.release, err = s.limits.reserve(ctx, s.dev.Mgmt, true)
+	endWait()
 	if err != nil {
 		return err
 	}
@@ -223,6 +256,14 @@ func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (e
 			}
 		}
 	}()
+	permit, err := quota.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	if permit != nil {
+		release := s.release
+		s.release = func() { permit.Release(); release() }
+	}
 	s.emit(ctx, Event{Kind: SlotAcquired})
 	if err := s.check(ctx, Check{Phase: CheckOperation}); err != nil {
 		return err
@@ -231,9 +272,10 @@ func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (e
 	if err != nil {
 		return err
 	}
-	if err := d.login(ctx, s, conn, g); err != nil {
+	if err := d.login(ctx, s, conn, g, permit); err != nil {
 		return err
 	}
+	permit.Ready()
 	connected = true
 	return nil
 }
@@ -299,7 +341,7 @@ func (d *Dialer) transport(dev device.Device) (deviceTransport, error) {
 }
 
 // login transfers ownership only after terminal construction succeeds.
-func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g terminal.Grammar) error {
+func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g terminal.Grammar, permit *quota.Permit) error {
 	if d.o.LoginTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, d.o.LoginTimeout)
@@ -309,12 +351,16 @@ func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g 
 	if err != nil {
 		return err
 	}
+	s.dialAttempted = true
 	link, err := transport.Dial(s.trace(ctx), conn.dialer, conn.target, transportAuth(cr), transport.Window{Width: g.LineWidth(), Height: 24})
 	if err != nil {
 		return err
 	}
 	opts := terminal.Options{BudgetHost: s.dev.Mgmt, Timeout: d.o.Timeout, MaxOutput: d.o.MaxOutput, Logger: d.o.Logger, Recorder: d.o.Recorder,
 		Label: s.dev.Label(), Now: d.o.Now, Guard: s.guard, ValidateCommand: s.checkRaw, AllowWrite: s.allowWrite}
+	if permit != nil {
+		opts.CommandSent = permit.CommandSent
+	}
 	if s.life.observe != nil {
 		opts.Observe = s.terminalEvent
 	}

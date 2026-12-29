@@ -175,6 +175,10 @@ func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.C
 	// A second frame can arrive during a callback or a blocking write.
 	opts = append(opts, expect.WithEmptyInput())
 	start := s.o.Now()
+	if s.o.CommandSent != nil && s.question == "" {
+		s.awaitingSend = true
+		defer s.endTracking()
+	}
 	r, err := s.x.Exchange(ctx, cmd.Text, cases, opts...)
 	pending := Response{Command: maskIf(cmd), Verdict: Unanswered, Duration: s.o.Now().Sub(start),
 		Started: start.UTC(), Written: r.Written, Sent: r.Sent}
@@ -199,6 +203,15 @@ func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.C
 		err = pending.unanswered(s.failed(ctx, err))
 	}
 	return r, pending, err
+}
+
+func (s *Session) endTracking() {
+	s.awaitingSend = false
+	done := s.commandDone
+	s.commandDone = nil
+	if done != nil {
+		done()
+	}
 }
 
 func (r Response) unanswered(err error) error {

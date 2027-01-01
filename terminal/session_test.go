@@ -803,3 +803,66 @@ func TestRunOutputLimit(t *testing.T) {
 		t.Fatalf("after limit: %q, %v", r.Text(), err)
 	}
 }
+
+func TestNegativeDialogueLimits(t *testing.T) {
+	t.Parallel()
+	for _, d := range []terminal.Command{{Text: "show", Timeout: -1}, {Text: "show", Idle: -1}} {
+		if d.Validate() == nil {
+			t.Error("command accepted a negative duration")
+		}
+		sc := terminal.Script{Name: "probe", Steps: []terminal.ScriptStep{{Send: "show clock"}, {Send: d.Text, Timeout: d.Timeout, Idle: d.Idle}}}
+		if sc.Validate() == nil {
+			t.Error("script accepted a negative duration")
+		}
+	}
+}
+
+func TestSessionRejectsNegativeLimits(t *testing.T) {
+	t.Parallel()
+	for _, opts := range []terminal.Options{{Timeout: -1}, {MaxOutput: -1}} {
+		client, peer := net.Pipe()
+		s, err := terminal.New(client, grammar(), creds(), opts)
+		_ = peer.Close()
+		_ = client.Close()
+		if s != nil {
+			_ = s.Close()
+		}
+		if code(err) != failure.CodeInvalid {
+			t.Errorf("negative session limit: %v", err)
+		}
+	}
+}
+
+func TestScriptPageBudget(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("interface GigabitEthernet1/0/1\r\n", 4)
+	s, _ := session(t, steps(
+		connectortest.Reply("show run\n", "show run\r\n"+page+" --More-- "),
+		connectortest.Reply(" ", page+" --More-- "),
+		connectortest.Reply("\x03", "\r\nsw1#"),
+		connectortest.Reply("show run\n", "show run\r\n"+page+page+"sw1#"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sc := terminal.Script{Name: "collect", Steps: []terminal.ScriptStep{
+		{Send: "show run", MaxOutput: 200, Continue: true},
+		{Send: "show clock", MaxOutput: -1},
+	}}
+	if res, err := s.RunScript(t.Context(), sc); code(err) != failure.CodeInvalid || len(res.Steps) != 0 {
+		t.Fatalf("invalid later limit: %v, steps %d", err, len(res.Steps))
+	}
+	sc.Steps[1].MaxOutput = 0
+	res, err := s.RunScript(t.Context(), sc)
+	if !errors.Is(err, expect.ErrOutputLimit) || code(err) != failure.CodeLimit || len(res.Steps) != 1 || res.Failed != 1 {
+		t.Fatalf("paging limit: %v, steps %d", err, len(res.Steps))
+	}
+	if r := res.Steps[0].Response; !r.Sent || r.Raw != "" || r.Verdict != terminal.Unanswered {
+		t.Fatal("lost receipt or exposed incomplete output")
+	}
+	sc.Steps = sc.Steps[:1]
+	sc.Steps[0].MaxOutput = 0
+	if res, err = s.RunScript(t.Context(), sc); err != nil || len(res.Steps) != 1 || len(res.Steps[0].Response.Raw) <= 200 {
+		t.Fatalf("inherited limit after resync: %v", err)
+	}
+}

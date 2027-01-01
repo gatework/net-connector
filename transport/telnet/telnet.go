@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/transport"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Telnet protocol bytes.
@@ -51,7 +52,7 @@ var _ transport.Dialer = Dialer{}
 
 // New returns a Telnet dialer.
 func New(o Options) Dialer {
-	if o.Timeout <= 0 {
+	if o.Timeout == 0 {
 		o.Timeout = 30 * time.Second
 	}
 	return Dialer{o: o}
@@ -60,6 +61,9 @@ func New(o Options) Dialer {
 // Dial connects. Credentials are exchanged in band by the terminal
 // session, so a is not used here.
 func (d Dialer) Dial(ctx context.Context, t transport.Target, _ transport.Auth, w transport.Window) (conn transport.Connection, err error) {
+	if d.o.Timeout < 0 {
+		return transport.Connection{}, failure.New(failure.CodeInvalid, "telnet: negative timeout")
+	}
 	attempt := transport.StartAttempt(ctx, transport.ProtocolTelnet)
 	defer func() { attempt.Handoff(ctx, conn.Stream, err) }()
 	nd := net.Dialer{Timeout: d.o.Timeout}

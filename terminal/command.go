@@ -65,6 +65,9 @@ func (c Command) Validate() error {
 // compile returns a private copy for one execution. A caller may reuse or
 // edit the original patterns after the call.
 func (c Command) compile() (Command, error) {
+	if c.Timeout < 0 || c.Idle < 0 {
+		return Command{}, fmt.Errorf("terminal: negative command duration")
+	}
 	if c.MaxOutput < 0 {
 		return Command{}, fmt.Errorf("terminal: negative response limit")
 	}

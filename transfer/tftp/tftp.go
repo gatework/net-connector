@@ -76,8 +76,21 @@ func (c *packetConn) Close() error { return c.close() }
 
 var _ transfer.FixedReceiver = (*Server)(nil)
 
+func (o Options) validate() error {
+	if o.Timeout < 0 || o.MaxSize < 0 || o.TTL < 0 {
+		return failure.New(failure.CodeInvalid, "tftp: negative transfer limit")
+	}
+	if o.Advertise == "" || o.Dir == "" {
+		return failure.New(failure.CodeInvalid, "tftp: advertise address and spool directory are required")
+	}
+	return nil
+}
+
 // Listen opens the UDP listener and serves until Close.
 func Listen(ctx context.Context, o Options) (*Server, error) {
+	if err := o.validate(); err != nil {
+		return nil, err
+	}
 	if o.Listen == "" {
 		o.Listen = ":69"
 	}
@@ -98,16 +111,16 @@ func Serve(conn net.PacketConn, o Options) (*Server, error) {
 	if conn == nil {
 		return nil, failure.New(failure.CodeInvalid, "tftp: missing listener")
 	}
-	if o.Advertise == "" || o.Dir == "" {
-		return nil, failure.New(failure.CodeInvalid, "tftp: advertise address and spool directory are required")
+	if err := o.validate(); err != nil {
+		return nil, err
 	}
-	if o.MaxSize <= 0 {
+	if o.MaxSize == 0 {
 		o.MaxSize = 64 << 20
 	}
-	if o.TTL <= 0 {
+	if o.TTL == 0 {
 		o.TTL = 10 * time.Minute
 	}
-	if o.Timeout <= 0 {
+	if o.Timeout == 0 {
 		o.Timeout = 5 * time.Second
 	}
 	if o.Now == nil {

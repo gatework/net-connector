@@ -100,6 +100,9 @@ func TestBackupViaTFTP(t *testing.T) {
 		if _, err := s.Backup(ctx, connector.BackupOptions{Via: connector.Via(255)}); code(err) != failure.CodeInvalid {
 			t.Fatalf("unknown backup method: %v", err)
 		}
+		if _, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP, Timeout: -1}); code(err) != failure.CodeInvalid {
+			t.Fatalf("negative backup timeout: %v", err)
+		}
 		b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
 		if err == nil && (b.Text != cfg || b.Received == nil || b.Device.Values["bytes"] != "19") {
 			t.Errorf("backup = %+v", b)

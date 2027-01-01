@@ -12,6 +12,7 @@ import (
 
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/transport/telnet"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestNegotiationAndData(t *testing.T) {
@@ -202,5 +203,16 @@ func TestDialer_DialLeavesPasswordForLogin(t *testing.T) {
 	}
 	if conn.PasswordUsed || !slices.Equal(events, want) {
 		t.Fatalf("password used=%t, trace=%+v", conn.PasswordUsed, events)
+	}
+}
+
+func TestNegativeTimeout(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	d := telnet.New(telnet.Options{Timeout: -1})
+	_, err := d.Dial(ctx, transport.Target{}, transport.Auth{}, transport.Window{})
+	if failure.Primary(err) != failure.CodeInvalid {
+		t.Fatalf("negative timeout: %v", err)
 	}
 }

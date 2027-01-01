@@ -141,10 +141,13 @@ func New(stream io.ReadWriteCloser, g Grammar, creds Credentials, o Options) (*S
 	if err != nil {
 		return nil, failure.Wrap(failure.CodeInvalid, "terminal: grammar", err)
 	}
-	if o.Timeout <= 0 {
+	if o.Timeout < 0 || o.MaxOutput < 0 {
+		return nil, failure.New(failure.CodeInvalid, "terminal: negative session limit")
+	}
+	if o.Timeout == 0 {
 		o.Timeout = 2 * time.Minute
 	}
-	if o.MaxOutput <= 0 {
+	if o.MaxOutput == 0 {
 		o.MaxOutput = DefaultMaxOutput
 	}
 	if o.Logger == nil {

@@ -63,7 +63,7 @@ type BackupOptions struct {
 }
 
 func (o BackupOptions) transferTimeout() time.Duration {
-	if o.Timeout <= 0 {
+	if o.Timeout == 0 {
 		return time.Minute
 	}
 	return o.Timeout
@@ -124,6 +124,9 @@ func (s *Session) Backup(ctx context.Context, o BackupOptions) (result Backup, e
 	}
 	defer func() { done(err) }()
 
+	if o.Timeout < 0 {
+		return Backup{}, failure.New(failure.CodeInvalid, "connector: backup").Because("negative_timeout")
+	}
 	var b Backup
 	err = s.op(ctx, OpBackup, nil, false, func(ctx context.Context) error {
 		var err error

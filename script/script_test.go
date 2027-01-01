@@ -76,3 +76,23 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+func TestStepMaxOutput(t *testing.T) {
+	t.Parallel()
+	sc, err := script.Parse([]byte("name: read\nsteps: [{send: show, max_output: 4096}, {send: clock}]"))
+	if err != nil || len(sc.Steps) != 2 || sc.Steps[0].MaxOutput != 4096 || sc.Steps[1].MaxOutput != 0 {
+		t.Fatalf("step limits: %+v, %v", sc.Steps, err)
+	}
+	if _, err := script.Parse([]byte("name: read\nsteps: [{send: show, max_output: -1}]")); !errors.Is(err, script.ErrInvalid) {
+		t.Fatalf("negative step limit: %v", err)
+	}
+}
+
+func TestStepMaxOutputInteger(t *testing.T) {
+	t.Parallel()
+	for _, v := range []string{"0.5", "-0.5", "1.5", "9223372036854775808", "false"} {
+		if _, err := script.Parse([]byte("name: read\nsteps: [{send: show, max_output: " + v + "}]")); !errors.Is(err, script.ErrInvalid) {
+			t.Errorf("accepted invalid byte limit %s", v)
+		}
+	}
+}

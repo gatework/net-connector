@@ -8,6 +8,7 @@
 //	vars: {server: 192.0.2.1}
 //	steps:
 //	  - send: display ntp-service sessions
+//	    max_output: 65536
 //	    capture: ['(?m)^\s*\[\d+\]\s*(?P<old>\d+\.\d+\.\d+\.\d+)']
 //	  - send: undo ntp-service unicast-server {{.old}}
 //	    mode: config
@@ -42,20 +43,21 @@ type File struct {
 
 // Step is the YAML form of a step.
 type Step struct {
-	Name      string   `yaml:"name,omitempty"`
-	Send      string   `yaml:"send"`
-	Sensitive bool     `yaml:"sensitive,omitempty"`
-	Mode      string   `yaml:"mode,omitempty"`  // any, user, privileged, config, config_sub or a platform mode
-	Allow     string   `yaml:"allow,omitempty"` // routine (default) or disruptive
-	Answers   []Answer `yaml:"answers,omitempty"`
-	Expect    []string `yaml:"expect,omitempty"`
-	Reject    []string `yaml:"reject,omitempty"`
-	Fail      []string `yaml:"fail,omitempty"`  // lines that reject the step, besides the platform's errors
-	Until     []string `yaml:"until,omitempty"` // ends the step at a question instead of a prompt
-	Capture   []string `yaml:"capture,omitempty"`
-	Timeout   Duration `yaml:"timeout,omitempty"`
-	Idle      Duration `yaml:"idle,omitempty"`
-	Continue  bool     `yaml:"continue,omitempty"`
+	Name      string    `yaml:"name,omitempty"`
+	Send      string    `yaml:"send"`
+	Sensitive bool      `yaml:"sensitive,omitempty"`
+	Mode      string    `yaml:"mode,omitempty"`  // any, user, privileged, config, config_sub or a platform mode
+	Allow     string    `yaml:"allow,omitempty"` // routine (default) or disruptive
+	Answers   []Answer  `yaml:"answers,omitempty"`
+	Expect    []string  `yaml:"expect,omitempty"`
+	Reject    []string  `yaml:"reject,omitempty"`
+	Fail      []string  `yaml:"fail,omitempty"`  // lines that reject the step, besides the platform's errors
+	Until     []string  `yaml:"until,omitempty"` // ends the step at a question instead of a prompt
+	Capture   []string  `yaml:"capture,omitempty"`
+	Timeout   Duration  `yaml:"timeout,omitempty"`
+	Idle      Duration  `yaml:"idle,omitempty"`
+	MaxOutput ByteLimit `yaml:"max_output,omitempty"`
+	Continue  bool      `yaml:"continue,omitempty"`
 }
 
 // Answer is the YAML form of a rule.
@@ -69,6 +71,19 @@ type Answer struct {
 	Secret string `yaml:"secret,omitempty"`
 	Risk   string `yaml:"risk,omitempty"`
 	Limit  int    `yaml:"limit,omitempty"`
+}
+
+// ByteLimit is a response limit in whole bytes. Zero inherits the session policy.
+type ByteLimit int64
+
+// UnmarshalYAML rejects fractions before YAML can truncate them to zero.
+func (b *ByteLimit) UnmarshalYAML(n *yaml.Node) error {
+	var v int64
+	if n.ShortTag() != "!!int" || n.Decode(&v) != nil || v < 0 {
+		return fmt.Errorf("script: line %d: expected a non-negative integer byte limit", n.Line)
+	}
+	*b = ByteLimit(v)
+	return nil
 }
 
 // Duration is a time.Duration written as "30s".
@@ -168,7 +183,7 @@ func (st Step) step() (terminal.ScriptStep, error) {
 		Name: st.Name, Send: st.Send, Sensitive: st.Sensitive, Mode: mode, Allow: allow,
 		Expect: sigs("expected", st.Expect), Reject: sigs("rejected_by_script", st.Reject), Capture: sigs("captured", st.Capture),
 		Fail: sigs("failed_by_script", st.Fail), Until: sigs("until", st.Until),
-		Timeout: time.Duration(st.Timeout), Idle: time.Duration(st.Idle), Continue: st.Continue,
+		Timeout: time.Duration(st.Timeout), Idle: time.Duration(st.Idle), MaxOutput: int64(st.MaxOutput), Continue: st.Continue,
 	}
 	for _, a := range st.Answers {
 		risk, ok := risks[a.Risk]

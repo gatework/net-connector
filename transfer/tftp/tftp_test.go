@@ -281,3 +281,17 @@ func TestServer_CloseDuringStartup(t *testing.T) {
 		}
 	})
 }
+
+func TestRejectNegativeLimits(t *testing.T) {
+	t.Parallel()
+	for _, o := range []tftp.Options{{Timeout: -1}, {MaxSize: -1}, {TTL: -1}} {
+		o.Listen, o.Advertise, o.Dir = "127.0.0.1:0", "127.0.0.1", t.TempDir()
+		s, err := tftp.Listen(t.Context(), o)
+		if s != nil {
+			_ = s.Close()
+		}
+		if failure.Primary(err) != failure.CodeInvalid {
+			t.Errorf("negative transfer limit: %v", err)
+		}
+	}
+}

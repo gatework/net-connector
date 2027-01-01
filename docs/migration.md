@@ -1,5 +1,22 @@
 # net-connector 迁移指南
 
+## 迁移到 v0.34.0
+
+脚本可按步骤限制响应字节数。Go 中使用 `terminal.ScriptStep.MaxOutput`（`int64`），YAML 对应 `script.Step.MaxOutput`（`script.ByteLimit`）。请使用具名字段构造结构体。
+
+```yaml
+name: clock
+steps:
+  - send: display clock
+    timeout: 15s
+    idle: 5s
+    max_output: 4096
+```
+
+省略或填零沿用会话与请求限额。正整数只能收紧当前步骤的上限，分页不会重置累计额度。所有步骤在首条发送前校验。超限返回 `CodeLimit`，保留发送回执，停止脚本，即使设置了 `continue` 也不会执行下一步。累计输出超限时尝试中止并重新同步，待匹配输入越界时关闭会话。请勿自动重放已发送的命令。
+
+原来用负数选择默认值的调用方请改为零。会话超时与输出上限、命令和脚本的超时与空闲时限、备份超时、Telnet 连接超时、TFTP 文件上限、预约有效期与超时均拒绝负数。Telnet 保持构造函数签名，在拨号前返回错误。`PromptSettle` 的负值仍表示关闭稳定等待。
+
 ## 迁移到 netops v2
 
 v0.29.0 与 `github.com/gatework/netops/v2` v2.0.0 及 `github.com/gatework/expect` v0.12.0 一起构建。升级应用时，先暂停变更并清点未决回执。在独立工作区完成下列迁移，再用模拟设备验证。回退前应人工确认已经发送的命令，禁止重放。

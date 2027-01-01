@@ -2,11 +2,16 @@ package connector_test
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/gatework/expect"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/script"
 	"github.com/gatework/net-connector/terminal"
+	"github.com/gatework/netops/v2/budget"
 	"github.com/gatework/netops/v2/failure"
 )
 
@@ -16,7 +21,7 @@ func TestRunScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := append(append([]step{}, h3cLogin...),
+	script := append(slices.Clone(h3cLogin),
 		reply("display ntp-service sessions\n", "display ntp-service sessions\r\n  [1] 198.51.100.7    Reference:INIT  Stratum:16\r\n Total sessions: 1\r\n<core-1>"),
 		reply("system-view\n", "system-view\r\n[core-1]"),
 		reply("undo ntp-service unicast-server 198.51.100.7\n", "undo ntp-service unicast-server 198.51.100.7\r\n[core-1]"),
@@ -65,5 +70,33 @@ func TestRunScriptRefusedOnStandby(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestScriptRequestLimit(t *testing.T) {
+	t.Parallel()
+	sc, err := script.Parse([]byte(`name: clock
+steps:
+  - send: display clock
+    max_output: 4096
+  - send: display clock
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialogue := append(slices.Clone(h3cLogin), reply("display clock\n", "display clock\r\n"+strings.Repeat("x", 128)+"\r\n<core-1>"))
+	opErr, closeErr := dialer(t, dialogue).Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+		b, err := budget.New(budget.Limits{Device: 64})
+		if err != nil {
+			return err
+		}
+		res, err := s.RunScript(budget.WithContext(ctx, b), sc)
+		if code(err) != failure.CodeLimit || !errors.Is(err, expect.ErrBufferLimit) || s.Healthy() || len(res.Steps) != 1 || !res.Steps[0].Response.Sent || res.Steps[0].Response.Raw != "" {
+			t.Fatalf("request budget: %v, steps %d", err, len(res.Steps))
+		}
+		return nil
+	})
+	if opErr != nil || closeErr != nil {
+		t.Fatal(opErr, closeErr)
 	}
 }

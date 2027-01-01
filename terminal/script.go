@@ -53,6 +53,9 @@ type ScriptStep struct {
 	Capture []Signature
 	Timeout time.Duration
 	Idle    time.Duration
+	// MaxOutput tightens the response byte limit for this step only.
+	// Zero inherits the session and request limits.
+	MaxOutput int64
 	// Continue runs the next step after this one fails on the device's
 	// answer. A session failure or a failed Until step always stops the
 	// script, since the next step would be an answer, not a command.
@@ -198,10 +201,10 @@ type compiledStep struct {
 	static string
 }
 
-func (st compiledStep) command(text string) Command {
+func (st ScriptStep) command(text string) Command {
 	return Command{
 		Text: text, Sensitive: st.Sensitive, Rules: st.Rules, Allow: st.Allow,
-		Mode: st.Mode, Timeout: st.Timeout, Idle: st.Idle, Fail: st.Fail,
+		Mode: st.Mode, Timeout: st.Timeout, Idle: st.Idle, MaxOutput: st.MaxOutput, Fail: st.Fail,
 	}
 }
 
@@ -245,7 +248,7 @@ func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
 	if err != nil {
 		return compiledStep{}, err
 	}
-	cmd, err := (Command{Text: text, Allow: st.Allow, Rules: st.Rules, Fail: st.Fail}).compile()
+	cmd, err := st.command(text).compile()
 	if err != nil {
 		return compiledStep{}, err
 	}

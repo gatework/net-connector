@@ -29,6 +29,119 @@ func TestScriptPlanFormatting(t *testing.T) {
 	}
 }
 
+func TestScriptRejectsProcedureOnlyEvidence(t *testing.T) {
+	t.Parallel()
+	proof := []terminal.Signature{{Reason: "done", Pattern: "done", ConsistentLines: true}}
+	for name, st := range map[string]terminal.ScriptStep{
+		"expect": {Send: "copy", Expect: proof},
+		"until":  {Send: "copy", Until: proof},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sc := terminal.Script{Name: "copy", Steps: []terminal.ScriptStep{{Send: "first"}, st, {Send: "last"}}}
+			if sc.Validate() == nil {
+				t.Error("validation accepted procedure-only evidence")
+			}
+			if _, err := sc.Compile(); err == nil {
+				t.Error("compiled script with procedure-only evidence")
+			}
+			s, _ := session(t, steps(connectortest.Reply("next\n", "ok\r\nsw1#"))...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if res, err := s.RunScript(t.Context(), sc); code(err) != failure.CodeInvalid || len(res.Steps) != 0 {
+				t.Fatalf("steps = %d, error = %v", len(res.Steps), err)
+			}
+			if r, err := s.Run(t.Context(), terminal.Command{Text: "next"}); err != nil || r.Text() != "ok" {
+				t.Fatalf("next command: %q, %v", r.Text(), err)
+			}
+		})
+	}
+}
+
+func TestScriptConflictingCaptures(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t, steps(connectortest.Reply("lookup\n", "port=eth1/eth2\r\nsw1#"))...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sc := terminal.Script{Name: "lookup", Vars: map[string]string{"port": "old"}, Steps: []terminal.ScriptStep{
+		{Send: "lookup", Capture: []terminal.Signature{terminal.Sig("port", "port=(?P<port>eth[0-9]+)/(?P<port>eth[0-9]+)")}},
+		{Send: "show {{.port}}"},
+	}}
+	res, err := s.RunScript(t.Context(), sc)
+	if code(err) != failure.CodeUnconfirmed || failure.Reason(err) != string(terminal.ReasonNoCapture) ||
+		len(res.Steps) != 1 || res.Failed != 1 || len(res.Vars) != 0 {
+		t.Fatalf("steps = %d, failed = %d, vars = %d, error = %v", len(res.Steps), res.Failed, len(res.Vars), err)
+	}
+}
+
+func TestScriptChecksModeBeforeSendingAndPublishing(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, output string
+		require      terminal.Mode
+		want         failure.Code
+	}{
+		{"wrong entry", "", terminal.ModeConfig, failure.CodeProtocol},
+		{"unexpected exit", "port=eth1", terminal.ModePrivileged, failure.CodeProtocol},
+		{"rejected at wrong mode", "% Invalid input detected", terminal.ModePrivileged, failure.CodeRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dialogue := steps()
+			if tc.output != "" {
+				dialogue = append(dialogue, connectortest.Reply("change\n", tc.output+"\r\nsw1#"))
+			}
+			s, _ := session(t, append(dialogue, connectortest.Reply("next\n", "ok\r\nsw1#"))...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.RunScript(t.Context(), terminal.Script{Name: "change", Vars: map[string]string{"port": "old"}, Steps: []terminal.ScriptStep{
+				{Send: "change", RequireMode: tc.require, ExpectMode: terminal.ModeConfigSub, Continue: true,
+					Expect:  []terminal.Signature{terminal.Sig("accepted", "port=")},
+					Capture: []terminal.Signature{terminal.Sig("port", "port=(?P<port>eth[0-9]+)")}},
+				{Send: "must not run", Mode: terminal.ModeConfig},
+			}})
+			if code(err) != tc.want || res.Failed != 1 || len(res.Steps) != 1 || len(res.Vars) != 0 {
+				t.Fatalf("steps=%d failed=%d vars=%d err=%v", len(res.Steps), res.Failed, len(res.Vars), err)
+			}
+			step := res.Steps[0]
+			if step.Response.Sent != (tc.output != "") || step.Failure != tc.want ||
+				tc.want == failure.CodeProtocol && step.Reason != "unexpected_mode" ||
+				step.Response.OK() && step.Evidence != "accepted" {
+				t.Errorf("mode failure lost evidence: %+v", step)
+			}
+			if r, err := s.Run(t.Context(), terminal.Command{Text: "next"}); err != nil || r.Text() != "ok" {
+				t.Fatalf("next command: %q, %v", r.Text(), err)
+			}
+		})
+	}
+}
+
+func TestScriptPlanBindsPlaceholdersOnce(t *testing.T) {
+	t.Parallel()
+	sc := terminal.Script{Name: "query", Vars: map[string]string{"part": "{{.other}}", "other": "clock", "empty": ""},
+		Steps: []terminal.ScriptStep{{Send: "show {{.empty}}{{ .part }} {{.other}}{{.other}} {{literal}}"}}}
+	plan, err := sc.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const text = "show {{.other}} clockclock {{literal}}"
+	if checks := plan.Checks(); len(checks) != 1 || checks[0].Text != text {
+		t.Fatalf("preview = %v", checks)
+	}
+	sc.Vars["other"] = "different"
+	s, _ := session(t, steps(connectortest.Reply(text+"\n", "ok\r\nsw1#"))...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.RunScriptPlan(t.Context(), plan)
+	if err != nil || len(res.Steps) != 1 || res.Steps[0].Command != text {
+		t.Fatalf("steps=%d err=%v", len(res.Steps), err)
+	}
+}
+
 func TestValidateScriptPlan(t *testing.T) {
 	t.Parallel()
 	s, _ := session(t, steps(connectortest.Reply("show\n", "done\r\nsw1#"))...)

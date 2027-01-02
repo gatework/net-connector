@@ -89,6 +89,35 @@ func TestRawCandidateBoundaries(t *testing.T) {
 	}
 }
 
+func TestCandidateRejectsKnownControlsBeforeCapture(t *testing.T) {
+	t.Parallel()
+	err := open(t, "juniper", junos(), func(ctx context.Context, s *connector.Session) error {
+		for _, st := range []terminal.ScriptStep{
+			{Mode: terminal.ModeConfig},
+			{RequireMode: terminal.ModeConfigSub},
+			{ExpectMode: terminal.ModeConfig},
+			{Allow: terminal.RiskDisruptive},
+			{Rules: []terminal.Rule{{Name: "answer", Pattern: "Ready", Reply: terminal.Enter()}}},
+		} {
+			st.Send = "show {{.topic}}"
+			sc := terminal.Script{Name: "query", Steps: []terminal.ScriptStep{
+				{Send: "show version", Capture: []terminal.Signature{terminal.Sig("topic", "topic=(?P<topic>.+)")}},
+				st,
+			}}
+			if err := s.PreflightScript(ctx, sc); failure.Reason(err) != "candidate_control" {
+				t.Fatalf("preflight missed a known control: %v", err)
+			}
+			if res, err := s.RunScript(ctx, sc); failure.Reason(err) != "candidate_control" || len(res.Steps) != 0 {
+				t.Fatalf("steps=%d, err=%v", len(res.Steps), err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCandidateRejectsDynamicControl(t *testing.T) {
 	t.Parallel()
 	script := junos(reply("show version\n", "operation=commit"+junosOp))
@@ -97,6 +126,9 @@ func TestCandidateRejectsDynamicControl(t *testing.T) {
 			{Send: "show version", Until: []terminal.Signature{terminal.Sig("question", "Confirm")}},
 			{Send: "commit"},
 		}}
+		if err := s.PreflightScript(ctx, question); failure.Reason(err) != "candidate_control" {
+			t.Fatalf("protocol continuation preflight: %v", err)
+		}
 		if _, err := s.RunScript(ctx, question); failure.Reason(err) != "candidate_control" {
 			t.Fatalf("protocol continuation: %v", err)
 		}
@@ -129,9 +161,15 @@ func TestSharedCandidateRequiresExplicitCommit(t *testing.T) {
 		reply("request commit-lock remove admin admin\n", op),
 		reply("request config-lock remove\n", op), connectortest.Hangup("exit\n"),
 	}
-	var sends int
+	var lockOps, sends int
 	d := hooked(t, script, nil, func(_ context.Context, c connector.Check) error {
+		if c.Op == connector.OpSharedLock && c.Phase == connector.CheckOperation {
+			lockOps++
+		}
 		if c.Op == connector.OpSharedLock && (c.Phase == connector.CheckPlan || c.Phase == connector.CheckSend) {
+			if c.Step != 1 || c.Save {
+				t.Errorf("shared lock %s: step=%d save=%t", c.Phase, c.Step, c.Save)
+			}
 			if !c.Sensitive || strings.Contains(c.Text, token) || strings.Contains(c.Text, "admin") {
 				t.Errorf("leaked lock command to policy")
 			}
@@ -188,8 +226,8 @@ func TestSharedCandidateRequiresExplicitCommit(t *testing.T) {
 		}
 		return nil
 	})
-	if opErr != nil || closeErr != nil || sends != 4 {
-		t.Fatalf("commit: %v, close: %v, lock sends: %d", opErr, closeErr, sends)
+	if opErr != nil || closeErr != nil || lockOps != 8 || sends != 4 {
+		t.Fatalf("commit: %v, close: %v, lock operations: %d, sends: %d", opErr, closeErr, lockOps, sends)
 	}
 }
 

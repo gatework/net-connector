@@ -54,7 +54,10 @@ func TestScriptUntilDialogue(t *testing.T) {
 	if err := s.Login(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	res, err := s.RunScript(t.Context(), copyScript())
+	sc := copyScript()
+	sc.Steps[0].RequireMode = terminal.ModePrivileged
+	sc.Steps[2].ExpectMode = terminal.ModePrivileged
+	res, err := s.RunScript(t.Context(), sc)
 	if err != nil || len(res.Steps) != 3 || res.Steps[0].Evidence != "remote_host" || res.Steps[1].Evidence != "destination" || res.Steps[2].Evidence != "file_sent" {
 		t.Fatalf("result = %+v %v", res, err)
 	}
@@ -82,11 +85,14 @@ func TestScriptUntilCannotContinueAtPrompt(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, output string
+		pattern      string
 		reason       terminal.Reason
 	}{
 		{name: "missing question", output: "unavailable", reason: terminal.ReasonNoUntil},
 		{name: "question in output", output: "Destination?", reason: terminal.ReasonNoUntil},
 		{name: "rejected command", output: "% Invalid input detected", reason: terminal.ReasonInvalidInput},
+		{name: "matches prompt", output: "complete", pattern: `sw1#`, reason: terminal.ReasonNoUntil},
+		{name: "includes prompt", output: "complete", pattern: `(?s)complete.*#`, reason: terminal.ReasonNoUntil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -98,7 +104,11 @@ func TestScriptUntilCannotContinueAtPrompt(t *testing.T) {
 				t.Fatal(err)
 			}
 			sc := copyScript()
-			sc.Steps[0].Until = []terminal.Signature{terminal.Sig("destination", "(?im)Destination\\?|Confirm\\?")}
+			pattern := tc.pattern
+			if pattern == "" {
+				pattern = `(?im)Destination\?|Confirm\?`
+			}
+			sc.Steps[0].Until = []terminal.Signature{terminal.Sig("destination", pattern)}
 			sc.Steps[0].Continue = true
 			res, err := s.RunScript(t.Context(), sc)
 			if failure.Reason(err) != string(tc.reason) || len(res.Steps) != 1 || res.Failed != 1 {
@@ -108,6 +118,30 @@ func TestScriptUntilCannotContinueAtPrompt(t *testing.T) {
 				t.Fatalf("next command: %q, %v", r.Text(), err)
 			}
 		})
+	}
+}
+
+func TestScriptUntilPreservesQuestionPriority(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t, steps(
+		connectortest.Reply("copy running-config tftp:\n", "Proceed with reload? [confirm]"),
+		connectortest.Reply("\x03", "\r\nsw1#"),
+		connectortest.Reply("next\n", "ok\r\nsw1#"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sc := copyScript()
+	// The grammar's disruptive question starts before this suffix.
+	sc.Steps[0].Rules = []terminal.Rule{{
+		Name: "suffix", Pattern: "\\[confirm\\]", Reply: terminal.Enter(),
+	}}
+	res, err := s.RunScript(t.Context(), sc)
+	if code(err) != failure.CodeInteraction || failure.Reason(err) != string(terminal.ReasonDisruptive) || len(res.Steps) != 1 {
+		t.Fatalf("steps = %d, error = %v", len(res.Steps), err)
+	}
+	if r, err := s.Run(t.Context(), terminal.Command{Text: "next"}); err != nil || r.Text() != "ok" {
+		t.Fatalf("next command: %q, %v", r.Text(), err)
 	}
 }
 
@@ -353,5 +387,15 @@ func TestScriptUntilValidation(t *testing.T) {
 	}}
 	if err := mode.Validate(); err == nil {
 		t.Error("mode change inside a dialogue accepted")
+	}
+	answer := copyScript()
+	answer.Steps[1].RequireMode = terminal.ModePrivileged
+	if err := answer.Validate(); err == nil {
+		t.Error("an answer cannot require a starting prompt")
+	}
+	question := copyScript()
+	question.Steps[0].ExpectMode = terminal.ModePrivileged
+	if err := question.Validate(); err == nil {
+		t.Error("an until step cannot require a final prompt")
 	}
 }

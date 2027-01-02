@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
@@ -68,6 +69,38 @@ func TestProcedureConsistentLines(t *testing.T) {
 				}
 			} else if code(err) != failure.CodeUnconfirmed || rec.Evidence != "" || len(rec.Values) != 0 {
 				t.Errorf("ambiguous or protected evidence accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestProcedureRepeatedGroupNames(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, output, want string
+		lines              bool
+	}{
+		{"conflict", "bytes=12/34", "", false},
+		{"hidden conflict", "bytes=12/34\r\nbytes=56/34", "", true},
+		{"same", "bytes=12/12", "12", true},
+		{"alternative", "copied=12", "12", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := session(t, steps(connectortest.Reply("copy\n", tc.output+"\r\ncomplete\r\nsw1#"))...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			proof := terminal.Signature{Reason: "done", ConsistentLines: tc.lines,
+				Pattern: "bytes=(?P<bytes>[0-9]+)/(?P<bytes>[0-9]+)|copied=(?P<bytes>[0-9]+)"}
+			rec, err := s.Execute(t.Context(), terminal.Procedure{Name: "copy", Steps: []terminal.Command{{Text: "copy"}},
+				Success: []terminal.Signature{proof, terminal.Sig("fallback", "complete")}})
+			if tc.want == "" {
+				if code(err) != failure.CodeUnconfirmed || rec.Evidence != "" || len(rec.Values) != 0 {
+					t.Errorf("conflicting evidence accepted: %q, %v", rec.Evidence, err)
+				}
+			} else if err != nil || rec.Evidence != "done" || rec.Values["bytes"] != tc.want {
+				t.Errorf("evidence = %q, bytes = %q, error = %v", rec.Evidence, rec.Values["bytes"], err)
 			}
 		})
 	}
@@ -212,23 +245,27 @@ func TestProcedurePlanIndependentRuns(t *testing.T) {
 	for _, id := range []string{"11", "22", "33"} {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
-			file := "core" + id
-			s, _ := session(t, steps(
-				connectortest.Reply("locate\n", "file="+file+"\r\nsw1#"),
-				connectortest.Reply("copy "+file+"\n", "Copy now?"),
-				connectortest.Reply("yes\n", "\r\ndone bytes="+id+"\r\nsw1#"),
-			)...)
-			if err := s.ValidateProcedurePlan(plan); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.Login(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			rec, err := s.ExecutePlan(t.Context(), plan)
-			if err != nil || rec.Evidence != "sent" || rec.Values["file"] != file || rec.Values["bytes"] != id || rec.SentAt != rec.Responses[1].Started {
-				t.Fatalf("receipt = %+v, %v", rec, err)
-			}
-			clear(rec.Values)
+			// Share the immutable plan across parallel runs. Only each
+			// simulated session and its deadlines belong to its own clock.
+			synctest.Test(t, func(t *testing.T) {
+				file := "core" + id
+				s, _ := session(t, steps(
+					connectortest.Reply("locate\n", "file="+file+"\r\nsw1#"),
+					connectortest.Reply("copy "+file+"\n", "Copy now?"),
+					connectortest.Reply("yes\n", "\r\ndone bytes="+id+"\r\nsw1#"),
+				)...)
+				if err := s.ValidateProcedurePlan(plan); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Login(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				rec, err := s.ExecutePlan(t.Context(), plan)
+				if err != nil || rec.Evidence != "sent" || rec.Values["file"] != file || rec.Values["bytes"] != id || rec.SentAt != rec.Responses[1].Started {
+					t.Fatalf("receipt = %+v, %v", rec, err)
+				}
+				clear(rec.Values)
+			})
 		})
 	}
 }
@@ -272,6 +309,10 @@ func TestProcedurePlanValidationAndPrivacy(t *testing.T) {
 
 func TestProcedurePlanEmptyEvidenceMapIsDetached(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testProcedurePlanEmptyEvidenceMapIsDetached)
+}
+
+func testProcedurePlanEmptyEvidenceMapIsDetached(t *testing.T) {
 	p := terminal.Procedure{Name: "read", Steps: []terminal.Command{{Text: "show"}}, Evidence: map[int]terminal.StepEvidence{},
 		Success: []terminal.Signature{terminal.Sig("done", "s3cret file=(?P<name>.+)")}}
 	plan, err := p.Compile()

@@ -9,7 +9,9 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
@@ -144,6 +146,12 @@ func TestDialer_InvalidStreamReleasesSlot(t *testing.T) {
 
 func TestDialer_MappedIPv4SharesDeviceLimit(t *testing.T) {
 	t.Parallel()
+	// Detect builds a merged grammar before waiting for a slot. Only
+	// advance the deadline when both probes are actually blocked.
+	synctest.Test(t, testMappedIPv4SharesDeviceLimit)
+}
+
+func testMappedIPv4SharesDeviceLimit(t *testing.T) {
 	script := append(slices.Clone(h3cLogin), connectortest.Hangup("quit\n"))
 	o := options(t, connectortest.NewDialer(t, script))
 	o.PerDevice = 1
@@ -163,9 +171,9 @@ func TestDialer_MappedIPv4SharesDeviceLimit(t *testing.T) {
 		}
 	})
 	target.Mgmt = netip.AddrFrom16(target.Mgmt.As16())
+	var probes sync.WaitGroup
 	for _, op := range []string{"dial", "detect"} {
-		t.Run(op, func(t *testing.T) {
-			t.Parallel()
+		probes.Go(func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			defer cancel()
 			var err error
@@ -174,11 +182,12 @@ func TestDialer_MappedIPv4SharesDeviceLimit(t *testing.T) {
 			} else {
 				_, err = d.Detect(ctx, target)
 			}
-			if code(err) != failure.CodeBusy || !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("mapped address: %v", err)
+			if code(err) != failure.CodeBusy || failure.Reason(err) != "per_device_limit" || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s mapped address: %v", op, err)
 			}
 		})
 	}
+	probes.Wait()
 }
 
 func TestInvalidRouteDoesNotLookupCredentials(t *testing.T) {

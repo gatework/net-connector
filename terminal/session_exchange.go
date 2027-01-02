@@ -102,27 +102,17 @@ func (s *Session) protectReplies(rules []Rule) error {
 }
 
 func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case) (commandResult, error) {
-	x := &exchange{s: s, cmd: cmd, counts: map[string]int{}}
-	cases := s.promptCases()
-	handlers := x.cases(slices.Concat(cmd.Rules, s.c.g.Rules))
 	bound, err := s.reserveOutput(ctx, cmd.MaxOutput)
 	if err != nil {
 		return commandResult{}, err
 	}
 	defer bound.release()
-	opts := bound.options()
-	if len(until) > 0 {
-		// A requested dialogue stop takes precedence over automatic replies,
-		// even if the grammar's question pattern starts earlier.
-		cases = slices.Concat(until, cases)
-		opts = append(opts, expect.WithRules(handlers...))
-	} else {
-		cases = append(cases, handlers...)
-	}
+	x := &exchange{s: s, allow: cmd.Allow, counts: map[string]int{}}
+	opts := append(bound.options(), expect.WithRules(x.cases(cmd.Rules)...))
 	if cmd.Idle > 0 {
 		opts = append(opts, expect.WithIdleTimeout(cmd.Idle))
 	}
-	r, pending, err := s.sendAndWait(ctx, cmd, cases, opts...)
+	r, pending, err := s.sendAndWait(ctx, cmd, until, opts...)
 	// Replies already sent are evidence even when the final verdict is
 	// lost. Keep only their rule names, never the answer text.
 	pending.Answered = x.answered
@@ -130,11 +120,13 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 		return commandResult{Response: pending}, err
 	}
 	s.question = ""
-	if r.CaseIndex < len(until) {
+	if len(until) > 0 && r.Scope == expect.ScopeCase {
 		s.question = Reason(r.Name)
 		s.emit(ctx, Event{Kind: Question})
 	} else {
-		r.CaseIndex -= len(until)
+		if r.Scope == expect.ScopeBefore {
+			r.CaseIndex = r.RuleIndex
+		}
 		if err := s.arrive(ctx, r); err != nil {
 			return commandResult{Response: pending}, pending.unanswered(s.fail("terminal: command", err))
 		}
@@ -177,7 +169,7 @@ func (s *Session) trackSend(ev expect.Event) {
 
 // The terminal owns the receive lease for the operation. Keep the initial
 // write separate from writes made by response handlers during the wait.
-func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.Case, opts ...expect.MatchOption) (expect.Result, Response, error) {
+func (s *Session) sendAndWait(ctx context.Context, cmd Command, until []expect.Case, opts ...expect.MatchOption) (expect.Result, Response, error) {
 	if cmd.Sensitive {
 		if s.recording != nil {
 			s.recording.stop()
@@ -204,7 +196,7 @@ func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.C
 		s.awaitingSend = true
 		defer s.endTracking()
 	}
-	r, err := s.x.Exchange(ctx, cmd.Text, cases, opts...)
+	r, err := s.exchangeLine(ctx, cmd.Text, until, opts)
 	pending := Response{Command: maskIf(cmd), Verdict: Unanswered, Duration: s.o.Now().Sub(start),
 		Started: start.UTC(), Written: r.Written, Sent: r.Sent}
 	if _, admitted := errors.AsType[*expect.WriteError](err); !admitted && errors.Is(err, expect.ErrPendingInput) {
@@ -228,6 +220,21 @@ func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.C
 		err = pending.unanswered(s.failed(ctx, err))
 	}
 	return r, pending, err
+}
+
+// A prompt ends the dialogue even when a broader question starts earlier.
+// With Until, use three separate groups so automatic replies still compete
+// by earliest match. Remove the temporary rules before any recovery poll.
+func (s *Session) exchangeLine(ctx context.Context, text string, until []expect.Case, opts []expect.MatchOption) (expect.Result, error) {
+	prompts := s.promptCases()
+	if len(until) == 0 {
+		return s.x.Exchange(ctx, text, prompts, opts...)
+	}
+	if err := s.x.SetRules(prompts, nil); err != nil {
+		return expect.Result{}, err
+	}
+	defer func() { _ = s.x.SetRules(nil, nil) }() // Empty rule sets always validate.
+	return s.x.Exchange(ctx, text, until, opts...)
 }
 
 func (s *Session) endTracking() {
@@ -434,7 +441,7 @@ func (s *Session) failed(ctx context.Context, err error) error {
 // exchange tracks the questions answered during one command.
 type exchange struct {
 	s        *Session
-	cmd      Command
+	allow    Risk
 	answered []string
 	counts   map[string]int
 	sent     []secret.Secret
@@ -471,7 +478,7 @@ func (x *exchange) answer(r Reply) (text string, ok bool) {
 func (x *exchange) rule(rl Rule) expect.Handler {
 	return func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
 		x.s.emit(ctx, Event{Kind: Question, Risk: rl.Risk})
-		if rl.Risk > x.cmd.Allow {
+		if rl.Risk > x.allow {
 			return stop(failure.CodeInteraction, ReasonDisruptive)
 		}
 		if !within(rl, x.counts) {
@@ -494,14 +501,17 @@ func (x *exchange) rule(rl Rule) expect.Handler {
 // cases are, after the prompts: pagers, known questions, unknown
 // questions (abort) and end of stream.
 func (x *exchange) cases(rules []Rule) []expect.Case {
-	var cases []expect.Case
-	for _, rl := range x.s.c.g.Pager {
+	c := x.s.c
+	cases := make([]expect.Case, 0, len(c.g.Pager)+len(rules)+len(c.g.Rules)+len(c.questions)+1)
+	for _, rl := range c.g.Pager {
 		cases = append(cases, expect.Case{Pattern: rl.matcher, Omit: true, Limit: expect.Unlimited, Handler: x.pager(rl)})
 	}
-	for _, rl := range rules {
-		cases = append(cases, expect.Case{Pattern: rl.matcher, Limit: expect.Unlimited, Handler: x.rule(rl)})
+	for _, group := range [][]Rule{rules, c.g.Rules} {
+		for _, rl := range group {
+			cases = append(cases, expect.Case{Pattern: rl.matcher, Limit: expect.Unlimited, Handler: x.rule(rl)})
+		}
 	}
-	for _, re := range x.s.c.questions {
+	for _, re := range c.questions {
 		cases = append(cases, expect.Case{Pattern: re, Handler: func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
 			x.s.emit(ctx, Event{Kind: Question, Failure: failure.CodeInteraction})
 			return stop(failure.CodeInteraction, ReasonUnanswered)

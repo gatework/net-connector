@@ -67,8 +67,8 @@ type ApplyReport struct {
 	Checkpoint string       `json:"checkpoint,omitempty"`
 	// Commit retains the procedure receipt even when the device did not confirm it.
 	Commit *terminal.Receipt `json:"commit,omitempty"`
-	// Deadline, when set, is when a commit made with Commit.Confirm rolls
-	// back unless Session.ConfirmCommit confirms it.
+	// Deadline reports a verified rollback window, including an unexpected
+	// window returned in place of an ordinary commit.
 	Deadline   time.Time `json:"deadline,omitzero"`
 	Saved      bool      `json:"saved"`
 	RolledBack bool      `json:"rolled_back"`
@@ -317,7 +317,7 @@ func candidateReport(rec terminal.Receipt, err error) ApplyReport {
 	}
 	stage := stageOf(rec, err)
 	rep.CommitStage = &stage
-	rep.Saved = stage.Status == StageConfirmed || stage.Status == StagePending
+	rep.Saved = rec.Evidence != ""
 	rep.Deadline = rec.Deadline
 	return rep
 }

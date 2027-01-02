@@ -1,5 +1,23 @@
 # net-connector 迁移指南
 
+## 迁移到 v0.36.0
+
+### 交互脚本
+
+- 在 `connector.Session` 上可先调用 `PreflightScript(ctx, sc)`。它按当前身份、角色和候选配置限制检查脚本，验证全部模式并预审已知业务命令。它不会切换模式、发送命令或触发 `CheckSend`。生命周期事件属于 `OpPreflight`，脚本策略仍收到 `OpScript`。实际执行仍调用 `RunScript(ctx, sc)`，重新预审并逐条检查展开后的命令。
+- `terminal.ScriptStep` 与 `script.Step` 新增 `RequireMode` 和 `ExpectMode`，请使用具名字段构造。YAML 对应 `require_mode` 和 `expect_mode`。省略或设为 `any` 沿用旧行为。`mode` 允许导航，`require_mode` 只核对当前提示符。两者均指定具体模式时必须一致。`expect_mode` 检查返回的提示符。`config_sub` 匹配任一配置视图。涉及配置视图的命令需要可写会话。
+- 设备意外退出配置视图时，显式模式检查会阻止后续命令，即使设置了 `continue`。模式不符返回 `CodeProtocol` 和 `unexpected_mode`。已有的设备拒绝保留原原因。失败步骤保留发送回执和已匹配证据，不发布捕获值。
+- `until` 步骤不能设置具体的 `expect_mode`，紧随的应答不能设置具体的 `mode` 或 `require_mode`。请在最后一次应答上检查返回模式。真实提示符同时匹配提问规则时，按提示符处理。缺少预期提问会停止脚本，避免把应答当成下一条命令。
+- `ConsistentLines` 只适用于规程成功签名。请移除脚本 `Expect` 和 `Until` 上的该字段。同一匹配内多个非空同名捕获值必须相同。互斥分支仍可共用捕获名。
+- 候选配置平台在首条命令前检查所有步骤的模式、应答规则和风险声明。即便后续命令依赖运行时捕获，已知的配置操作也会提前返回 `candidate_control`。编辑候选配置请使用对应的候选配置接口。
+- 只需判断是否含占位符时可用 `terminal.HasPlaceholders(text)`。需要变量列表时继续用 `terminal.Placeholders(text)`，名字按首次出现的顺序去重。
+
+### 策略和回执
+
+- `Preflight` 与 `PreflightSharedLocks` 对每次独立调用检查一次 `CheckOperation`，每条 `CheckPlan` 的 `Step` 都为 1。独立 `Write` 和 `Checkpoint` 的 `Save` 为假，只有独立保存和外层预审保留保存意图。`PreflightApply` 仍按整批编号并向子操作传递保存意图。按步号判断的策略应区分这两种调用。
+- 扩展驱动在普通提交时返回有效的 `commit_pending` 会得到 `CodeUnconfirmed` 和 `commit_mismatch`。`ApplyReport.Saved` 为假，`CommitStage.Status` 为 `StagePending`。检查原始响应和 `PendingProof()`，另行核对版本和设备状态。不得自动重放或确认。
+- `ssh.Dialer.Fetch` 已读完文件但远端关闭文件失败时返回已读字节数和 `CodeIncomplete`。请丢弃这次输出。TFTP 在下一次预约时清理过期且未认领的预约。停止等待后仍打算重试时可再次调用 `Wait`，确定放弃时请主动取消或释放。
+
 ## 迁移到 v0.35.0
 
 - 原调用 `Session.Execute(ctx, p)` 保持可用。重复执行同一声明时可用 `p.Compile()` 取得只读计划，用 `Session.ValidateProcedurePlan(plan)` 检查目标会话的模式支持，再用 `Session.ExecutePlan(ctx, plan)` 执行。计划的零值无效。更改原声明后需要重新编译。

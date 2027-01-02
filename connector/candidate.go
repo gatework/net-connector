@@ -82,9 +82,7 @@ func (s *Session) Candidate(ctx context.Context) (result *Candidate, err error) 
 // results so far. Once a failed load has reached the device, only Discard
 // remains available. A load rejected before its first send is safe to correct.
 func (c *Candidate) Load(ctx context.Context, lines ...change.Command) (result []LineResult, err error) {
-	if c.s.instrumented() {
-		lines = slices.Clone(lines)
-	}
+	lines = slices.Clone(lines)
 	ctx, done, err := c.s.acquire(ctx, OpCandidateLoad, true)
 	if err != nil {
 		return nil, err

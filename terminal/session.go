@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -106,6 +107,7 @@ type Session struct {
 	offered [SecretPassword + 1]bool
 	busy    atomic.Bool
 	prompts []modePrompt
+	pinned  []expect.Case
 	// The operation owner is the only writer. Readers outside the
 	// operation (including close hooks) take stateMu for a snapshot.
 	stateMu sync.RWMutex
@@ -127,9 +129,8 @@ type Session struct {
 }
 
 type modePrompt struct {
-	mode    Mode
-	matcher expect.Pattern
-	re      *regexp.Regexp
+	mode Mode
+	re   *regexp.Regexp
 }
 
 // New takes ownership of stream on success. It validates the grammar and
@@ -445,14 +446,16 @@ func (s *Session) start(stream io.ReadWriteCloser) error {
 // pin compiles the prompts for host ("" means any hostname).
 func (s *Session) pin(host string) error {
 	ps := make([]modePrompt, len(s.c.g.Prompts))
+	cases := make([]expect.Case, len(ps))
 	for i, p := range s.c.g.Prompts {
 		re, err := p.compile(host)
 		if err != nil {
 			return failure.Wrap(failure.CodeInvalid, "terminal: prompt", err)
 		}
-		ps[i] = modePrompt{mode: p.Mode, matcher: re, re: regexp.MustCompile(p.expression(host))}
+		ps[i] = modePrompt{mode: p.Mode, re: regexp.MustCompile(p.expression(host))}
+		cases[i] = expect.Case{Pattern: re, Omit: true, Settle: s.o.PromptSettle}
 	}
-	s.prompts, s.host = ps, host
+	s.prompts, s.pinned, s.host = ps, cases, host
 	return nil
 }
 
@@ -472,13 +475,10 @@ func (s *Session) acquire() (func(), error) {
 	return func() { s.busy.Store(false) }, nil
 }
 
-// promptCases match prompts without including them in collected output.
+// The cases are read-only until the next pin. Appending login or mode
+// handlers must always allocate a separate slice.
 func (s *Session) promptCases() []expect.Case {
-	cases := make([]expect.Case, len(s.prompts))
-	for i, p := range s.prompts {
-		cases[i] = expect.Case{Pattern: p.matcher, Omit: true, Settle: s.o.PromptSettle}
-	}
-	return cases
+	return slices.Clip(s.pinned)
 }
 
 // arrive records the prompt a prompt case matched and learns the host.

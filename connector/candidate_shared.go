@@ -48,7 +48,7 @@ func (s *Session) PreflightSharedLocks(ctx context.Context, actions []driver.Sha
 		if err != nil {
 			return err
 		}
-		return s.plan(reviewContext(ctx, OpSharedLock, true), commandList{steps: commands})
+		return s.reviewSeparate(ctx, OpSharedLock, commandList{steps: commands})
 	})
 }
 
@@ -78,6 +78,9 @@ func (s *Session) LockShared(ctx context.Context, action driver.SharedLock) (err
 
 func (s *Session) sharedProcedure(ctx context.Context, lines []change.Command) (terminal.Procedure, error) {
 	if err := s.allowed(ctx, true); err != nil {
+		return terminal.Procedure{}, err
+	}
+	if err := s.checkCommitOptions(driver.CommitOptions{}); err != nil {
 		return terminal.Procedure{}, err
 	}
 	cm, ok := driver.As[driver.Committer](s.drv)

@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"iter"
 	"slices"
@@ -24,14 +25,36 @@ func (s *Session) Preflight(ctx context.Context, commands []change.Command, chec
 	}
 	defer func() { done(err) }()
 	return s.op(ctx, OpPreflight, nil, true, func(ctx context.Context) error {
-		// Reuse the checks of individual Write calls, including policies
-		// that intentionally apply only to OpWrite.
-		if err := s.plan(reviewContext(ctx, OpWrite, true), lines); err != nil {
+		if err := s.reviewSeparate(ctx, OpWrite, lines); err != nil {
 			return err
 		}
 		_, err := s.planExtras(ctx, checkpoint, save)
 		return err
 	})
+}
+
+// Validate the entire input first. Each independent call then gets its
+// own operation check and a single command at step one.
+func (s *Session) reviewSeparate(ctx context.Context, kind OpKind, commands commandList) error {
+	ctx = reviewContext(ctx, kind, true)
+	if err := s.validateCommands(ctx, commands); err != nil {
+		return err
+	}
+	if len(s.life.policies) == 0 {
+		return s.allowed(ctx, true)
+	}
+	filtered := callbackFor(ctx)
+	for _, cmd := range commands.all() {
+		if err := s.checkWith(ctx, filtered, Check{Phase: CheckOperation}); err != nil {
+			return err
+		}
+		check := preview(cmd)
+		check.Step = 1
+		if err := s.reviewStep(ctx, filtered, check); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PreflightApply checks the same operations as Apply without contacting the
@@ -55,6 +78,11 @@ func reviewContext(ctx context.Context, kind OpKind, write bool) context.Context
 	parent := current(ctx)
 	// Keep the owner in the chain so interrupted reviews reach its completion.
 	op := &operation{callback: parent.callback, id: parent.id, parent: parent, kind: kind, write: write, via: parent.via, save: parent.save}
+	// Independent calls do not inherit a later Save. Apply and its
+	// children share the batch's save intent throughout execution.
+	if parent.kind == OpPreflight && kind != OpApply {
+		op.save = kind == OpSave
+	}
 	return context.WithValue(ctx, operationKey{}, op)
 }
 
@@ -108,5 +136,5 @@ func preview(cmd terminal.Command) terminal.CommandCheck {
 	if cmd.Sensitive {
 		text = secret.Mask
 	}
-	return terminal.CommandCheck{Text: text, Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Allow}
+	return terminal.CommandCheck{Text: text, Sensitive: cmd.Sensitive, Mode: cmp.Or(cmd.Mode, cmd.RequireMode), Risk: cmd.Allow}
 }

@@ -79,8 +79,18 @@ func (s *Session) guardWrite(op string) error {
 
 // changesCommand reports whether a command needs permission to write.
 func (s *Session) changesCommand(cmd terminal.Command) bool {
-	return s.t.ModeConfiguring(cmd.Mode) || len(cmd.Rules) > 0 ||
-		cmd.Allow != terminal.RiskRoutine || !ReadOnly(s.drv, cmd.Text)
+	return s.controlsDialogue(cmd) || !ReadOnly(s.drv, cmd.Text)
+}
+
+// Navigation, mode assertions and explicit replies are known even when
+// the command text depends on a later device response.
+func (s *Session) controlsDialogue(cmd terminal.Command) bool {
+	for _, mode := range [...]terminal.Mode{cmd.Mode, cmd.RequireMode, cmd.ExpectMode} {
+		if mode == terminal.ModeConfigSub || mode != terminal.ModeAny && s.t.ModeConfiguring(mode) {
+			return true
+		}
+	}
+	return len(cmd.Rules) > 0 || cmd.Allow != terminal.RiskRoutine
 }
 
 // requireRead rejects unknown commands even on writable devices.

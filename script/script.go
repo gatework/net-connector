@@ -12,8 +12,10 @@
 //	    capture: ['(?m)^\s*\[\d+\]\s*(?P<old>\d+\.\d+\.\d+\.\d+)']
 //	  - send: undo ntp-service unicast-server {{.old}}
 //	    mode: config
+//	    expect_mode: config
 //	  - send: ntp-service unicast-server {{.server}}
-//	    mode: config
+//	    require_mode: config
+//	    expect_mode: config
 //	  - send: save force
 //	    mode: user
 //	    expect: ['successfully']
@@ -43,21 +45,23 @@ type File struct {
 
 // Step is the YAML form of a step.
 type Step struct {
-	Name      string    `yaml:"name,omitempty"`
-	Send      string    `yaml:"send"`
-	Sensitive bool      `yaml:"sensitive,omitempty"`
-	Mode      string    `yaml:"mode,omitempty"`  // any, user, privileged, config, config_sub or a platform mode
-	Allow     string    `yaml:"allow,omitempty"` // routine (default) or disruptive
-	Answers   []Answer  `yaml:"answers,omitempty"`
-	Expect    []string  `yaml:"expect,omitempty"`
-	Reject    []string  `yaml:"reject,omitempty"`
-	Fail      []string  `yaml:"fail,omitempty"`  // lines that reject the step, besides the platform's errors
-	Until     []string  `yaml:"until,omitempty"` // ends the step at a question instead of a prompt
-	Capture   []string  `yaml:"capture,omitempty"`
-	Timeout   Duration  `yaml:"timeout,omitempty"`
-	Idle      Duration  `yaml:"idle,omitempty"`
-	MaxOutput ByteLimit `yaml:"max_output,omitempty"`
-	Continue  bool      `yaml:"continue,omitempty"`
+	Name        string    `yaml:"name,omitempty"`
+	Send        string    `yaml:"send"`
+	Sensitive   bool      `yaml:"sensitive,omitempty"`
+	Mode        string    `yaml:"mode,omitempty"` // any, user, privileged, config, config_sub or a platform mode
+	RequireMode string    `yaml:"require_mode,omitempty"`
+	ExpectMode  string    `yaml:"expect_mode,omitempty"`
+	Allow       string    `yaml:"allow,omitempty"` // routine (default) or disruptive
+	Answers     []Answer  `yaml:"answers,omitempty"`
+	Expect      []string  `yaml:"expect,omitempty"`
+	Reject      []string  `yaml:"reject,omitempty"`
+	Fail        []string  `yaml:"fail,omitempty"`  // lines that reject the step, besides the platform's errors
+	Until       []string  `yaml:"until,omitempty"` // ends the step at a question instead of a prompt
+	Capture     []string  `yaml:"capture,omitempty"`
+	Timeout     Duration  `yaml:"timeout,omitempty"`
+	Idle        Duration  `yaml:"idle,omitempty"`
+	MaxOutput   ByteLimit `yaml:"max_output,omitempty"`
+	Continue    bool      `yaml:"continue,omitempty"`
 }
 
 // Answer is the YAML form of a rule.
@@ -200,16 +204,25 @@ func (f File) Script() (terminal.Script, error) {
 }
 
 func (st Step) step() (terminal.ScriptStep, error) {
-	mode, ok := mode(st.Mode)
+	enter, ok := mode(st.Mode)
 	if !ok {
 		return terminal.ScriptStep{}, fmt.Errorf("mode %q", st.Mode)
+	}
+	require, ok := mode(st.RequireMode)
+	if !ok {
+		return terminal.ScriptStep{}, fmt.Errorf("require_mode %q", st.RequireMode)
+	}
+	expect, ok := mode(st.ExpectMode)
+	if !ok {
+		return terminal.ScriptStep{}, fmt.Errorf("expect_mode %q", st.ExpectMode)
 	}
 	allow, ok := risks[st.Allow]
 	if !ok {
 		return terminal.ScriptStep{}, fmt.Errorf("allow %q", st.Allow)
 	}
 	ts := terminal.ScriptStep{
-		Name: st.Name, Send: st.Send, Sensitive: st.Sensitive, Mode: mode, Allow: allow,
+		Name: st.Name, Send: st.Send, Sensitive: st.Sensitive, Allow: allow,
+		Mode: enter, RequireMode: require, ExpectMode: expect,
 		Expect: sigs("expected", st.Expect), Reject: sigs("rejected_by_script", st.Reject), Capture: sigs("captured", st.Capture),
 		Fail: sigs("failed_by_script", st.Fail), Until: sigs("until", st.Until),
 		Timeout: time.Duration(st.Timeout), Idle: time.Duration(st.Idle), MaxOutput: int64(st.MaxOutput), Continue: st.Continue,

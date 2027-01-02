@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"slices"
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
@@ -39,15 +38,6 @@ func candidateControl() error {
 func (s *Session) checkRaw(ctx context.Context, cmd terminal.Command) error {
 	if kind := current(ctx).kind; kind == OpWrite || kind == OpCommand || kind == OpScript {
 		return s.validateRaw(cmd)
-	}
-	return nil
-}
-
-// A continuation after Until is a protocol answer and has no business
-// command policy. Do not allow it to carry candidate controls.
-func (s *Session) checkCandidateScript(sc terminal.Script) error {
-	if s.candidatePlatform && slices.ContainsFunc(sc.Steps, func(st terminal.ScriptStep) bool { return len(st.Until) > 0 }) {
-		return candidateControl()
 	}
 	return nil
 }

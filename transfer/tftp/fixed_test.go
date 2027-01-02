@@ -99,6 +99,90 @@ func TestReceiveDoesNotPublishFailedUploads(t *testing.T) {
 	}
 }
 
+func TestReserveReclaimsAbandonedNames(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	s := &Server{
+		o:       Options{Now: func() time.Time { return now }, TTL: time.Minute},
+		pending: make(map[string]map[netip.Addr]*ticket),
+	}
+	peer := netip.MustParseAddr("192.0.2.1")
+	reserve := func() transfer.Reservation {
+		t.Helper()
+		r, err := s.Reserve("switch", peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	abandoned := []transfer.Reservation{reserve(), reserve(), reserve()}
+	active := reserve()
+	claimed, err := s.claim(active.File(), peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committing, err := s.claim(reserve().File(), peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := committing.beginCommit(); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second)
+	retry := reserve()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := retry.Wait(ctx); failure.Primary(err) != failure.CodeCancelled {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	fresh := reserve()
+	if len(s.pending) != 4 || s.pending[active.File()][peer] != claimed ||
+		s.pending[committing.File()][peer] != committing || s.pending[fresh.File()][peer] == nil {
+		t.Fatalf("pending names after expiry = %d, want two uploads and two reservations", len(s.pending))
+	}
+	for _, r := range abandoned {
+		if _, err := r.Wait(ctx); failure.Primary(err) != failure.CodeTimeout {
+			t.Errorf("abandoned ticket: %v", err)
+		}
+	}
+	if _, err := s.claim(retry.File(), peer); err != nil {
+		t.Fatalf("cancelled waiter lost its unexpired reservation: %v", err)
+	}
+}
+
+func TestReserveOrdersExpiryAcrossClockRollback(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	s := &Server{
+		o:       Options{Now: func() time.Time { return now }, TTL: time.Minute},
+		pending: make(map[string]map[netip.Addr]*ticket),
+	}
+	peer := netip.MustParseAddr("192.0.2.1")
+	first, err := s.ReserveFile("first", peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(-time.Hour)
+	old, err := s.ReserveFile("config", peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	next, err := s.ReserveFile("config", peer)
+	if err != nil {
+		t.Fatalf("expired ticket still occupies its name: %v", err)
+	}
+	defer next.Cancel()
+	if _, err := old.Wait(t.Context()); failure.Primary(err) != failure.CodeTimeout {
+		t.Fatalf("expired ticket: %v", err)
+	}
+	if _, err := s.claim(first.File(), peer); err != nil {
+		t.Fatalf("unexpired ticket was evicted: %v", err)
+	}
+	first.Cancel()
+}
+
 func TestWaitExpiresDuringCommit(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

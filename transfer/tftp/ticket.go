@@ -1,6 +1,7 @@
 package tftp
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"net/netip"
@@ -19,8 +20,8 @@ type ticket struct {
 	spool      string
 	peer       netip.Addr
 	expires    time.Time
-	claimed    bool // guarded by s.mu
-	committing bool // guarded by s.mu
+	waiting    *list.Element // guarded by s.mu, nil once claimed or removed
+	committing bool          // guarded by s.mu
 
 	once sync.Once
 	done chan struct{}

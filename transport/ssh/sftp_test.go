@@ -157,6 +157,63 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+func TestDialer_FetchNilWriter(t *testing.T) {
+	t.Parallel()
+	d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, w := range []io.Writer{nil, (*bytes.Buffer)(nil)} {
+		if n, err := d.Fetch(ctx, target("127.0.0.1:1"), auth, "startup.cfg", w, 3); n != 0 || failure.Primary(err) != failure.CodeInvalid {
+			t.Fatalf("writer %T reached dial: %d bytes, %v", w, n, err)
+		}
+	}
+}
+
+type failingCloseFiles struct{}
+
+func (failingCloseFiles) Fileread(*sftp.Request) (io.ReaderAt, error) {
+	return failingCloseFile{strings.NewReader("abc")}, nil
+}
+
+type failingCloseFile struct{ *strings.Reader }
+
+func (failingCloseFile) Close() error { return errors.New("private-remote-close-error") }
+
+func TestDialer_FetchRemoteCloseFailure(t *testing.T) {
+	t.Parallel()
+	srv := start(t, signer(t), func(s *gssh.Server) {
+		s.SubsystemHandlers = map[string]gssh.SubsystemHandler{"sftp": func(sess gssh.Session) {
+			sc := sftp.NewRequestServer(sess, sftp.Handlers{FileGet: failingCloseFiles{}})
+			_ = sc.Serve()
+			_ = sc.Close()
+		}}
+	})
+	d, err := ssh.New(ssh.Options{KnownHosts: filepath.Join(t.TempDir(), "kh"), HostKeys: ssh.AcceptNew})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		limit  int64
+		want   string
+		code   failure.Code
+		reason string
+	}{
+		{2, "ab", failure.CodeLimit, "file_too_large"},
+		{3, "abc", failure.CodeIncomplete, "transfer_failed"},
+		{4, "abc", failure.CodeIncomplete, "transfer_failed"},
+	} {
+		var buf bytes.Buffer
+		n, err := d.Fetch(t.Context(), target(srv.addr), auth, "startup.cfg", &buf, tc.limit)
+		if n != int64(len(tc.want)) || buf.String() != tc.want || failure.Primary(err) != tc.code ||
+			failure.Reason(err) != tc.reason || strings.Contains(err.Error(), "private-remote-close-error") {
+			t.Errorf("limit %d: got %d bytes, body %q, err %v", tc.limit, n, buf.String(), err)
+		}
+	}
+}
+
 func TestDialer_FetchLimit(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

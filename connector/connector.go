@@ -104,9 +104,7 @@ func (s *Session) Done() <-chan struct{} { return s.t.Done() }
 
 // Run sends one command and returns the answer.
 func (s *Session) Run(ctx context.Context, cmd terminal.Command) (result terminal.Response, err error) {
-	if s.instrumented() {
-		cmd = cmd.Clone()
-	}
+	cmd = cmd.Clone()
 	ctx, done, err := s.acquire(ctx, OpCommand, false)
 	if err != nil {
 		return terminal.Response{}, err
@@ -225,9 +223,7 @@ func (s *Session) ConfigCapture(ctx context.Context) (text string, raw capture.C
 // o.Confirm the commit rolls back unless ConfirmCommit confirms it in
 // time; see PendingCommit.
 func (s *Session) Commit(ctx context.Context, body []string, o driver.CommitOptions) (result terminal.Receipt, err error) {
-	if s.instrumented() {
-		body = slices.Clone(body)
-	}
+	body = slices.Clone(body)
 	ctx, done, err := s.acquire(ctx, OpCommit, false)
 	if err != nil {
 		return terminal.Receipt{}, err

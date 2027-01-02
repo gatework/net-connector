@@ -7,8 +7,10 @@ steps:
     capture: ['(?m)^\s*\[\d+\]\s*(?P<old>\d+\.\d+\.\d+\.\d+)']
   - send: undo ntp-service unicast-server {{.old}}
     mode: config
+    expect_mode: config
   - send: ntp-service unicast-server {{ .server }}
-    mode: config
+    require_mode: config
+    expect_mode: config
   - send: save force
     mode: user
     expect: ['(?m)successfully\.?$']

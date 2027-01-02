@@ -122,10 +122,10 @@ func (s *Session) checkCommitOptions(o driver.CommitOptions) error {
 
 func (s *Session) executeCommit(ctx context.Context, p terminal.ProcedurePlan, o driver.CommitOptions) (terminal.Receipt, error) {
 	rec, err := s.t.ExecutePlan(ctx, p)
-	if o.Confirm == 0 {
-		return rec, err
-	}
 	if rec.Evidence != "commit_pending" {
+		if o.Confirm == 0 {
+			return rec, err
+		}
 		// An ordinary acknowledgement does not establish rollback protection.
 		rec.Evidence = ""
 		if err == nil {
@@ -135,12 +135,19 @@ func (s *Session) executeCommit(ctx context.Context, p terminal.ProcedurePlan, o
 	}
 	minutes, parseErr := strconv.Atoi(rec.Values["minutes"])
 	id := rec.Values["commit_id"]
-	if parseErr != nil || minutes <= 0 || minutes > o.Confirm || minutes > int((1<<63-1)/time.Minute) || !terminal.SafeWord(id) || len(id) > 128 || rec.SentAt.IsZero() {
+	if parseErr != nil || minutes <= 0 || minutes > int((1<<63-1)/time.Minute) || o.Confirm > 0 && minutes > o.Confirm ||
+		!terminal.SafeWord(id) || len(id) > 128 || rec.SentAt.IsZero() || !s.identified() {
 		rec.Evidence = ""
 		return rec, errors.Join(err, failure.New(failure.CodeUnconfirmed, "connector: commit").Because("invalid_commit_proof"))
 	}
 	rec.Deadline = rec.SentAt.Add(time.Duration(minutes) * time.Minute)
 	proof := CommitProof{DeviceID: s.dev.ID, Mgmt: s.dev.Mgmt.Unmap(), Platform: s.drv.Platform(), Host: s.dev.Name, CommitID: id, Deadline: rec.Deadline}
 	s.pending.Store(&proof)
+	if o.Confirm == 0 {
+		// The device proved a pending revision, not the requested durable
+		// commit. Keep the deadline and block another commit until review.
+		rec.Evidence = ""
+		err = errors.Join(err, failure.New(failure.CodeUnconfirmed, "connector: commit").Because("commit_mismatch"))
+	}
 	return rec, err
 }

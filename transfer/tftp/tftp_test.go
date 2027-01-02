@@ -282,6 +282,16 @@ func TestServer_CloseDuringStartup(t *testing.T) {
 	})
 }
 
+func TestServeRejectsNilListener(t *testing.T) {
+	t.Parallel()
+	for _, conn := range []net.PacketConn{nil, (*net.UDPConn)(nil)} {
+		s, err := tftp.Serve(conn, tftp.Options{Advertise: "127.0.0.1", Dir: t.TempDir()})
+		if s != nil || failure.Primary(err) != failure.CodeInvalid {
+			t.Fatalf("listener %T: server returned=%t err=%v", conn, s != nil, err)
+		}
+	}
+}
+
 func TestRejectNegativeLimits(t *testing.T) {
 	t.Parallel()
 	for _, o := range []tftp.Options{{Timeout: -1}, {MaxSize: -1}, {TTL: -1}} {

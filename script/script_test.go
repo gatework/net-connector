@@ -18,6 +18,10 @@ func TestLoad(t *testing.T) {
 	if sc.Name != "rotate-ntp" || len(sc.Steps) != 4 || sc.Steps[1].Mode != terminal.ModeConfig || sc.Steps[3].Timeout != 5*time.Minute || len(sc.Steps[0].Capture) != 1 {
 		t.Fatalf("script = %+v", sc)
 	}
+	if sc.Steps[1].ExpectMode != terminal.ModeConfig || sc.Steps[2].RequireMode != terminal.ModeConfig ||
+		sc.Steps[2].ExpectMode != terminal.ModeConfig || sc.Steps[2].Mode != terminal.ModeAny {
+		t.Fatal("configuration mode constraints lost during decoding")
+	}
 }
 
 func TestInvalid(t *testing.T) {
@@ -29,6 +33,11 @@ func TestInvalid(t *testing.T) {
 		"capture after use":      "name: x\nsteps: [{send: 'ping {{.host}}'}, {send: a, capture: ['(?P<host>\\S+)']}]",
 		"bad regexp":             "name: x\nsteps: [{send: a, expect: ['(']}]",
 		"bad mode":               "name: x\nsteps: [{send: a, mode: Root!}]",
+		"bad required mode":      "name: x\nsteps: [{send: a, require_mode: Root!}]",
+		"bad expected mode":      "name: x\nsteps: [{send: a, expect_mode: Root!}]",
+		"conflicting modes":      "name: x\nsteps: [{send: a, mode: user, require_mode: config}]",
+		"expect mode at until":   "name: x\nsteps: [{send: a, until: [Ready], expect_mode: user}, {send: b}]",
+		"require mode at answer": "name: x\nsteps: [{send: a, until: [Ready]}, {send: b, require_mode: user}]",
 		"bad duration":           "name: x\nsteps: [{send: a, timeout: soon}]",
 		"disruptive not allowed": "name: x\nsteps: [{send: reboot, answers: [{name: c, match: '\\[Y/N\\]', reply: Y, risk: disruptive}]}]",
 		"reply and secret":       "name: x\nsteps: [{send: a, answers: [{name: c, match: 'x', reply: Y, secret: password}]}]",
@@ -66,6 +75,7 @@ func TestFileScriptOwnsVars(t *testing.T) {
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("name: x\nsteps: [{send: a}]"))
 	f.Add([]byte("name: x\nsteps: [{send: a, until: ['\\?'], fail: ['^%']}, {send: b}]"))
+	f.Add([]byte("name: x\nsteps: [{send: a, require_mode: user, until: [Ready]}, {send: b, expect_mode: config}]"))
 	f.Add([]byte("name: x\nvars: {a: b}\nsteps: [{send: '{{.a}}', capture: ['(?P<c>x)']}, {send: '{{.c}}'}]"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		sc, err := script.Parse(data)

@@ -78,13 +78,25 @@ opErr, closeErr := d.Open(ctx, dev, func(ctx context.Context, s *connector.Sessi
 ```go
 rep, err := s.Apply(ctx, connector.ConfigSet{Lines: change.Commands("interface Gi1/0/1", "description uplink"), OnError: connector.StopOnError, Save: true})
 
-sc, err := script.Load("rotate-ntp.yaml") // 严格 YAML，破坏性应答需 allow: disruptive
-res, err := s.RunScript(ctx, sc)
-
 srv, err := tftp.Listen(ctx, tftp.Options{Advertise: "192.0.2.9", Dir: spool}) // 组合根注入 connector.Options.Receiver
 b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
 b, err = s.Backup(ctx, connector.BackupOptions{Via: connector.ViaSFTP, Path: "flash:/startup.cfg"}) // 设备需开启 SFTP 或 SCP 服务
 ```
+
+脚本可在当前会话上单独预审。预审不会切换视图或发送命令。执行时仍会重新检查权限和实际命令。
+
+```go
+sc, err := script.Load("rotate-ntp.yaml")
+if err != nil {
+    return err
+}
+if err := s.PreflightScript(ctx, sc); err != nil {
+    return err
+}
+res, err := s.RunScript(ctx, sc)
+```
+
+在[脚本示例](script/testdata/rotate-ntp.yaml)中，第一条变更用 `mode: config` 进入配置视图。下一条用 `require_mode: config` 要求设备仍在原视图。两步都用 `expect_mode: config` 核对返回的提示符。模式不符立即停止，已发步骤的回执仍可从 `res.Steps` 查看。
 
 ## 策略、观察与模式切换
 

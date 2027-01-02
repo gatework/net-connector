@@ -116,7 +116,7 @@ func (p Procedure) compile() (Procedure, error) {
 			return fail(err)
 		}
 	}
-	signatures, err := (StepEvidence{p.Success, p.Failure}).compile()
+	signatures, err := (StepEvidence{p.Success, p.Failure}).compile(true)
 	if err != nil {
 		return fail(err)
 	}
@@ -128,7 +128,7 @@ func (p Procedure) compile() (Procedure, error) {
 			if i < 0 || i >= len(p.Steps) {
 				return Procedure{}, fmt.Errorf("terminal: procedure %q evidence for missing step %d", p.Name, i)
 			}
-			if compiled[i], err = step.compile(); err != nil {
+			if compiled[i], err = step.compile(true); err != nil {
 				return fail(err)
 			}
 			hasSuccess = hasSuccess || len(step.Success) > 0
@@ -141,9 +141,9 @@ func (p Procedure) compile() (Procedure, error) {
 	return p, nil
 }
 
-func (e StepEvidence) compile() (StepEvidence, error) {
+func (e StepEvidence) compile(procedureSuccess bool) (StepEvidence, error) {
 	var err error
-	if e.Success, err = compileSignatures(e.Success, true); err != nil {
+	if e.Success, err = compileSignatures(e.Success, procedureSuccess); err != nil {
 		return StepEvidence{}, err
 	}
 	for _, sig := range e.Success {

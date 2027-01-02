@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -20,7 +21,7 @@ type CommandCheck struct {
 }
 
 func (c Command) preview(step int) CommandCheck {
-	return CommandCheck{Step: step, Text: maskIf(c), Sensitive: c.Sensitive, Mode: c.Mode, Risk: c.Allow}
+	return CommandCheck{Step: step, Text: maskIf(c), Sensitive: c.Sensitive, Mode: cmp.Or(c.Mode, c.RequireMode), Risk: c.Allow}
 }
 
 // EventKind identifies a point in a terminal dialogue.

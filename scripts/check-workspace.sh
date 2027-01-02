@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run against sibling checkouts without changing any repository's module pins.
 set -eu
-root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
+root=$(CDPATH='' cd -P -- "$(dirname -- "$0")/../.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/gatework-cli.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -18,9 +18,10 @@ modules="expect netops net-connector baseline fabric firemon swtele wireless bam
     go work init "$@"
 )
 export GOWORK="$work/go.work"
+# go -C can retain a logical PWD when the target is the current module.
+# Both invocation paths must agree with the physical paths in go.work.
+cd -P .
 if [ "$#" -gt 0 ]; then
-    # Keep Go's working directory consistent with the physical paths in go.work.
-    cd -P .
     "$@"
     exit
 fi

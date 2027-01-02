@@ -131,6 +131,27 @@ func TestRunDoesNotResendCredentialUnderAnotherRule(t *testing.T) {
 	}
 }
 
+func TestRunPrefersPromptToMatchingReply(t *testing.T) {
+	t.Parallel()
+	s, _ := session(t, steps(
+		connectortest.Reply("show\n", "show\r\nstatus complete\r\nsw1#"),
+		connectortest.Reply("next\n", "ok\r\nsw1#"),
+	)...)
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	cmd := terminal.Command{Text: "show", Rules: []terminal.Rule{{
+		Name: "confirm", Pattern: `(?s)status.*#`, Reply: terminal.Answer("Y"),
+	}}}
+	r, err := s.Run(t.Context(), cmd)
+	if err != nil || r.Text() != "status complete" || len(r.Answered) != 0 {
+		t.Fatalf("response %q, answers %v, error %v", r.Text(), r.Answered, err)
+	}
+	if r, err := s.Run(t.Context(), terminal.Command{Text: "next"}); err != nil || r.Text() != "ok" {
+		t.Fatalf("next command: %q, %v", r.Text(), err)
+	}
+}
+
 func TestRunMasksReplyCredentialEcho(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

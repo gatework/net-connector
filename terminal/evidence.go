@@ -45,10 +45,19 @@ func (e evidenceText) groups(sig Signature, indexes []int, base int) (map[string
 		if e.overlaps(start, end) {
 			return nil, false
 		}
+		value := e.text[start:end]
+		// Alternatives can share a group name. Two participating groups
+		// must agree before this match can prove a single value.
+		if previous, ok := values[name]; ok {
+			if previous != value {
+				return nil, false
+			}
+			continue
+		}
 		if values == nil {
 			values = make(map[string]string)
 		}
-		values[name] = strings.Clone(e.text[start:end])
+		values[name] = strings.Clone(value)
 	}
 	return values, true
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
@@ -11,6 +12,7 @@ import (
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/vendors/juniper"
+	"github.com/gatework/netops/v2/change"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 )
@@ -63,6 +65,137 @@ func revisionOptions(t *testing.T, scripts ...[]step) connector.Options {
 	}
 	o.Registry = reg
 	return o
+}
+
+// This extension always requests a rollback window, even when the caller
+// ordered an ordinary commit. Preserve the pending revision for review.
+func TestOrdinaryCommitRejectsUnexpectedWindow(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []connector.OpKind{connector.OpApply, connector.OpCommit, connector.OpCandidateCommit} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			load := reply(junosLine+"\n", junosConfig)
+			history := reply("run show system commit\n", junosCurrent+junosConfig)
+			staged := kind == connector.OpCandidateCommit
+			if staged {
+				load, history = history, load
+			}
+			o := revisionOptions(t, junos(configureExclusive, history, load, commitCheck, commitConfirmed5, exitConfig, connectortest.Hangup("exit\n")))
+			var finishes int
+			o.Observe = func(_ context.Context, e connector.Event) {
+				if e.Kind == connector.OperationFinished && (e.Op == kind || e.Op == connector.OpCommit) && e.Code != failure.CodeBusy {
+					finishes++
+					if e.Confirmed || !e.Pending || e.Code != failure.CodeUnconfirmed || e.Reason != "commit_mismatch" {
+						t.Errorf("%s: confirmed=%t pending=%t code=%s reason=%s", e.Op, e.Confirmed, e.Pending, e.Code, e.Reason)
+					}
+				}
+			}
+			d, err := connector.NewDialer(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op, closed := d.Open(t.Context(), revisionDevice(), func(ctx context.Context, s *connector.Session) error {
+				var rec terminal.Receipt
+				var err error
+				if kind == connector.OpApply {
+					var rep connector.ApplyReport
+					rep, err = s.Apply(ctx, connector.ConfigSet{Lines: change.Commands(junosLine)})
+					if rep.Commit == nil || rep.Saved || !rep.NeedsReview() || rep.CommitStage == nil ||
+						rep.CommitStage.Status != connector.StagePending || !rep.Deadline.Equal(rep.Commit.Deadline) {
+						t.Fatalf("saved=%t needs review=%t stage=%+v", rep.Saved, rep.NeedsReview(), rep.CommitStage)
+					}
+					rec = *rep.Commit
+				} else if staged {
+					c, openErr := s.Candidate(ctx)
+					if openErr != nil {
+						return openErr
+					}
+					if _, loadErr := c.Load(ctx, change.Commands(junosLine)...); loadErr != nil {
+						return loadErr
+					}
+					var cm connector.Commit
+					cm, err = c.Commit(ctx, driver.CommitOptions{})
+					if !cm.Pending() {
+						t.Error("candidate lost its pending window")
+					}
+					rec = cm.Receipt
+				} else {
+					rec, err = s.Commit(ctx, []string{junosLine}, driver.CommitOptions{})
+				}
+				proof, ok := s.PendingProof()
+				if code(err) != failure.CodeUnconfirmed || failure.Reason(err) != "commit_mismatch" || rec.Evidence != "" ||
+					len(rec.Responses) == 0 || !ok || proof.CommitID != "R42" || !proof.Deadline.Equal(rec.Deadline) || !rec.Deadline.Equal(rec.SentAt.Add(5*time.Minute)) {
+					t.Fatalf("pending=%t responses=%d evidence=%q err=%v", ok, len(rec.Responses), rec.Evidence, err)
+				}
+				if _, err := s.Commit(ctx, []string{junosLine}, driver.CommitOptions{}); failure.Reason(err) != "commit_already_pending" {
+					t.Errorf("second commit: %v", err)
+				}
+				return nil
+			})
+			want := 1
+			if kind == connector.OpApply {
+				want = 2
+			}
+			if op != nil || closed != nil || finishes != want {
+				t.Fatalf("operation=%v close=%v finishes=%d", op, closed, finishes)
+			}
+		})
+	}
+}
+
+// A shared candidate has a different preflight and execution path. Use
+// the same synthetic receipt without adding a real platform capability.
+type sharedRevisionDriver struct{ revisionDriver }
+
+func (d sharedRevisionDriver) CandidateRules() driver.CandidateRules {
+	rules := d.revisionDriver.CandidateRules()
+	rules.Shared = true
+	return rules
+}
+
+func TestSharedCommitBlocksRepeatDuringUnexpectedWindow(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testSharedCommitBlocksRepeatDuringUnexpectedWindow)
+}
+
+func testSharedCommitBlocksRepeatDuringUnexpectedWindow(t *testing.T) {
+	dialogue := junos(configureExclusive, reply("run show system commit\n", junosCurrent+junosConfig),
+		reply(junosLine+"\n", junosConfig), commitCheck, commitConfirmed5, exitConfig, connectortest.Hangup("exit\n"))
+	o := options(t, connectortest.NewDialer(t, dialogue))
+	reg, err := driver.NewRegistry(sharedRevisionDriver{revisionDriver{juniper.New()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Registry = reg
+	d, err := connector.NewDialer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, closed := d.Open(t.Context(), revisionDevice(), func(ctx context.Context, s *connector.Session) error {
+		lines := change.Commands(junosLine)
+		if err := s.PreflightSharedCommit(ctx, lines); err != nil {
+			return err
+		}
+		rec, err := s.CommitShared(ctx, lines)
+		proof, ok := s.PendingProof()
+		if !ok || proof.CommitID != "R42" || !proof.Deadline.Equal(rec.Deadline) || rec.Evidence != "" ||
+			code(err) != failure.CodeUnconfirmed || failure.Reason(err) != "commit_mismatch" {
+			t.Fatalf("pending=%t, evidence=%q, err=%v", ok, rec.Evidence, err)
+		}
+		if err := s.PreflightSharedCommit(ctx, lines); code(err) != failure.CodeBusy || failure.Reason(err) != "commit_already_pending" {
+			t.Fatalf("repeated preflight: %v", err)
+		}
+		if r, err := s.CommitShared(ctx, lines); code(err) != failure.CodeBusy || failure.Reason(err) != "commit_already_pending" || len(r.Responses) > 0 {
+			t.Fatalf("second shared commit: %v, responses=%d", err, len(r.Responses))
+		}
+		if current, ok := s.PendingProof(); !ok || current != proof || !s.Healthy() {
+			t.Error("refusal lost the pending proof or broke the session")
+		}
+		return nil
+	})
+	if op != nil || closed != nil {
+		t.Fatal(op, closed)
+	}
 }
 
 func TestRevisionConfirmationAcrossSessions(t *testing.T) {

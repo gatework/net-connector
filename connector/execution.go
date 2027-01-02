@@ -9,6 +9,16 @@ import (
 // plan consumes a repeatable projection of an immutable input. Complete
 // all validation before handing even the first line to an application.
 func (s *Session) plan(ctx context.Context, commands commandList) error {
+	if err := s.validateCommands(ctx, commands); err != nil {
+		return err
+	}
+	if err := s.check(ctx, Check{Phase: CheckOperation}); err != nil {
+		return err
+	}
+	return s.review(ctx, commands)
+}
+
+func (s *Session) validateCommands(ctx context.Context, commands commandList) error {
 	for _, cmd := range commands.all() {
 		if s.candidatePlatform {
 			if err := s.checkRaw(ctx, cmd); err != nil {
@@ -19,10 +29,7 @@ func (s *Session) plan(ctx context.Context, commands commandList) error {
 			return err
 		}
 	}
-	if err := s.check(ctx, Check{Phase: CheckOperation}); err != nil {
-		return err
-	}
-	return s.review(ctx, commands)
+	return nil
 }
 
 func (s *Session) review(ctx context.Context, commands commandList) error {

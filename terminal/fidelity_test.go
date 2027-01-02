@@ -3,6 +3,7 @@ package terminal_test
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -17,6 +18,11 @@ import (
 // for the real one instead of truncating the response.
 func TestRunPromptCutAtReadBoundary(t *testing.T) {
 	t.Parallel()
+	// The second frame must precede the quiet period even on a busy host.
+	synctest.Test(t, testRunPromptCutAtReadBoundary)
+}
+
+func testRunPromptCutAtReadBoundary(t *testing.T) {
 	stream, _ := connectortest.Start(t, steps(
 		connectortest.Reply("show banner motd\n", "show banner motd\r\nAuthorized access only.\r\nsw1#"),
 		connectortest.Later(20*time.Millisecond, " is monitored by the NOC.\r\nsw1#"),
@@ -48,6 +54,10 @@ func TestRunPromptCutAtReadBoundary(t *testing.T) {
 // arrive after it, the next command gets its own answer.
 func TestRunLateOutputDoesNotAnswerNextCommand(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testRunLateOutputDoesNotAnswerNextCommand)
+}
+
+func testRunLateOutputDoesNotAnswerNextCommand(t *testing.T) {
 	s, _ := session(t, steps(
 		connectortest.Reply("show clock\n", "show clock\r\n10:00:00 UTC\r\nsw1#"),
 		connectortest.Later(150*time.Millisecond, "\r\n*Nov 24 10:00:01.123: %LINK-3-UPDOWN: Interface Gi1/0/1, changed state to up\r\nsw1#"),
@@ -70,6 +80,10 @@ func TestRunLateOutputDoesNotAnswerNextCommand(t *testing.T) {
 // send does not answer the command.
 func TestRunEchoSync(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testRunEchoSync)
+}
+
+func testRunEchoSync(t *testing.T) {
 	g := grammar()
 	g.EchoSync = true
 	stream, _ := connectortest.Start(t, steps(

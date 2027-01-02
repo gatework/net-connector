@@ -7,6 +7,7 @@
 package tftp
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -26,6 +27,7 @@ import (
 	"github.com/google/renameio/v2"
 	pin "github.com/pin/tftp/v3"
 
+	"github.com/gatework/net-connector/internal/extension"
 	"github.com/gatework/net-connector/transfer"
 	"github.com/gatework/netops/v2/failure"
 )
@@ -62,6 +64,7 @@ type Server struct {
 
 	mu      sync.Mutex
 	pending map[string]map[netip.Addr]*ticket
+	waiting list.List // unclaimed tickets in expiry order
 	closed  bool
 }
 
@@ -108,7 +111,7 @@ func Listen(ctx context.Context, o Options) (*Server, error) {
 
 // Serve serves on conn, which the server owns from now on.
 func Serve(conn net.PacketConn, o Options) (*Server, error) {
-	if conn == nil {
+	if extension.Nil(conn) {
 		return nil, failure.New(failure.CodeInvalid, "tftp: missing listener")
 	}
 	if err := o.validate(); err != nil {
@@ -215,13 +218,8 @@ func (s *Server) reserve(name, spool string, peer netip.Addr) (transfer.Reservat
 		return nil, failure.New(failure.CodeClosed, "tftp: reserve")
 	}
 	now := s.o.Now()
+	s.expire(now)
 	peers := s.pending[name]
-	for addr, t := range peers {
-		if !t.claimed && !now.Before(t.expires) {
-			delete(peers, addr)
-			t.finish(transfer.Receipt{}, failure.New(failure.CodeTimeout, "tftp: reservation expired"))
-		}
-	}
 	if peers[peer] != nil || peers[netip.Addr{}] != nil || !peer.IsValid() && len(peers) > 0 {
 		return nil, failure.New(failure.CodeBusy, "tftp: reserve").Because("reservation_in_use")
 	}
@@ -230,8 +228,35 @@ func (s *Server) reserve(name, spool string, peer netip.Addr) (transfer.Reservat
 		s.pending[name] = peers
 	}
 	t := &ticket{s: s, name: name, spool: spool, peer: peer, expires: now.Add(s.o.TTL), done: make(chan struct{})}
+	s.enqueue(t)
 	peers[peer] = t
 	return t, nil
+}
+
+// Equal TTLs and a monotonic clock normally put each ticket at the back.
+// A caller-supplied clock can move backwards between reservations.
+func (s *Server) enqueue(t *ticket) {
+	for e := s.waiting.Back(); e != nil; e = e.Prev() {
+		prev, _ := e.Value.(*ticket)
+		if !t.expires.Before(prev.expires) {
+			t.waiting = s.waiting.InsertAfter(t, e)
+			return
+		}
+	}
+	t.waiting = s.waiting.PushFront(t)
+}
+
+// Reclaim abandoned names at the next reservation without a timer per
+// ticket or a scan of all live uploads.
+func (s *Server) expire(now time.Time) {
+	for s.waiting.Len() != 0 {
+		t, _ := s.waiting.Front().Value.(*ticket)
+		if now.Before(t.expires) {
+			return
+		}
+		s.remove(t)
+		t.finish(transfer.Receipt{}, failure.New(failure.CodeTimeout, "tftp: reservation expired"))
+	}
 }
 
 // Errors the server answers a refused write with. They name no reserved
@@ -250,7 +275,7 @@ func (s *Server) claim(name string, peer netip.Addr) (*ticket, error) {
 	if t == nil {
 		t = peers[netip.Addr{}]
 	}
-	if t == nil || t.claimed {
+	if t == nil || t.waiting == nil {
 		return nil, errRefused
 	}
 	if !s.o.Now().Before(t.expires) {
@@ -258,13 +283,21 @@ func (s *Server) claim(name string, peer netip.Addr) (*ticket, error) {
 		t.finish(transfer.Receipt{}, failure.New(failure.CodeTimeout, "tftp: reservation expired"))
 		return nil, errRefused
 	}
-	t.claimed = true
+	s.dequeue(t)
 	return t, nil
+}
+
+func (s *Server) dequeue(t *ticket) {
+	if t.waiting != nil {
+		s.waiting.Remove(t.waiting)
+		t.waiting = nil
+	}
 }
 
 // remove releases only this ticket, under s.mu. A stale handle may outlive
 // a later reservation of the same name and peer.
 func (s *Server) remove(t *ticket) {
+	s.dequeue(t)
 	peers := s.pending[t.name]
 	if peers[t.peer] == t {
 		delete(peers, t.peer)

@@ -1,12 +1,56 @@
 package terminal
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
+
+// FuzzScriptVariables compares single-pass binding with an independent
+// replacement pass, including literal values that look like placeholders.
+func FuzzScriptVariables(f *testing.F) {
+	for _, line := range []string{
+		"show interfaces", "{{.port}}{{ .zone }} {{.port}}", "{{.port}} {{.missing}}",
+		"{{.empty}} {{.zone}} {{.port}}", "{{ ._1}} {{literal}} {{.port", "{{.port}}\n{{.zone}}",
+	} {
+		f.Add(line)
+	}
+	vars := map[string]string{"port": "eth1", "zone": "{{.port}}", "empty": "", "_1": "one"}
+	f.Fuzz(func(t *testing.T, line string) {
+		if len(line) > 4096 {
+			t.Skip()
+		}
+		var names []string
+		for _, m := range placeholder.FindAllStringSubmatch(line, -1) {
+			if !slices.Contains(names, m[1]) {
+				names = append(names, m[1])
+			}
+		}
+		if !slices.Equal(Placeholders(line), names) || HasPlaceholders(line) != (len(names) > 0) {
+			t.Fatal("placeholder discovery differs from first-use order")
+		}
+		for _, captured := range []map[string]bool{nil, {"port": true}} {
+			var missing, dynamic bool
+			want := placeholder.ReplaceAllStringFunc(line, func(match string) string {
+				name := placeholder.FindStringSubmatch(match)[1]
+				if captured[name] {
+					dynamic = true
+					return "x"
+				}
+				v, ok := vars[name]
+				missing = missing || !ok
+				return v
+			})
+			got, deferred, err := expandVars(line, vars, captured)
+			if (err != nil) != missing || !missing && (got != want || deferred != dynamic) {
+				t.Fatal("variable binding differs from a single replacement pass")
+			}
+		}
+	})
+}
 
 // FuzzResponse feeds arbitrary device bytes through decoding, rendering and
 // classification: it must not panic and must yield valid UTF-8 without

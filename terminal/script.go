@@ -33,7 +33,14 @@ type ScriptStep struct {
 	Send string
 	// Sensitive masks the command in results and events.
 	Sensitive bool
-	Mode      Mode
+	// Mode asks the session to navigate before sending the command.
+	Mode Mode
+	// RequireMode checks the existing prompt without navigating. A
+	// protocol answer after Until has no independent starting prompt.
+	RequireMode Mode
+	// ExpectMode requires a matching final prompt. In a multi-part
+	// dialogue set it on the last answer, never on an Until step.
+	ExpectMode Mode
 	// Rules answer this step's questions, before the grammar's.
 	Rules []Rule
 	// Allow is the highest risk the step may answer.
@@ -59,8 +66,8 @@ type ScriptStep struct {
 	// Zero inherits the session and request limits.
 	MaxOutput int64
 	// Continue runs the next step after this one fails on the device's
-	// answer. A session failure or a failed Until step always stops the
-	// script, since the next step would be an answer, not a command.
+	// answer. Session failures, mode mismatches and failed Until steps
+	// always stop the script.
 	Continue bool
 }
 
@@ -89,31 +96,61 @@ type ScriptResult struct {
 
 var placeholder = regexp.MustCompile(`\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}`)
 
-// Placeholders returns the variable names text uses.
-func Placeholders(text string) []string {
-	var out []string
-	for _, m := range placeholder.FindAllStringSubmatch(text, -1) {
-		if !slices.Contains(out, m[1]) {
-			out = append(out, m[1])
-		}
-	}
-	return out
+// HasPlaceholders reports whether text depends on a variable. Admission
+// checks can stop at the first match without collecting the names.
+func HasPlaceholders(text string) bool {
+	return strings.Contains(text, "{{") && placeholder.MatchString(text)
 }
 
-func expandVars(text string, vars map[string]string) (string, error) {
-	var missing string
-	out := placeholder.ReplaceAllStringFunc(text, func(m string) string {
-		name := placeholder.FindStringSubmatch(m)[1]
-		v, ok := vars[name]
-		if !ok && missing == "" {
-			missing = name
-		}
-		return v
-	})
-	if missing != "" {
-		return "", fmt.Errorf("terminal: variable %q has no value", missing)
+// Placeholders returns distinct variable names in order of first use.
+func Placeholders(text string) []string {
+	if !strings.Contains(text, "{{") {
+		return nil
 	}
-	return out, nil
+	var out []string
+	seen := make(map[string]bool)
+	for {
+		m := placeholder.FindStringSubmatchIndex(text)
+		if m == nil {
+			return out
+		}
+		name := text[m[2]:m[3]]
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+		text = text[m[1]:]
+	}
+}
+
+// During compilation, a preceding capture shadows any initial value.
+// Validate with a safe word and defer just those commands until dispatch.
+// At runtime captured is nil and every variable must have a real value.
+func expandVars(text string, vars map[string]string, captured map[string]bool) (string, bool, error) {
+	if !strings.Contains(text, "{{") {
+		return text, false, nil
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	dynamic := false
+	for {
+		m := placeholder.FindStringSubmatchIndex(text)
+		if m == nil {
+			out.WriteString(text)
+			return out.String(), dynamic, nil
+		}
+		out.WriteString(text[:m[0]])
+		name := text[m[2]:m[3]]
+		if captured[name] {
+			dynamic = true
+			out.WriteByte('x')
+		} else if v, ok := vars[name]; ok {
+			out.WriteString(v)
+		} else {
+			return "", false, fmt.Errorf("terminal: variable %q has no value", name)
+		}
+		text = text[m[1]:]
+	}
 }
 
 // Clone returns an independent copy of the variables, steps and their rules.
@@ -161,16 +198,6 @@ func (sc Script) Compile() (ScriptPlan, error) {
 	if err != nil {
 		return ScriptPlan{}, err
 	}
-	known := maps.Clone(sc.Vars)
-	for i := range steps {
-		st := &steps[i]
-		if i == 0 || len(steps[i-1].until) == 0 {
-			// A missing variable here can only be a future capture. The
-			// syntactic pass has already checked every placeholder.
-			st.static, _ = expandVars(st.Send, known)
-		}
-		forgetOutputs(known, st.Capture)
-	}
 	return ScriptPlan{name: sc.Name, vars: maps.Clone(sc.Vars), steps: steps}, nil
 }
 
@@ -211,7 +238,8 @@ type compiledStep struct {
 func (st ScriptStep) command(text string) Command {
 	return Command{
 		Text: text, Sensitive: st.Sensitive, Rules: st.Rules, Allow: st.Allow,
-		Mode: st.Mode, Timeout: st.Timeout, Idle: st.Idle, MaxOutput: st.MaxOutput, Fail: st.Fail,
+		Mode: st.Mode, RequireMode: st.RequireMode, ExpectMode: st.ExpectMode,
+		Timeout: st.Timeout, Idle: st.Idle, MaxOutput: st.MaxOutput, Fail: st.Fail,
 	}
 }
 
@@ -221,37 +249,39 @@ func (sc Script) compile() ([]compiledStep, error) {
 	if sc.Name == "" || len(sc.Steps) == 0 {
 		return nil, fmt.Errorf("terminal: script needs a name and steps")
 	}
-	known := make(map[string]string, len(sc.Vars))
-	maps.Copy(known, sc.Vars)
+	captured := make(map[string]bool)
 	steps := make([]compiledStep, len(sc.Steps))
 	for i, st := range sc.Steps {
-		step, err := st.compile(known)
+		step, err := st.compile(sc.Vars, captured)
 		if err == nil && len(st.Until) > 0 {
 			switch {
 			case i == len(sc.Steps)-1:
 				err = fmt.Errorf("until on the last step leaves the dialogue open")
-			case sc.Steps[i+1].Mode != ModeAny:
-				err = fmt.Errorf("the step after an until step continues the dialogue and cannot change mode")
+			case st.ExpectMode != ModeAny:
+				err = fmt.Errorf("an until step cannot check a final prompt")
+			case sc.Steps[i+1].Mode != ModeAny || sc.Steps[i+1].RequireMode != ModeAny:
+				err = fmt.Errorf("an answer after until cannot enter or require a starting mode")
 			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("terminal: script %s step %d: %w", sc.Name, i+1, err)
 		}
+		if i > 0 && len(steps[i-1].until) > 0 {
+			step.static = "" // A protocol answer is never a business command.
+		}
 		steps[i] = step
 		for name := range captureNames(step.Capture) {
-			// A future capture is a nonempty safe word. Its actual
-			// value must still be validated during execution.
-			known[name] = "x"
+			captured[name] = true
 		}
 	}
 	return steps, nil
 }
 
-func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
+func (st ScriptStep) compile(vars map[string]string, captured map[string]bool) (compiledStep, error) {
 	if st.Sensitive && len(st.Capture) > 0 {
 		return compiledStep{}, fmt.Errorf("sensitive step cannot export captures")
 	}
-	text, err := expandVars(st.Send, known)
+	text, dynamic, err := expandVars(st.Send, vars, captured)
 	if err != nil {
 		return compiledStep{}, err
 	}
@@ -265,7 +295,7 @@ func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
 			return compiledStep{}, fmt.Errorf("rule %s answers a disruptive question the step does not allow", r.Name)
 		}
 	}
-	checks, err := (StepEvidence{Success: st.Expect, Failure: st.Reject}).compile()
+	checks, err := (StepEvidence{Success: st.Expect, Failure: st.Reject}).compile(false)
 	if err != nil {
 		return compiledStep{}, err
 	}
@@ -278,6 +308,9 @@ func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
 		if sig.Reason == "" {
 			return compiledStep{}, fmt.Errorf("until signature has no reason")
 		}
+		if sig.ConsistentLines {
+			return compiledStep{}, fmt.Errorf("until signature %s requires procedure success evidence", sig.Reason)
+		}
 		p, err := questionPattern(sig.Pattern)
 		if err != nil {
 			return compiledStep{}, fmt.Errorf("until signature %s: %w", sig.Reason, err)
@@ -285,7 +318,10 @@ func (st ScriptStep) compile(known map[string]string) (compiledStep, error) {
 		until[i] = expect.Case{Name: string(sig.Reason), Pattern: p}
 	}
 	st.Until = slices.Clone(st.Until)
-	return compiledStep{ScriptStep: st, until: until}, nil
+	if dynamic {
+		text = ""
+	}
+	return compiledStep{ScriptStep: st, until: until, static: text}, nil
 }
 
 // RunScript runs sc. It returns the result of every step run and an error
@@ -306,8 +342,8 @@ func (s *Session) ValidateScriptPlan(plan ScriptPlan) error {
 		return failure.New(failure.CodeInvalid, "terminal: script")
 	}
 	for i := range plan.steps {
-		if !s.c.graph.supports(plan.steps[i].Mode) {
-			return failure.New(failure.CodeUnsupported, "terminal: mode").Because("unknown_mode")
+		if err := s.c.graph.validateModes(plan.steps[i].command("")); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -334,6 +370,7 @@ func (s *Session) RunScriptPlan(ctx context.Context, plan ScriptPlan) (ScriptRes
 			return res, err
 		}
 	}
+	res.Steps = make([]StepResult, 0, len(plan.steps))
 	for i, st := range plan.steps {
 		s.scriptStep = i + 1
 		sr, err := s.step(ctx, i, st, res.Vars)
@@ -358,15 +395,21 @@ func (s *Session) step(ctx context.Context, i int, st compiledStep, vars map[str
 		name = fmt.Sprintf("step%d", i+1)
 	}
 	sr := StepResult{Name: name}
-	text, err := expandVars(st.Send, vars)
+	text := st.static
+	var err error
+	if text == "" {
+		text, _, err = expandVars(st.Send, vars, nil)
+	}
 	forgetOutputs(vars, st.Capture)
 	if err != nil {
 		sr.Failure, sr.Reason = failure.CodeUnconfirmed, ReasonNoCapture
 		return sr, failure.New(sr.Failure, "terminal: script").Because(string(sr.Reason))
 	}
-	if err := validateLine(text); err != nil {
-		sr.Failure = failure.CodeInvalid
-		return sr, failure.Wrap(sr.Failure, "terminal: script", err)
+	if st.static == "" {
+		if err := validateLine(text); err != nil {
+			sr.Failure = failure.CodeInvalid
+			return sr, failure.Wrap(sr.Failure, "terminal: script", err)
+		}
 	}
 	cmd := st.command(text)
 	sr.Command = maskIf(cmd)
@@ -382,11 +425,20 @@ func (s *Session) step(ctx context.Context, i int, st compiledStep, vars map[str
 		sr.Failure, sr.Reason = failure.Primary(err), Reason(failure.Reason(err))
 		return sr, err
 	}
-	decision := judge(st.ScriptStep, r.Response, s.evidence(strings.Join(r.body, "\n")), s.question)
+	var body evidenceText
+	if len(st.Reject)+len(st.Expect)+len(st.Capture) != 0 {
+		body = s.evidence(strings.Join(r.body, "\n"))
+	}
+	decision := judge(st.ScriptStep, r.Response, body, s.question)
 	sr.Failure, sr.Reason, sr.Evidence = decision.failure, decision.reason, decision.evidence
+	landing := s.checkMode(cmd.ExpectMode)
 	if sr.OK() {
+		if landing != nil {
+			sr.Failure, sr.Reason = failure.Primary(landing), Reason(failure.Reason(landing))
+			return sr, landing
+		}
 		maps.Copy(vars, decision.captures)
-	} else if !st.Continue || len(st.until) > 0 {
+	} else if !st.Continue || len(st.until) > 0 || landing != nil {
 		// Never send the next answer as an independent command at a prompt.
 		return sr, failure.New(sr.Failure, "terminal: script "+name).Because(string(sr.Reason))
 	}

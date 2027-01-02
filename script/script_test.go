@@ -96,3 +96,22 @@ func TestStepMaxOutputInteger(t *testing.T) {
 		}
 	}
 }
+
+func TestAnswerLimitInteger(t *testing.T) {
+	t.Parallel()
+	const prefix = "name: read\nsteps: [{send: show, answers: [{name: c, match: 'x', reply: Y, "
+	for _, field := range []string{"limit: 0.5", "limit: -0.5", "limit: 1.5", "limit: 9223372036854775808", "limit: false", "limti: 1", "limit: 1, limit: 2", "<<: {limit: 1.5}"} {
+		if _, err := script.Parse([]byte(prefix + field + "}]}]")); !errors.Is(err, script.ErrInvalid) {
+			t.Errorf("accepted invalid answer field %s", field)
+		}
+	}
+	for _, field := range []string{"limit: 2", "<<: {limit: 2}", "<<: {limit: 1}, limit: 2"} {
+		sc, err := script.Parse([]byte(prefix + field + "}]}]"))
+		if err != nil {
+			t.Fatalf("%s: %v", field, err)
+		}
+		if got := sc.Steps[0].Rules[0].Limit; got != 2 {
+			t.Errorf("%s: got %d", field, got)
+		}
+	}
+}

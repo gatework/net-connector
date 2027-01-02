@@ -11,12 +11,16 @@ import (
 // CommandCheck is the business command about to be sent. Text is masked
 // when Sensitive. Rules, captures and reply values never leave the engine.
 type CommandCheck struct {
-	// Step is the original one-based position in a script, zero otherwise.
+	// Step is the one-based position in a preview or script, zero for other sends.
 	Step      int
 	Text      string
 	Sensitive bool
 	Mode      Mode
 	Risk      Risk
+}
+
+func (c Command) preview(step int) CommandCheck {
+	return CommandCheck{Step: step, Text: maskIf(c), Sensitive: c.Sensitive, Mode: c.Mode, Risk: c.Allow}
 }
 
 // EventKind identifies a point in a terminal dialogue.
@@ -82,50 +86,57 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 	if ev.Failure != failure.CodeUnset && !ev.Failure.Valid() {
 		ev.Failure = failure.CodeInternal
 	}
-	if s.interrupted != "" && ev.Failure == failure.CodeUnset {
+	if s.interrupted && ev.Failure == failure.CodeUnset {
 		ev.Failure = failure.CodeInternal
 	}
 	returned := false
 	defer func() {
-		if recover() != nil || returned || s.interrupted != "" {
+		if recover() != nil || returned {
 			return
 		}
-		// Goexit cannot resume a dialogue. Even a logout line could now
-		// become the answer to a pending question.
-		s.interrupted = ev.Kind
-		s.broken.Store(true)
-		_ = s.Close()
+		s.interrupt()
 	}()
 	s.o.Observe(ctx, ev)
 	returned = true
 }
 
-func (s *Session) command(ctx context.Context, cmd Command, until []expect.Case) (r Response, err error) {
+// Goexit cannot resume a dialogue. Even a logout line could now become
+// the answer to a pending question.
+func (s *Session) interrupt() {
+	if !s.interrupted {
+		s.interrupted = true
+		s.broken.Store(true)
+		_ = s.Close()
+	}
+}
+
+func (s *Session) command(ctx context.Context, cmd Command, until []expect.Case) (r commandResult, err error) {
 	// A waiting policy must see any already buffered prompt evidence.
 	if s.o.Guard != nil && s.o.PromptChanged != nil && s.question == "" && cmd.RequireMode == ModeAny {
 		if err := s.discardStale(ctx); err != nil {
-			return Response{}, err
+			return commandResult{}, err
 		}
 	}
 	// Navigation and protocol answers are observed separately.
 	check := CommandCheck{Step: s.scriptStep, Text: maskIf(cmd), Sensitive: cmd.Sensitive, Mode: s.mode, Risk: cmd.Allow}
 	if s.o.Guard != nil && s.question == "" {
 		if err := s.o.Guard(ctx, check); err != nil {
-			return Response{}, err
+			return commandResult{}, err
 		}
 	}
 	return s.observedExchange(ctx, cmd, until)
 }
 
-func (s *Session) observedExchange(ctx context.Context, cmd Command, until []expect.Case) (r Response, err error) {
+func (s *Session) observedExchange(ctx context.Context, cmd Command, until []expect.Case) (r commandResult, err error) {
 	if s.o.Observe != nil {
 		answer := s.question != ""
 		sensitive := cmd.Sensitive || answer
+		s.initialWrite = WriteReceipt{}
 		defer func() {
-			// These callbacks can only run after the initial line was sent.
-			// Goexit prevented the exchange from returning its receipt.
-			if !r.Sent && (s.interrupted == Page || s.interrupted == Question || s.interrupted == ReplySent) {
-				r.Command, r.Sent, r.Verdict = maskIf(cmd), true, Unanswered
+			// Goexit may prevent the exchange from returning its receipt.
+			if !r.Sent && s.initialWrite.Sent {
+				s.interrupt()
+				r.Command, r.WriteReceipt, r.Verdict = maskIf(cmd), s.initialWrite, Unanswered
 			}
 			s.emit(ctx, Event{Kind: CommandDone, Sensitive: sensitive, Attempted: r.Command != "", Sent: r.Sent, Written: r.Written,
 				Bytes: len(r.Raw), Verdict: r.Verdict, Failure: failure.Primary(err), Duration: r.Duration, Risk: cmd.Allow})
@@ -140,7 +151,7 @@ func (s *Session) observedExchange(ctx context.Context, cmd Command, until []exp
 		s.emit(ctx, Event{Kind: CommandStart, Sensitive: sensitive, Risk: cmd.Allow})
 	}
 	if err := ctx.Err(); err != nil {
-		return Response{}, classify("terminal: command", err)
+		return commandResult{}, classify("terminal: command", err)
 	}
 	return s.exchange(ctx, cmd, until)
 }

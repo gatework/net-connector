@@ -111,6 +111,53 @@ func TestScriptUntilCannotContinueAtPrompt(t *testing.T) {
 	}
 }
 
+func TestScriptUntilControlsCapturePublication(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, ending string
+		confirmed    bool
+	}{
+		{"prompt", "sw1#", false},
+		{"question", "Destination?", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dialogue := steps(connectortest.Reply("status\n", "port=eth1\r\n"+tc.ending))
+			if tc.confirmed {
+				dialogue = append(dialogue, connectortest.Reply("eth1\n", "done\r\nsw1#"))
+			}
+			s, _ := session(t, append(dialogue, connectortest.Reply("show clock\n", "UTC\r\nsw1#"))...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.RunScript(t.Context(), terminal.Script{
+				Name: "select", Vars: map[string]string{"port": "old", "other": "keep"},
+				Steps: []terminal.ScriptStep{{
+					Send: "status", Continue: true,
+					Expect:  []terminal.Signature{terminal.Sig("candidate", "port=")},
+					Capture: []terminal.Signature{terminal.Sig("port", "port=(?P<port>eth[0-9]+)")},
+					Until:   []terminal.Signature{terminal.Sig("destination", "Destination\\?")},
+				}, {Send: "{{.port}}"}},
+			})
+			if len(res.Steps) == 0 || res.Steps[0].Evidence != "candidate" || res.Vars["other"] != "keep" {
+				t.Fatalf("missing evidence or unrelated variable: %+v, %v", res, err)
+			}
+			port, published := res.Vars["port"]
+			if tc.confirmed {
+				if err != nil || res.Failed != 0 || len(res.Steps) != 2 || port != "eth1" {
+					t.Errorf("confirmed dialogue: %+v, %v", res, err)
+				}
+			} else if code(err) != failure.CodeUnconfirmed || res.Steps[0].Reason != terminal.ReasonNoUntil ||
+				res.Failed != 1 || len(res.Steps) != 1 || published {
+				t.Errorf("missing question: %+v, %v", res, err)
+			}
+			if r, err := s.Run(t.Context(), terminal.Command{Text: "show clock"}); err != nil || r.Text() != "UTC" {
+				t.Fatalf("next command: %q, %v", r.Text(), err)
+			}
+		})
+	}
+}
+
 func TestScriptUntilSharesCommandRules(t *testing.T) {
 	t.Parallel()
 	s, _ := session(t, steps(

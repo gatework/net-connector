@@ -73,6 +73,38 @@ func TestRunScriptRefusedOnStandby(t *testing.T) {
 	}
 }
 
+func TestScriptValidatesModesBeforePolicy(t *testing.T) {
+	t.Parallel()
+	for _, command := range []string{"display clock", "display {{.field}}"} {
+		t.Run(command, func(t *testing.T) {
+			t.Parallel()
+			sc := terminal.Script{Name: "query", Steps: []terminal.ScriptStep{
+				{Send: "display version", Capture: []terminal.Signature{terminal.Sig("key", "field=(?P<field>.+)")}},
+				{Send: command, Mode: "unsupported-mode"},
+			}}
+			policy := func(_ context.Context, c connector.Check) error {
+				if c.Op == connector.OpScript {
+					t.Errorf("unsupported script reached %s", c.Phase)
+					return errPolicy
+				}
+				return nil
+			}
+			script := slices.Concat(h3cLogin, bye(t, "h3c"))
+			d := hooked(t, script, nil, policy)
+			op, closed := d.Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+				res, err := s.RunScript(ctx, sc)
+				if len(res.Steps) != 0 || !s.Healthy() {
+					t.Error("invalid script changed the session")
+				}
+				return err
+			})
+			if code(op) != failure.CodeUnsupported || failure.Reason(op) != "unknown_mode" || closed != nil {
+				t.Fatalf("script=%v, close=%v", op, closed)
+			}
+		})
+	}
+}
+
 func TestScriptRequestLimit(t *testing.T) {
 	t.Parallel()
 	sc, err := script.Parse([]byte(`name: clock

@@ -121,7 +121,8 @@ func (r ApplyReport) stages() [4]*StageResult {
 // Other platforms enter configuration mode once, record each verdict,
 // follow the error policy, leave configuration mode and optionally save.
 // The first rejection is reported as CodeRejected even if cleanup fails.
-// A session failure stops the operation immediately.
+// A session failure or leaving configuration mode before the last line
+// stops the operation immediately, even with ContinueOnError.
 func (s *Session) Apply(ctx context.Context, set ConfigSet) (result ApplyReport, err error) {
 	// Keep the validated batch stable across hooks and checkpoint creation.
 	set.Lines = slices.Clone(set.Lines)
@@ -137,7 +138,10 @@ func (s *Session) Apply(ctx context.Context, set ConfigSet) (result ApplyReport,
 	}
 	if plan.commit != nil {
 		rec, err := s.commitPlan(ctx, plan.commit, set.Commit)
-		current(ctx).confirmed, current(ctx).pending = rec.Evidence != "", !rec.Deadline.IsZero()
+		// Apply owns the receipt handoff. Only the child counts its commands.
+		op := current(ctx)
+		op.attempted = len(rec.Responses) != 0
+		op.confirmed, op.pending = rec.Evidence != "", !rec.Deadline.IsZero()
 		return candidateReport(rec, err), err
 	}
 	return s.applyRunning(ctx, plan)
@@ -168,14 +172,17 @@ func (s *Session) prepareApply(ctx context.Context, set ConfigSet) (applyPlan, e
 			return applyPlan{}, err
 		}
 		// Detach any driver-owned slices before even the outer policy runs.
-		p = freeze(p)
-		if err := s.plan(ctx, changeLines(set.Lines, terminal.ModeAny)); err != nil {
+		compiled, err := s.compileProcedure(p)
+		if err != nil {
 			return applyPlan{}, err
 		}
-		plan.commit, err = s.reviewProcedure(ctx, OpCommit, p, true)
+		if err := s.plan(ctx, commandList{lines: set.Lines}); err != nil {
+			return applyPlan{}, err
+		}
+		plan.commit, err = s.reviewProcedure(ctx, OpCommit, compiled, true)
 		return plan, err
 	}
-	if err := s.plan(ctx, changeLines(set.Lines, terminal.ModeConfigSub)); err != nil {
+	if err := s.plan(ctx, set.runningLines()); err != nil {
 		return applyPlan{}, err
 	}
 	var err error
@@ -267,15 +274,17 @@ func (s *Session) applyRunning(ctx context.Context, plan applyPlan) (ApplyReport
 	return rep, nil
 }
 
+func (set ConfigSet) runningLines() commandList {
+	return commandList{lines: set.Lines, mode: terminal.ModeConfigSub}
+}
+
 // applyLines sends the lines in configuration mode. It returns the reason
 // of the first rejection, and an error only for session failures.
 func (s *Session) applyLines(ctx context.Context, set ConfigSet, rep *ApplyReport) (terminal.Reason, error) {
 	var first terminal.Reason
-	for i, l := range set.Lines {
-		// ModeConfigSub accepts any configuration view, so a line that
-		// enters an interface view keeps the next line there.
-		r, err := s.t.Run(ctx, terminal.Command{Text: l.Text, Sensitive: l.Sensitive, Mode: terminal.ModeConfigSub})
-		rep.Lines = appendLine(rep.Lines, i, l.Display(), r, err)
+	for i, cmd := range set.runningLines().all() {
+		r, err := s.t.Run(ctx, cmd)
+		rep.Lines = appendLine(rep.Lines, i, set.Lines[i].Display(), r, err)
 		if err != nil {
 			return first, err
 		}

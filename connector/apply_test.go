@@ -102,6 +102,64 @@ func TestApplyStopsAtFirstRejection(t *testing.T) {
 	}
 }
 
+func TestApplyStopsWhenConfigurationViewIsLost(t *testing.T) {
+	t.Parallel()
+	const first = "interface GigabitEthernet1/0/1"
+	for _, tc := range []struct {
+		name   string
+		policy connector.OnError
+	}{
+		{"stop", connector.StopOnError},
+		{"continue", connector.ContinueOnError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The device returns to the operational prompt without an error.
+			// Neither re-entry nor sending the description globally is safe.
+			script := append(slices.Clone(h3cLogin),
+				reply("system-view\n", "[core-1]"),
+				reply(first+"\n", first+"\r\n<core-1>"),
+			)
+			err := open(t, "h3c", script, func(ctx context.Context, s *connector.Session) error {
+				set := connector.ConfigSet{Lines: change.Commands(first, "description uplink"), OnError: tc.policy, Save: true}
+				if err := s.PreflightApply(ctx, set); err != nil {
+					t.Fatal(err)
+				}
+				rep, err := s.Apply(ctx, set)
+				if len(rep.Lines) != 1 || !rep.Lines[0].Sent || rep.Lines[0].Command != first || rep.Accepted() != 1 ||
+					rep.SaveStage != nil || rep.Saved || !s.Healthy() {
+					t.Errorf("unexpected apply report or session state: %+v, healthy=%t", rep, s.Healthy())
+				}
+				return err
+			})
+			if code(err) != failure.CodeProtocol || failure.Reason(err) != "unexpected_mode" {
+				t.Fatalf("mode lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestApplyAllowsSubviewAndFinalExit(t *testing.T) {
+	t.Parallel()
+	script := append(slices.Clone(h3cLogin),
+		reply("system-view\n", "[core-1]"),
+		reply("interface GigabitEthernet1/0/1\n", "[core-1-GigabitEthernet1/0/1]"),
+		reply("description uplink\n", "[core-1-GigabitEthernet1/0/1]"),
+		reply("return\n", "<core-1>"),
+	)
+	err := open(t, "h3c", script, func(ctx context.Context, s *connector.Session) error {
+		lines := change.Commands("interface GigabitEthernet1/0/1", "description uplink", "return")
+		rep, err := s.Apply(ctx, connector.ConfigSet{Lines: lines})
+		if rep.Accepted() != len(lines) {
+			t.Errorf("missing receipts: %+v", rep)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestApplyContinuesAndSaves(t *testing.T) {
 	t.Parallel()
 	script := append(append([]step{}, h3cLogin...),

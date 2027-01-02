@@ -177,12 +177,48 @@ func TestGraphValidation(t *testing.T) {
 		},
 		"default without prompt": func(g *terminal.Grammar) { g.Default = "shell" },
 		"spec without prompt":    func(g *terminal.Grammar) { g.Modes = append(g.Modes, terminal.ModeSpec{Mode: "shell"}) },
+		"repeated spec":          func(g *terminal.Grammar) { g.Modes = append(g.Modes, g.Modes[0]) },
+		"conflicting spec": func(g *terminal.Grammar) {
+			g.Modes = append(g.Modes, terminal.ModeSpec{Mode: terminal.ModePrivileged, Configuring: true})
+		},
 	} {
 		g := tclGrammar()
 		edit(&g)
 		if err := g.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestGraphAllowsSeveralPromptsForOneMode(t *testing.T) {
+	t.Parallel()
+	g := tclGrammar()
+	g.Prompts = append(g.Prompts, terminal.Prompt{Mode: terminal.ModePrivileged, Expr: terminal.Host + "\\$"})
+	if err := g.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGraphConfigRequirementUsesDeclaredRole(t *testing.T) {
+	t.Parallel()
+	g := grammar()
+	g.Privilege, g.Preparation = nil, nil
+	g.Config = terminal.ConfigMode{}
+	// This platform explicitly treats the subview prompt as operational.
+	g.Modes = []terminal.ModeSpec{{Mode: terminal.ModeConfigSub, Configuring: false}}
+	s := graphSession(t, g, connectortest.Send("sw1(config-if)#"))
+	if err := s.Login(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.Mode() != terminal.ModeConfigSub || s.Configuring() {
+		t.Fatal("unexpected initial view")
+	}
+	if err := s.Enter(t.Context(), terminal.ModeConfigSub); code(err) != failure.CodeUnsupported {
+		t.Errorf("unreachable configuration accepted: %v", err)
+	}
+	r, err := s.Run(t.Context(), terminal.Command{Text: "description uplink", RequireMode: terminal.ModeConfigSub})
+	if code(err) != failure.CodeProtocol || failure.Reason(err) != "unexpected_mode" || r.Sent || !s.Healthy() {
+		t.Fatalf("mode check: %v, sent=%v", err, r.Sent)
 	}
 }
 

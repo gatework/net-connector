@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gatework/expect"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/v2/capture"
@@ -73,6 +74,28 @@ type guardedReader struct {
 
 func (r guardedReader) ConfigSteps() []terminal.Command { return r.steps }
 func (guardedReader) ConfigBodyStep(i int) bool         { return i == 1 }
+
+func TestRecordedConfigResponseLimit(t *testing.T) {
+	t.Parallel()
+	const command, prompt = "show config", "member-a>"
+	plan, err := driver.ReadConfigPlan(guardedReader{
+		captureReader: captureReader{platform("test")},
+		steps:         []terminal.Command{{Text: command, MaxOutput: 5}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The decoded body is five UTF-8 bytes including the line separator.
+	if got, err := plan.Verify(command, prompt, []string{"a", "中"}); err != nil || got != prompt {
+		t.Fatalf("exact limit: %q, %v", got, err)
+	}
+	for _, body := range [][]string{{"ab", "中"}, {"a", "", "中"}} {
+		got, err := plan.Verify(command, prompt, body)
+		if got != "" || failure.Primary(err) != failure.CodeLimit || !errors.Is(err, expect.ErrOutputLimit) {
+			t.Fatalf("oversized recording accepted: %q, %v", got, err)
+		}
+	}
+}
 
 func TestLivePlanBindsOrderedEvidence(t *testing.T) {
 	t.Parallel()

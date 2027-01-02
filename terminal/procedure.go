@@ -48,9 +48,53 @@ type Receipt struct {
 
 // Validate checks every step and signature before a procedure sends anything.
 func (p Procedure) Validate() error {
-	_, err := p.compile()
+	_, err := p.Compile()
 	return err
 }
+
+// ProcedurePlan is a compiled, immutable procedure. It can be shared by
+// concurrent sessions. Its zero value is invalid.
+type ProcedurePlan struct {
+	procedure    Procedure
+	names        map[string]bool
+	lastRequired int
+	sensitive    bool
+}
+
+// Compile detaches every rule and signature from the caller. Mode support
+// belongs to the target session and is checked separately before dispatch.
+func (p Procedure) Compile() (ProcedurePlan, error) {
+	p, err := p.compile()
+	if err != nil {
+		return ProcedurePlan{}, err
+	}
+	outputs := newCaptures(p.Steps)
+	if err := outputs.validateOrder(p.Steps); err != nil {
+		return ProcedurePlan{}, fmt.Errorf("terminal: procedure %q: %w", p.Name, err)
+	}
+	return ProcedurePlan{
+		procedure:    p,
+		names:        outputs.names,
+		lastRequired: p.lastRequiredStep(),
+		sensitive:    slices.ContainsFunc(p.Steps, func(c Command) bool { return c.Sensitive }),
+	}, nil
+}
+
+// Checks returns independent, masked previews in source order. A command
+// that depends on a capture retains its placeholders until dispatch.
+func (plan ProcedurePlan) Checks() []CommandCheck {
+	checks := make([]CommandCheck, len(plan.procedure.Steps))
+	for i, cmd := range plan.procedure.Steps {
+		checks[i] = cmd.preview(i + 1)
+	}
+	return checks
+}
+
+// String keeps procedure commands and replies out of logs.
+func (ProcedurePlan) String() string { return "terminal.ProcedurePlan" }
+
+// GoString also hides the plan when printed in Go syntax.
+func (plan ProcedurePlan) GoString() string { return plan.String() }
 
 func (p Procedure) compile() (Procedure, error) {
 	fail := func(err error) (Procedure, error) {
@@ -72,16 +116,13 @@ func (p Procedure) compile() (Procedure, error) {
 			return fail(err)
 		}
 	}
-	if err := validateCaptureOrder(p.Steps); err != nil {
-		return fail(err)
-	}
 	signatures, err := (StepEvidence{p.Success, p.Failure}).compile()
 	if err != nil {
 		return fail(err)
 	}
 	p.Success, p.Failure = signatures.Success, signatures.Failure
 	hasSuccess := len(p.Success) > 0
-	if len(p.Evidence) > 0 {
+	if p.Evidence != nil {
 		compiled := make(map[int]StepEvidence, len(p.Evidence))
 		for i, step := range p.Evidence {
 			if i < 0 || i >= len(p.Steps) {
@@ -102,7 +143,7 @@ func (p Procedure) compile() (Procedure, error) {
 
 func (e StepEvidence) compile() (StepEvidence, error) {
 	var err error
-	if e.Success, err = compileSigs(e.Success); err != nil {
+	if e.Success, err = compileSignatures(e.Success, true); err != nil {
 		return StepEvidence{}, err
 	}
 	for _, sig := range e.Success {
@@ -114,25 +155,35 @@ func (e StepEvidence) compile() (StepEvidence, error) {
 	return e, err
 }
 
-func (p Procedure) prepare(gr *graph) (Procedure, error) {
-	p, err := p.compile()
-	if err != nil {
-		return Procedure{}, failure.Wrap(failure.CodeInvalid, "terminal: procedure", err)
+// ValidateProcedurePlan checks all declared modes without acquiring the
+// session, invoking policies or performing any I/O.
+func (s *Session) ValidateProcedurePlan(plan ProcedurePlan) error {
+	if len(plan.procedure.Steps) == 0 {
+		return failure.New(failure.CodeInvalid, "terminal: procedure")
 	}
-	for _, cmd := range p.Steps {
-		if err := gr.validateModes(cmd); err != nil {
-			return Procedure{}, err
+	for _, cmd := range plan.procedure.Steps {
+		if err := s.c.graph.validateModes(cmd); err != nil {
+			return err
 		}
 	}
-	return p, nil
+	return nil
 }
 
-// Execute runs the steps in order and returns a receipt only on affirmative evidence.
-// A later cleanup failure preserves the affirmative receipt. An unanswered
-// command is included only if its own write entered the transport.
-func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err error) {
-	p, err = p.prepare(s.c.graph)
+// Execute compiles and runs a procedure. A later cleanup failure preserves
+// the affirmative receipt. An unanswered command is included only if its
+// own write entered the transport.
+func (s *Session) Execute(ctx context.Context, p Procedure) (Receipt, error) {
+	plan, err := p.Compile()
 	if err != nil {
+		return Receipt{}, failure.Wrap(failure.CodeInvalid, "terminal: procedure", err)
+	}
+	return s.ExecutePlan(ctx, plan)
+}
+
+// ExecutePlan runs an immutable plan with fresh capture bindings, receipts
+// and deadlines. Each dispatch still checks the live mode and send guard.
+func (s *Session) ExecutePlan(ctx context.Context, plan ProcedurePlan) (Receipt, error) {
+	if err := s.ValidateProcedurePlan(plan); err != nil {
 		return Receipt{}, err
 	}
 	release, err := s.acquire()
@@ -140,63 +191,113 @@ func (s *Session) Execute(ctx context.Context, p Procedure) (rec Receipt, err er
 		return Receipt{}, err
 	}
 	defer release()
-	rec.Procedure = p.Name
-	var all strings.Builder
-	hasLines := false
-	var landingErr error
-	var evidence Reason
-	var values map[string]string
-	caps := newCaptures(p.Steps)
-	lastRequired := p.lastRequiredStep()
-	defer func() {
-		rec.publishValues(p, caps.values, values)
-	}()
-	for i, cmd := range p.Steps {
-		if cmd.Text, err = caps.expand(cmd.Text); err != nil {
-			return rec, failure.Wrap(failure.CodeUnconfirmed, "terminal: "+p.Name, err).Because(string(ReasonNoCapture))
+	for i := range plan.procedure.Steps {
+		if err := s.protectReplies(plan.procedure.Steps[i].Rules); err != nil {
+			return Receipt{}, err
 		}
-		forgetOutputs(caps.values, cmd.Capture)
+	}
+	run := procedureRun{
+		plan:    &plan,
+		caps:    captures{names: plan.names, values: make(map[string]string)},
+		receipt: Receipt{Procedure: plan.procedure.Name},
+	}
+	err = run.execute(ctx, s)
+	// A later cleanup failure can coexist with an affirmative receipt.
+	// Cross-step groups cannot be attributed to individual sensitive lines.
+	if run.receipt.Evidence != "" && !plan.sensitive {
+		run.receipt.Values = run.caps.values
+		maps.Copy(run.receipt.Values, run.values)
+	}
+	return run.receipt, err
+}
+
+// A run owns its mutable state. A transcript is built only when the
+// declaration requires evidence spanning more than one response.
+type procedureRun struct {
+	plan     *ProcedurePlan
+	caps     captures
+	receipt  Receipt
+	values   map[string]string
+	all      strings.Builder
+	hasLines bool
+}
+
+func (run *procedureRun) execute(ctx context.Context, s *Session) error {
+	p := run.plan.procedure
+	var landingErr error
+	for i, cmd := range p.Steps {
+		text, err := run.caps.expand(cmd.Text)
+		if err != nil {
+			return failure.Wrap(failure.CodeUnconfirmed, "terminal: "+p.Name, err).Because(string(ReasonNoCapture))
+		}
+		cmd.Text = text
+		forgetOutputs(run.caps.values, cmd.Capture)
 		r, err := s.run(ctx, cmd)
 		if err == nil || r.Verdict == Unanswered {
-			rec.Responses = append(rec.Responses, cmd.project(r))
+			run.receipt.Responses = append(run.receipt.Responses, r.Response)
 		}
 		if err != nil {
-			return rec, err
+			return err
 		}
-		// Preserve the public cross-step contract, including empty body lines.
-		// Procedures with only step evidence never build or rescan a transcript.
-		if len(p.Success)+len(p.Failure) > 0 {
-			appendLines(&all, &hasLines, r.Body)
-			if sig, ok := match(p.Failure, all.String()); ok {
-				return rec, failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(sig.Reason))
-			}
+		if err := run.observe(s, i, r); err != nil {
+			return err
 		}
-		reason, captured, err := p.checkStep(i, r, caps)
-		if err != nil {
-			return rec, err
-		}
-		if i == lastRequired {
-			rec.Evidence, rec.SentAt, rec.AcknowledgedAt = reason, r.Started, r.Started.Add(r.Duration)
-			values = captured
-		}
-		// Keep the already observed positive proof even when the mode
-		// changed. No later step may silently open another candidate.
+		// Keep existing proof if the mode changed, but never navigate
+		// back into a new candidate to execute a subsequent step.
 		if landingErr = s.checkMode(cmd.ExpectMode); landingErr != nil && i != len(p.Steps)-1 {
-			return rec, landingErr
+			return landingErr
 		}
 	}
 	if len(p.Success) > 0 {
-		evidence, values = findEvidence(p.Success, all.String())
-		if evidence == "" {
+		reason, values := s.evidence(run.all.String()).success(p.Success)
+		if reason == "" {
 			if landingErr != nil {
-				return rec, landingErr
+				return landingErr
 			}
-			return rec, p.unconfirmed()
+			return p.unconfirmed()
 		}
-		last := rec.Responses[len(rec.Responses)-1]
-		rec.Evidence, rec.SentAt, rec.AcknowledgedAt = evidence, rec.Responses[0].Started, last.Started.Add(last.Duration)
+		rs := run.receipt.Responses
+		run.confirm(reason, values, rs[0].Started, rs[len(rs)-1])
 	}
-	return rec, landingErr
+	return landingErr
+}
+
+func (run *procedureRun) observe(s *Session, i int, r commandResult) error {
+	p := run.plan.procedure
+	if len(p.Success)+len(p.Failure) > 0 {
+		appendLines(&run.all, &run.hasLines, r.body)
+		if sig, ok := match(p.Failure, run.all.String()); ok {
+			return failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(sig.Reason))
+		}
+	}
+	step := p.Evidence[i]
+	var body evidenceText
+	if len(step.Success)+len(step.Failure)+len(p.Steps[i].Capture) > 0 {
+		body = s.evidence(strings.Join(r.body, "\n"))
+	}
+	if err := p.checkResponse(step, r.Response, body.text); err != nil {
+		return err
+	}
+	if sigs := p.Steps[i].Capture; len(sigs) > 0 && !run.caps.take(sigs, body) {
+		return failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoCapture))
+	}
+	if len(step.Success) > 0 {
+		reason, values := body.success(step.Success)
+		if reason == "" {
+			return p.unconfirmed()
+		}
+		if i == run.plan.lastRequired {
+			run.confirm(reason, values, r.Started, r.Response)
+		}
+	}
+	return nil
+}
+
+func (run *procedureRun) confirm(reason Reason, values map[string]string, started time.Time, last Response) {
+	run.receipt.Evidence = reason
+	run.receipt.SentAt = started
+	run.receipt.AcknowledgedAt = last.Started.Add(last.Duration)
+	run.values = values
 }
 
 // Cross-step success requires the complete transcript. Otherwise the
@@ -213,27 +314,9 @@ func (p Procedure) lastRequiredStep() int {
 	return last
 }
 
-func (p Procedure) checkStep(i int, r Response, caps *captures) (Reason, map[string]string, error) {
-	step := p.Evidence[i]
-	if err := p.checkResponse(step, r); err != nil {
-		return "", nil, err
-	}
-	if sigs := p.Steps[i].Capture; len(sigs) > 0 && !caps.take(sigs, r.Text()) {
-		return "", nil, failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoCapture))
-	}
-	if len(step.Success) == 0 {
-		return "", nil, nil
-	}
-	reason, values := findEvidence(step.Success, r.Text())
-	if reason == "" {
-		return "", nil, p.unconfirmed()
-	}
-	return reason, values, nil
-}
-
-func (p Procedure) checkResponse(step StepEvidence, r Response) error {
+func (p Procedure) checkResponse(step StepEvidence, r Response, body string) error {
 	if len(step.Failure) > 0 {
-		if sig, ok := match(step.Failure, r.Text()); ok {
+		if sig, ok := match(step.Failure, body); ok {
 			return failure.New(failure.CodeRejected, "terminal: "+p.Name).Because(string(sig.Reason))
 		}
 	}
@@ -247,26 +330,6 @@ func (p Procedure) unconfirmed() error {
 	return failure.New(failure.CodeUnconfirmed, "terminal: "+p.Name).Because(string(ReasonNoEvidence))
 }
 
-func findEvidence(signatures []Signature, text string) (Reason, map[string]string) {
-	for _, sig := range signatures {
-		m := sig.re.FindStringSubmatch(text)
-		if len(m) == 0 || m[0] == "" {
-			continue
-		}
-		var values map[string]string
-		for i, name := range sig.re.SubexpNames() {
-			if name != "" && m[i] != "" {
-				if values == nil {
-					values = make(map[string]string)
-				}
-				values[name] = m[i]
-			}
-		}
-		return sig.Reason, values
-	}
-	return "", nil
-}
-
 // appendLines preserves empty lines across consecutive procedure responses.
 func appendLines(out *strings.Builder, hasLines *bool, lines []string) {
 	for _, line := range lines {
@@ -276,14 +339,4 @@ func appendLines(out *strings.Builder, hasLines *bool, lines []string) {
 		out.WriteString(line)
 		*hasLines = true
 	}
-}
-
-// Captured values from a cross-step signature cannot be attributed to
-// individual steps. Keep them private if any contributing step was sensitive.
-func (r *Receipt) publishValues(p Procedure, captured, values map[string]string) {
-	if r.Evidence == "" || slices.ContainsFunc(p.Steps, func(cmd Command) bool { return cmd.Sensitive }) {
-		return
-	}
-	r.Values = maps.Clone(captured)
-	maps.Copy(r.Values, values)
 }

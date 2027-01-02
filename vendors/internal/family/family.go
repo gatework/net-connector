@@ -150,9 +150,12 @@ func Command(text string, timeout time.Duration) terminal.Command {
 // server address, file name, VRF or interface.
 func Token(s string) bool { return terminal.SafeWord(s) }
 
-// ValidateExport checks the words an export command embeds.
-func ValidateExport(server, file string, extra ...string) error {
-	if !Token(server) || !Token(file) {
+// ValidateExport checks the transfer deadline and words embedded in the command.
+func ValidateExport(export driver.Export, extra ...string) error {
+	if export.Timeout < 0 {
+		return fmt.Errorf("negative export timeout")
+	}
+	if !Token(export.Server) || !Token(export.File) {
 		return fmt.Errorf("%w: export server and file must be single safe words", driver.ErrUnsupported)
 	}
 	for _, e := range extra {
@@ -182,11 +185,51 @@ func Clean(body []string, drop ...*regexp.Regexp) string {
 	return strings.Join(out, "\n")
 }
 
-// FileSent is the generic evidence of a completed upload.
+// UploadFile accepts proof only from the upload command. An earlier query
+// can report past transfers, but a failure there must still stop the procedure.
+func UploadFile(preparation []terminal.Command, upload terminal.Command) terminal.Procedure {
+	return terminal.Procedure{
+		Name:     "export",
+		Steps:    append(preparation, upload),
+		Evidence: map[int]terminal.StepEvidence{len(preparation): {Success: FileSent()}},
+		Failure:  FileFailed(),
+	}
+}
+
+const (
+	transferLine = `(?im)^[ \t]*(?:TFTP:[ \t]*)?`
+	countUnits   = `[ \t]+bytes?[ \t]+(?:sent|copied)`
+	byteCount    = `0*(?P<bytes>[1-9][0-9]*)`
+	elapsed      = `[ \t]+in[ \t]+[0-9]+(?:\.[0-9]+)?[ \t]+sec(?:ond)?(?:s|\(s\))?`
+)
+
+// UploadProof binds repeated reports of the same upload to one result.
+func UploadProof(pattern string) terminal.Signature {
+	return terminal.Signature{Reason: "file_sent", Pattern: pattern, ConsistentLines: true}
+}
+
+// SentBytes recognizes the "Sent N bytes" status used by PAN-OS and CNOS.
+func SentBytes(requireTime bool) terminal.Signature {
+	duration := elapsed
+	if !requireTime {
+		duration = `(?:` + elapsed + `)?`
+	}
+	return UploadProof(`(?i)^[ \t]*Sent[ \t]+` + byteCount + `[ \t]+bytes` + duration + `\.?[ \t]*$`)
+}
+
+// FileSent requires a complete status line. Devices may also report elapsed
+// time and the transfer rate after the byte count.
 func FileSent() []terminal.Signature {
+	const (
+		duration = `(?:` + elapsed + `)?`
+		rate     = `(?:[ \t]+\([0-9]+(?:\.[0-9]+)?[ \t]+bytes?/sec\))?`
+		action   = `(?:File[ \t]+)?(?:transfer(?:red)?|upload(?:ed|ing the file)?)(?:[ \t]+(?:is|was|the file))?`
+		success  = `[ \t]+(?:success(?:ful(?:ly)?)?|succeeded|completed?)`
+		end      = `[.!]?[ \t]*$`
+	)
 	return []terminal.Signature{
-		terminal.Sig("file_sent", `(?im)^\s*(?:TFTP:\s*)?(?P<bytes>[1-9]\d*)\s+bytes?\s+(?:sent|copied)\b`),
-		terminal.Sig("file_sent", `(?im)^\s*(?:File\s+)?(?:transfer(?:red)?|upload(?:ed|ing the file)?)(?:\s+(?:is|was|the file))?\s+(?:success(?:ful(?:ly)?)?|succeeded|complete(?:d)?)`),
+		UploadProof(transferLine + byteCount + countUnits + duration + rate + end),
+		terminal.Sig("file_sent", `(?im)^[ \t]*`+action+success+end),
 	}
 }
 
@@ -200,7 +243,10 @@ func FileFailed() []terminal.Signature {
 		terminal.Sig("transfer_timeout", procedureDiagnostic+`(?:timed? ?out|timeout was reached|no response from)\b`),
 		terminal.Sig("transfer_refused", procedureDiagnostic+`(?:connection refused|can'?t connect|failed to connect|unreachable)\b`),
 		terminal.Sig("file_missing", procedureDiagnostic+`(?:no such file|file (?:does )?not exist)\b`),
-		terminal.Sig("transfer_failed", `(?im)^[ \t]*(?:%[ \t]*Error\b|Error:|failed to (?:put|upload|send)\b|transfer failed\b)`),
+		terminal.Sig("transfer_failed", transferLine+`(?:%[ \t]*Error\b|Error:|failed to (?:put|upload|send)\b)`),
+		terminal.Sig("transfer_failed", transferLine+`(?:file )?(?:transfer|upload|copy) (?:failed|completed? with errors?)\b`),
+		terminal.Sig("transfer_failed", transferLine+`(?:0+`+countUnits+`|Sent[ \t]+0+[ \t]+bytes?)\b`),
+		terminal.Sig("transfer_failed", transferLine+`(?:[0-9]+`+countUnits+`|Sent[ \t]+[0-9]+[ \t]+bytes?)[ \t]+with[ \t]+errors?\b`),
 	}
 }
 

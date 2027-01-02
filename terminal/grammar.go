@@ -88,7 +88,11 @@ const (
 type Signature struct {
 	Reason  Reason
 	Pattern string
-	re      *regexp.Regexp
+	// ConsistentLines opts a procedure success signature into whole-line
+	// matching. All such signatures with the same reason must yield the
+	// same named values across the response, or success is unconfirmed.
+	ConsistentLines bool `json:",omitempty"`
+	re              *regexp.Regexp
 }
 
 // Sig declares a signature.
@@ -262,6 +266,8 @@ func (g Grammar) Validate() error {
 // RecordedResponse classifies an already decoded command body using the same
 // rejection, warning and asynchronous message rules as a live response. A
 // remaining pager marker means the capture cannot establish completeness.
+// MaxOutput counts the supplied bytes and one LF between lines, before
+// filtering. An absent echo or prompt contributes no bytes.
 func (g Grammar) RecordedResponse(cmd Command, body []string) (Response, error) {
 	cmd, err := cmd.compile()
 	if err != nil {
@@ -270,6 +276,16 @@ func (g Grammar) RecordedResponse(cmd Command, body []string) (Response, error) 
 	c, err := g.compile()
 	if err != nil {
 		return Response{}, err
+	}
+	if cmd.MaxOutput > 0 {
+		// Subtract from the limit to avoid overflowing int on repeated lines.
+		remaining := cmd.MaxOutput - int64(max(0, len(body)-1))
+		for _, line := range body {
+			if int64(len(line)) > remaining {
+				return Response{}, outputLimit()
+			}
+			remaining -= int64(len(line))
+		}
 	}
 	for _, pager := range g.Pager {
 		// A decoded marker occupies its own line. Configuration descriptions
@@ -304,6 +320,9 @@ func (g Grammar) validateActions() error {
 }
 
 func (g Grammar) compile() (*compiled, error) {
+	if g.Login.Timeout < 0 {
+		return nil, fmt.Errorf("terminal: negative login timeout")
+	}
 	if len(g.Prompts) == 0 {
 		return nil, fmt.Errorf("terminal: grammar has no prompts")
 	}
@@ -381,12 +400,23 @@ func compileAll(exprs []string) ([]*regexp.Regexp, error) {
 }
 
 func compileSigs(in []Signature) ([]Signature, error) {
+	return compileSignatures(in, false)
+}
+
+func compileSignatures(in []Signature, procedureSuccess bool) ([]Signature, error) {
 	out := slices.Clone(in)
 	for i := range out {
 		if out[i].Reason == "" {
 			return nil, fmt.Errorf("terminal: signature %q has no reason", out[i].Pattern)
 		}
-		re, err := regexp.Compile(out[i].Pattern)
+		pattern := out[i].Pattern
+		if out[i].ConsistentLines {
+			if !procedureSuccess {
+				return nil, fmt.Errorf("terminal: signature %s requires procedure success evidence", out[i].Reason)
+			}
+			pattern = `\A(?:` + pattern + `)\z`
+		}
+		re, err := regexp.Compile(pattern)
 		if err != nil {
 			return nil, fmt.Errorf("terminal: signature %s: %w", out[i].Reason, err)
 		}

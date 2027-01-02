@@ -2,9 +2,12 @@ package connector_test
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
@@ -16,17 +19,19 @@ import (
 // The device can acknowledge its upload before the spool commit completes.
 type delayedUpload struct {
 	peer                netip.Addr
+	file                string
+	onDelivery          func()
 	waits, cancels      int
 	delivered, released bool
 }
 
 func (*delayedUpload) Address() string { return "192.0.2.9" }
 func (u *delayedUpload) Reserve(_ string, peer netip.Addr) (transfer.Reservation, error) {
-	u.peer = peer
+	u.peer, u.file = peer, "sw1-1.cfg"
 	return u, nil
 }
-func (*delayedUpload) File() string { return "sw1-1.cfg" }
-func (u *delayedUpload) Cancel()    { u.cancels++ }
+func (u *delayedUpload) File() string { return u.file }
+func (u *delayedUpload) Cancel()      { u.cancels++ }
 func (u *delayedUpload) Wait(context.Context) (transfer.Receipt, error) {
 	u.waits++
 	if u.released {
@@ -36,6 +41,9 @@ func (u *delayedUpload) Wait(context.Context) (transfer.Receipt, error) {
 		return transfer.Receipt{}, context.DeadlineExceeded
 	}
 	u.delivered = true
+	if u.onDelivery != nil {
+		u.onDelivery()
+	}
 	return transfer.Receipt{File: u.File(), Path: "spool", Peer: u.peer, Bytes: 19}, nil
 }
 func (u *delayedUpload) Release() error {
@@ -88,6 +96,91 @@ func TestBackupCanSettleLateReceiptAfterClose(t *testing.T) {
 			if err := b.ReleaseReceipt(); err != nil || r.released {
 				t.Fatal("deleted the caller's file after handoff")
 			}
+		})
+	}
+}
+
+func TestBackupBindsReceiptToReservation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		late, wrongPeer bool
+	}{
+		{"changed filename", false, false},
+		{"late changed filename", true, false},
+		{"late changed peer", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := &delayedUpload{}
+			if !tc.late {
+				r.waits = 1
+			}
+			r.onDelivery = func() {
+				// The device already received the original destination.
+				if tc.wrongPeer {
+					r.peer = r.peer.Next()
+				} else {
+					r.file = "sw1-2.cfg"
+				}
+			}
+			d := tftpDialer(t, r, iosExport("19"))
+			var b connector.Backup
+			op, closeErr := d.Open(t.Context(), dev("cisco_ios"), func(ctx context.Context, s *connector.Session) error {
+				var err error
+				b, err = s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
+				return err
+			})
+			want := "receipt_mismatch"
+			if tc.late {
+				want = "not_received"
+			}
+			if code(op) != failure.CodeUnconfirmed || failure.Reason(op) != want || closeErr != nil || b.Device == nil || b.Text != "" || (b.Received == nil) != tc.late {
+				t.Fatalf("backup: %v, close: %v", op, closeErr)
+			}
+			got, err := b.WaitReceipt(t.Context())
+			if code(err) != failure.CodeUnconfirmed || failure.Reason(err) != "receipt_mismatch" || got.Path != "spool" {
+				t.Fatalf("receipt: %+v, %v", got, err)
+			}
+			if err := b.ReleaseReceipt(); err != nil || r.released {
+				t.Fatal("caller lost ownership of the file")
+			}
+		})
+	}
+}
+
+func TestBackupInterruptedAfterReceipt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  failure.Code
+	}{
+		{"cancel", context.Canceled, failure.CodeCancelled},
+		{"deadline", context.DeadlineExceeded, failure.CodeTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				r := &delayedUpload{waits: 1}
+				d := tftpDialer(t, r, iosExport("19"))
+				op, closeErr := d.Open(t.Context(), dev("cisco_ios"), func(ctx context.Context, s *connector.Session) error {
+					ctx, cancel := context.WithTimeout(ctx, time.Minute)
+					defer cancel()
+					r.onDelivery = cancel
+					if tc.want == failure.CodeTimeout {
+						r.onDelivery = func() { <-ctx.Done() }
+					}
+					b, err := s.Backup(ctx, connector.BackupOptions{Via: connector.ViaTFTP})
+					if b.Device == nil || b.Received == nil || b.Text != "" {
+						t.Fatal("interrupted read should retain both receipts and no content")
+					}
+					return err
+				})
+				if code(op) != tc.want || !errors.Is(op, tc.cause) || closeErr != nil {
+					t.Fatalf("backup: %v, close: %v", op, closeErr)
+				}
+			})
 		})
 	}
 }

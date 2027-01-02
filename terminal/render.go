@@ -222,15 +222,22 @@ func (s *Session) remember(v secret.Secret) {
 	s.redactor = secret.NewRedactor(0, s.secrets...)
 }
 
-func (s *Session) response(cmd Command, raw, prompt string) Response {
-	r, _, _ := s.boundedResponse(cmd, raw, prompt, math.MaxInt, false)
-	return r
+// commandResult keeps the actual device lines private to the dialogue.
+// Only Response may leave the terminal or be stored in a receipt.
+type commandResult struct {
+	Response
+	body []string
 }
 
-func (s *Session) boundedResponse(cmd Command, raw, prompt string, limit int, original bool) (Response, int, error) {
+func (s *Session) response(cmd Command, raw, prompt string) Response {
+	r, _, _ := s.boundedResponse(cmd, raw, prompt, math.MaxInt, false)
+	return r.Response
+}
+
+func (s *Session) boundedResponse(cmd Command, raw, prompt string, limit int, original bool) (commandResult, int, error) {
 	text, enc, err := decodeWithin(raw, limit)
 	if err != nil {
-		return Response{}, 0, err
+		return commandResult{}, 0, err
 	}
 	if s.o.Charset != nil {
 		enc = charsetName(s.o.Charset)
@@ -243,7 +250,7 @@ func (s *Session) boundedResponse(cmd Command, raw, prompt string, limit int, or
 	if !cmd.Sensitive {
 		resp.Raw, err = transcript(lines, prompt, limit)
 		if err != nil {
-			return Response{}, 0, err
+			return commandResult{}, 0, err
 		}
 	}
 	if len(lines) > 0 && s.echoes(lines[0], cmd) {
@@ -252,21 +259,39 @@ func (s *Session) boundedResponse(cmd Command, raw, prompt string, limit int, or
 	// Classification always sees the actual reply. A credential coinciding
 	// with an error signature must never turn rejection into acceptance.
 	resp = s.c.classifyBody(cmd, resp, lines)
-	if !original {
-		resp.Raw = s.redactor.Redact(resp.Raw)
-		resp.Prompt = s.redactor.Redact(resp.Prompt)
-		for i, line := range resp.Body {
-			resp.Body[i] = s.redactor.Redact(line)
-		}
+	result := commandResult{Response: cmd.project(resp), body: resp.Body}
+	if !original && !cmd.Sensitive {
+		result.Raw = s.redactor.Redact(resp.Raw)
+		result.Prompt = s.redactor.Redact(resp.Prompt)
+		result.Body = s.publicBody(resp.Body)
 	}
-	size := len(resp.Raw)
+	size := len(result.Raw)
 	if cmd.Sensitive {
 		size = max(len(text), bodySize(resp.Body))
 	}
 	if size > limit {
-		return Response{}, 0, outputLimit()
+		return commandResult{}, 0, outputLimit()
 	}
-	return resp, size, nil
+	return result, size, nil
+}
+
+// Most replies contain no credential. Share their lines and detach the
+// public slice only on the first replacement.
+func (s *Session) publicBody(lines []string) []string {
+	if s.redactor.Empty() {
+		return lines
+	}
+	for i, line := range lines {
+		if masked := s.redactor.Redact(line); masked != line {
+			out := slices.Clone(lines)
+			out[i] = masked
+			for j := i + 1; j < len(lines); j++ {
+				out[j] = s.redactor.Redact(lines[j])
+			}
+			return out
+		}
+	}
+	return lines
 }
 
 func bodySize(lines []string) int {
@@ -289,11 +314,7 @@ func (c *compiled) classifyBody(cmd Command, resp Response, lines []string) Resp
 			resp.Notices = append(resp.Notices, Issue{Reason: ReasonAsync, Line: len(resp.Body) + 1})
 			continue
 		}
-		bodyLine := l
-		if cmd.Sensitive {
-			bodyLine = strings.ReplaceAll(l, cmd.Text, secret.Mask)
-		}
-		resp.Body = append(resp.Body, bodyLine)
+		resp.Body = append(resp.Body, l)
 		if sg, ok := matchAny(l, c.errors, cmd.Fail); ok {
 			resp.Issues = append(resp.Issues, Issue{Reason: sg.Reason, Line: len(resp.Body)})
 		} else if sg, ok := match(c.warnings, l); ok {

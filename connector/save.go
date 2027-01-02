@@ -23,11 +23,12 @@ func SaveDigest(d driver.Driver) (evidence.Digest, error) {
 	if !ok {
 		return "", failure.New(failure.CodeUnsupported, "connector: save")
 	}
-	p := freeze(sv.SaveProcedure())
+	platform := d.Platform()
+	p := sv.SaveProcedure()
 	if err := p.Validate(); err != nil {
 		return "", failure.Wrap(failure.CodeInvalid, "connector: save procedure", err)
 	}
-	return saveDigest(d.Platform(), p)
+	return saveDigest(platform, p)
 }
 
 func saveDigest(platform string, p terminal.Procedure) (evidence.Digest, error) {
@@ -65,22 +66,33 @@ func (s *Session) CheckSave(ctx context.Context, approved evidence.Digest) (err 
 		return err
 	}
 	defer func() { done(err) }()
-	plan, err := s.planSave(ctx)
-	if err != nil {
-		return err
-	}
-	return s.checkSaveDigest(plan, approved)
+	_, err = s.planSave(ctx, approved)
+	return err
 }
 
-func (s *Session) checkSaveDigest(plan *procedurePlan, approved evidence.Digest) error {
-	actual, err := saveDigest(s.drv.Platform(), plan.procedure)
+// Both the digest and the compiled plan come from the same declaration,
+// before any policy can run. Keep the v1 encoding of the original fields.
+func (s *Session) planSave(ctx context.Context, approved evidence.Digest) (*procedurePlan, error) {
+	sv, ok := driver.As[driver.Saver](s.drv)
+	if !ok {
+		return nil, failure.New(failure.CodeUnsupported, "connector: save")
+	}
+	platform := s.drv.Platform()
+	p := sv.SaveProcedure()
+	compiled, err := s.compileProcedure(p)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if approved != actual {
-		return failure.New(failure.CodeDrifted, "connector: save").Because("procedure_changed")
+	if approved != "" {
+		actual, err := saveDigest(platform, p)
+		if err != nil {
+			return nil, err
+		}
+		if approved != actual {
+			return nil, failure.New(failure.CodeDrifted, "connector: save").Because("procedure_changed")
+		}
 	}
-	return nil
+	return s.reviewProcedure(ctx, OpSave, compiled, true)
 }
 
 // SaveReviewed executes the exact procedure identified by approved. After
@@ -95,19 +107,16 @@ func (s *Session) SaveReviewed(ctx context.Context, approved evidence.Digest, be
 }
 
 func (s *Session) save(ctx context.Context, approved evidence.Digest, beforeSend func(context.Context) error) (receipt ops.SaveReceipt, err error) {
-	ctx, done, err := s.acquire(ctx, OpSave, false)
+	ctx, done, err := s.acquireOp(ctx, &operation{kind: OpSave, save: true}, false)
 	if err != nil {
 		return receipt, err
 	}
 	defer func() { done(err) }()
-	plan, err := s.planSave(ctx)
+	plan, err := s.planSave(ctx, approved)
 	if err != nil {
 		return receipt, err
 	}
 	if beforeSend != nil {
-		if err := s.checkSaveDigest(plan, approved); err != nil {
-			return receipt, err
-		}
 		current(ctx).beforeSend = beforeSend
 	}
 	stage, err := s.executeStage(ctx, plan)

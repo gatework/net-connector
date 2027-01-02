@@ -37,9 +37,9 @@ func (d *Dialer) Detect(ctx context.Context, dev device.Device) (platform string
 		return "", err
 	}
 	defer func() {
-		closeErr := s.disconnect(ctx)
-		s.emit(ctx, outcome(SessionClosed, closeErr))
-		err = errors.Join(err, closeErr)
+		s.disconnect(ctx, nil)
+		s.emit(ctx, outcome(SessionClosed, s.closeErr))
+		err = errors.Join(err, s.closeErr)
 	}()
 	return s.detect(ctx, drivers)
 }
@@ -51,7 +51,7 @@ func (s *Session) detect(ctx context.Context, drivers []driver.Driver) (string, 
 			probes = append(probes, dt.DetectProbe())
 		}
 	}
-	if err := s.review(ctx, steps(readCommands(probes))); err != nil {
+	if err := s.review(ctx, commandList{steps: readCommands(probes)}); err != nil {
 		return "", err
 	}
 	for _, probe := range probes {

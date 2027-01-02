@@ -18,8 +18,14 @@ func (PANOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	if !e.TFTP() || e.File != "" && e.File != runningFile {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
-	if err := family.ValidateExport(e.Server, runningFile); err != nil {
+	e.File = runningFile
+	if err := family.ValidateExport(e); err != nil {
 		return terminal.Procedure{}, err
 	}
-	return terminal.Procedure{Name: "export", Steps: []terminal.Command{{Text: "tftp export configuration to " + e.Server + " from " + runningFile, Timeout: e.Timeout}}, Success: []terminal.Signature{terminal.Sig("file_sent", `(?im)^\s*Sent (?P<bytes>[1-9][0-9]*) bytes(?:[^\r\n]*)$`)}, Failure: family.FileFailed()}, nil
+	return terminal.Procedure{
+		Name:    "export",
+		Steps:   []terminal.Command{{Text: "tftp export configuration to " + e.Server + " from " + runningFile, Timeout: e.Timeout}},
+		Success: []terminal.Signature{family.SentBytes(false)},
+		Failure: family.FileFailed(),
+	}, nil
 }

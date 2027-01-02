@@ -1,9 +1,11 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/netops/v2/capture"
@@ -96,11 +98,29 @@ func (p ConfigPlan) VerifyOutput(ctx context.Context, o capture.Output) (string,
 	if err != nil {
 		return "", err
 	}
+	// Body already removes a bare command. Only the original first line
+	// can be an echo prefixed by the prompt seen before the command.
+	if len(lines) > 0 && lines[0].Number == 1 && recordedEcho(o, lines[0].Text) {
+		lines = lines[1:]
+	}
 	body := make([]string, len(lines))
 	for i, line := range lines {
 		body[i] = line.Text
 	}
 	return p.Verify(o.Command, o.Prompt, body)
+}
+
+func recordedEcho(o capture.Output, first string) bool {
+	prefix, ok := strings.CutSuffix(strings.TrimSpace(first), strings.TrimSpace(o.Command))
+	if !ok {
+		return false
+	}
+	var before string
+	if o.RecordedPrompts != nil {
+		before = strings.TrimSpace(o.RecordedPrompts.Before)
+	}
+	prompt := cmp.Or(before, strings.TrimSpace(o.Prompt))
+	return prompt != "" && strings.TrimSpace(prefix) == prompt
 }
 
 // CleanConfig accepts only the complete, ordered responses from this live

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
@@ -14,6 +17,45 @@ import (
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/secret"
 )
+
+func TestExportRejectsNegativeTimeoutBeforePreparation(t *testing.T) {
+	t.Parallel()
+	err := open(t, "h3c", slices.Clone(h3cLogin), func(ctx context.Context, s *connector.Session) error {
+		rec, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "core.cfg", Timeout: -1})
+		if len(rec.Responses) != 0 || !s.Healthy() {
+			t.Fatal("invalid timeout changed session or device")
+		}
+		return err
+	})
+	if code(err) != failure.CodeInvalid {
+		t.Fatalf("invalid timeout: %v", err)
+	}
+}
+
+func TestExportBoundsOnlyTransfer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// The startup query is slower than the transfer's entire budget.
+		script := append(slices.Clone(h3cLogin),
+			step{Want: "display startup\n", Wait: 1500 * time.Millisecond, Send: "Next main startup saved-configuration file: flash:/startup.cfg\r\n<core-1>"},
+			step{Want: "tftp 192.0.2.9 put flash:/startup.cfg core.cfg\n"},
+		)
+		op, closed := dialer(t, script).Open(t.Context(), dev("h3c"), func(ctx context.Context, s *connector.Session) error {
+			rec, err := s.Export(ctx, driver.Export{Server: "192.0.2.9", File: "core.cfg", Timeout: time.Second})
+			if len(rec.Responses) != 2 || !rec.Responses[0].OK() {
+				t.Fatalf("missing preparation: %v", err)
+			}
+			transfer := rec.Responses[1]
+			if !transfer.Sent || transfer.Verdict != terminal.Unanswered || transfer.Duration != time.Second || s.Healthy() {
+				t.Fatalf("sent=%t verdict=%v duration=%v healthy=%t", transfer.Sent, transfer.Verdict, transfer.Duration, s.Healthy())
+			}
+			return err
+		})
+		if code(op) != failure.CodeTimeout || closed != nil {
+			t.Fatalf("export: %v, close: %v", op, closed)
+		}
+	})
+}
 
 func TestJunosRemoteExportPasswordIsScopedAndMasked(t *testing.T) {
 	password := "transfer-secret"
@@ -64,8 +106,14 @@ func TestAdditionalNativeExports(t *testing.T) {
 		t.Run(tt.platform, func(t *testing.T) {
 			type response struct{ name, output, reason string }
 			cases := []response{{"confirmed", tt.success, ""}, {"prompt_only", "", string(terminal.ReasonNoEvidence)}}
+			if strings.HasPrefix(tt.success, "Sent ") {
+				cases = append(cases,
+					response{"partial report", "Sent 120 bytes before interruption", string(terminal.ReasonNoEvidence)},
+					response{"invalid time", "Sent 120 bytes in 1..2 seconds.", string(terminal.ReasonNoEvidence)})
+			}
 			if wrong := strings.Replace(tt.success, tt.file, "other.cfg", 1); wrong != tt.success {
-				cases = append(cases, response{"wrong filename", wrong, "destination_mismatch"})
+				cases = append(cases, response{"wrong filename", wrong, "destination_mismatch"},
+					response{"conflicting filenames", tt.success + "\r\n" + wrong, string(terminal.ReasonNoEvidence)})
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {

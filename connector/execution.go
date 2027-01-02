@@ -9,8 +9,7 @@ import (
 // plan consumes a repeatable projection of an immutable input. Complete
 // all validation before handing even the first line to an application.
 func (s *Session) plan(ctx context.Context, commands commandList) error {
-	for i := range commands.count {
-		cmd := commands.at(i)
+	for _, cmd := range commands.all() {
 		if s.candidatePlatform {
 			if err := s.checkRaw(ctx, cmd); err != nil {
 				return err
@@ -27,13 +26,31 @@ func (s *Session) plan(ctx context.Context, commands commandList) error {
 }
 
 func (s *Session) review(ctx context.Context, commands commandList) error {
-	if commands.count == 0 || len(s.life.policies) == 0 {
+	if len(s.life.policies) == 0 || len(commands.lines)+len(commands.steps) == 0 {
 		return nil
 	}
 	filtered := callbackFor(ctx)
-	for i := range commands.count {
-		cmd := preview(commands.at(i))
+	for i, command := range commands.all() {
+		cmd := preview(command)
 		cmd.Step = i + 1
+		if err := s.reviewStep(ctx, filtered, cmd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A compiled dialogue only exposes the business commands visible to policy.
+type reviewedCommands interface {
+	Checks() []terminal.CommandCheck
+}
+
+func (s *Session) reviewChecks(ctx context.Context, plan reviewedCommands) error {
+	if len(s.life.policies) == 0 {
+		return nil
+	}
+	filtered := callbackFor(ctx)
+	for _, cmd := range plan.Checks() {
 		if err := s.reviewStep(ctx, filtered, cmd); err != nil {
 			return err
 		}
@@ -47,7 +64,7 @@ func (s *Session) reviewStep(ctx, filtered context.Context, cmd terminal.Command
 
 func (s *Session) op(ctx context.Context, kind OpKind, commands []terminal.Command, write bool, fn func(context.Context) error) error {
 	return s.perform(ctx, kind, write, func(ctx context.Context) error {
-		if err := s.plan(ctx, steps(commands)); err != nil {
+		if err := s.plan(ctx, commandList{steps: commands}); err != nil {
 			return err
 		}
 		return fn(ctx)

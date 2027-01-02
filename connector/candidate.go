@@ -57,11 +57,11 @@ func (s *Session) Candidate(ctx context.Context) (result *Candidate, err error) 
 	}
 	c := &Candidate{s: s, drv: cd}
 	p := cd.OpenCandidate()
-	_, err = s.candidateProcedure(ctx, OpCandidateOpen, p, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
+	_, err = s.candidateProcedure(ctx, OpCandidateOpen, p, func(ctx context.Context, p terminal.ProcedurePlan) (terminal.Receipt, error) {
 		if s.t.Configuring() {
 			return terminal.Receipt{}, failure.New(failure.CodeBusy, "connector: candidate").Because("already_configuring")
 		}
-		rec, err := s.t.Execute(ctx, p)
+		rec, err := s.t.ExecutePlan(ctx, p)
 		if err != nil {
 			return c.finish(rec, s.leave(ctx, err))
 		}
@@ -119,10 +119,13 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) (result [
 	err = c.s.op(ctx, OpCandidateLoad, cmds, true, func(ctx context.Context) error {
 		for i, cmd := range cmds {
 			r, err := c.s.t.Run(ctx, cmd)
-			out = appendLine(out, i, display[i], r, err)
 			if !c.s.t.Configuring() {
 				c.s.candidate = nil
-				return errors.Join(err, candidateModeError())
+				err = errors.Join(err, candidateModeError())
+			}
+			out = appendLine(out, i, display[i], r, err)
+			if r.Verdict == terminal.Rejected {
+				return errors.Join(rejectedBecause(r.Reason()), err)
 			}
 			if err != nil {
 				if !c.s.t.Healthy() {
@@ -130,16 +133,36 @@ func (c *Candidate) Load(ctx context.Context, lines ...change.Command) (result [
 				}
 				return err
 			}
-			if !r.OK() {
-				return rejectedBecause(r.Reason())
-			}
 		}
 		return nil
 	})
-	if err != nil && len(out) > 0 && c.s.candidate == c {
-		c.discardOnly = true
-	}
 	return out, err
+}
+
+// settleCandidate runs only after a business command entered the transport.
+// A policy can exit the goroutine before an error or receipt is returned.
+func (s *Session) settleCandidate(op *operation, err error) {
+	interrupted := op.interrupted.Load()
+	if op.kind == OpCandidateLoad {
+		if (err != nil || interrupted) && s.candidate != nil {
+			if s.t.Healthy() && s.t.Configuring() {
+				s.candidate.discardOnly = true
+			} else {
+				s.candidate = nil
+			}
+		}
+		return
+	}
+	if !interrupted {
+		return
+	}
+	if op.kind == OpCandidateOpen || op.kind == OpCandidateCommit || op.kind == OpCandidateDiscard ||
+		op.kind == OpCommit || op.kind == OpConfirm || op.kind == OpApply {
+		// The caller cannot determine ownership or the commit outcome.
+		// Disconnect without sending cleanup commands to a shared candidate.
+		s.candidate = nil
+		_ = s.t.Close()
+	}
 }
 
 // Commit checks and commits the candidate and ends it. With o.Confirm the
@@ -164,7 +187,7 @@ func (c *Candidate) Commit(ctx context.Context, o driver.CommitOptions) (result 
 	if err != nil {
 		return Commit{}, failure.Wrap(failure.CodeInvalid, "connector: candidate commit", err)
 	}
-	rec, err := c.s.candidateProcedure(ctx, OpCandidateCommit, p, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
+	rec, err := c.s.candidateProcedure(ctx, OpCandidateCommit, p, func(ctx context.Context, p terminal.ProcedurePlan) (terminal.Receipt, error) {
 		rec, err := c.s.executeCommit(ctx, p, o)
 		if err == nil || len(rec.Responses) > 0 {
 			err = c.s.leave(ctx, err)
@@ -190,8 +213,8 @@ func (c *Candidate) Discard(ctx context.Context) (err error) {
 		return nil
 	}
 	p := c.drv.DiscardCandidate()
-	_, err = c.s.candidateProcedure(ctx, OpCandidateDiscard, p, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
-		return c.finish(c.s.t.Execute(ctx, p))
+	_, err = c.s.candidateProcedure(ctx, OpCandidateDiscard, p, func(ctx context.Context, p terminal.ProcedurePlan) (terminal.Receipt, error) {
+		return c.finish(c.s.t.ExecutePlan(ctx, p))
 	})
 	return err
 }

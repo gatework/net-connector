@@ -338,13 +338,16 @@ func (s *Session) runCommit(ctx context.Context, p terminal.Procedure, o driver.
 }
 
 func (s *Session) commitPlan(ctx context.Context, plan *procedurePlan, o driver.CommitOptions) (terminal.Receipt, error) {
-	return s.runProcedure(ctx, plan, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
+	return s.runProcedure(ctx, plan, func(ctx context.Context, p terminal.ProcedurePlan) (terminal.Receipt, error) {
 		rec, err := s.executeCommit(ctx, p, o)
 		return rec, s.leave(ctx, err)
 	})
 }
 
 func (s *Session) exportProcedure(e driver.Export) (terminal.Procedure, error) {
+	if e.Timeout < 0 {
+		return terminal.Procedure{}, failure.New(failure.CodeInvalid, "connector: export").Because("invalid_options")
+	}
 	ex, ok := driver.As[driver.Exporter](s.drv)
 	if !ok {
 		return terminal.Procedure{}, failure.New(failure.CodeUnsupported, "connector: export")
@@ -357,8 +360,8 @@ func (s *Session) exportProcedure(e driver.Export) (terminal.Procedure, error) {
 }
 
 func (s *Session) runExport(ctx context.Context, plan *procedurePlan, file string) (terminal.Receipt, error) {
-	return s.runProcedure(ctx, plan, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
-		rec, err := s.t.Execute(ctx, p)
+	return s.runProcedure(ctx, plan, func(ctx context.Context, p terminal.ProcedurePlan) (terminal.Receipt, error) {
+		rec, err := s.t.ExecutePlan(ctx, p)
 		if reported := rec.Values["file"]; err == nil && file != "" && reported != "" && reported != file {
 			return rec, failure.New(failure.CodeUnconfirmed, "connector: export").Because("destination_mismatch")
 		}

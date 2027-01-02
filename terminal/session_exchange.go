@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -59,7 +60,7 @@ func (s *Session) reply(ctx context.Context, text string, raw bool) error {
 
 // run shares one deadline across mode transitions, writes and replies.
 // Commands, procedure steps and script steps arrive with compiled rules.
-func (s *Session) run(ctx context.Context, cmd Command, until ...expect.Case) (Response, error) {
+func (s *Session) run(ctx context.Context, cmd Command, until ...expect.Case) (commandResult, error) {
 	timeout := cmd.Timeout
 	if timeout <= 0 {
 		timeout = s.o.Timeout
@@ -67,11 +68,11 @@ func (s *Session) run(ctx context.Context, cmd Command, until ...expect.Case) (R
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := s.checkMode(cmd.RequireMode); err != nil {
-		return Response{}, err
+		return commandResult{}, err
 	}
 	if cmd.Mode != ModeAny {
 		if err := s.enter(ctx, cmd.Mode); err != nil {
-			return Response{}, err
+			return commandResult{}, err
 		}
 	}
 	return s.command(ctx, cmd, until)
@@ -84,13 +85,29 @@ func maskIf(cmd Command) string {
 	return cmd.Text
 }
 
-func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case) (Response, error) {
+// protectReplies runs under the dialogue lease before the first command.
+// A later step's reply may already occur in an earlier response or capture.
+func (s *Session) protectReplies(rules []Rule) error {
+	for _, rule := range rules {
+		value := rule.Reply.Value
+		if value.Empty() {
+			continue
+		}
+		s.remember(value)
+		if err := s.x.Redact(value.Reveal()); err != nil {
+			return s.fail("terminal: redact", err)
+		}
+	}
+	return nil
+}
+
+func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case) (commandResult, error) {
 	x := &exchange{s: s, cmd: cmd, counts: map[string]int{}}
 	cases := s.promptCases()
 	handlers := x.cases(slices.Concat(cmd.Rules, s.c.g.Rules))
 	bound, err := s.reserveOutput(ctx, cmd.MaxOutput)
 	if err != nil {
-		return Response{}, err
+		return commandResult{}, err
 	}
 	defer bound.release()
 	opts := bound.options()
@@ -105,20 +122,12 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 	if cmd.Idle > 0 {
 		opts = append(opts, expect.WithIdleTimeout(cmd.Idle))
 	}
-	for _, rule := range cmd.Rules {
-		if !rule.Reply.Value.Empty() {
-			s.remember(rule.Reply.Value)
-			if err := s.x.Redact(rule.Reply.Value.Reveal()); err != nil {
-				return Response{}, s.fail("terminal: redact", err)
-			}
-		}
-	}
 	r, pending, err := s.sendAndWait(ctx, cmd, cases, opts...)
 	// Replies already sent are evidence even when the final verdict is
 	// lost. Keep only their rule names, never the answer text.
 	pending.Answered = x.answered
 	if err != nil {
-		return pending, err
+		return commandResult{Response: pending}, err
 	}
 	s.question = ""
 	if r.CaseIndex < len(until) {
@@ -127,7 +136,7 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 	} else {
 		r.CaseIndex -= len(until)
 		if err := s.arrive(ctx, r); err != nil {
-			return pending, pending.unanswered(s.fail("terminal: command", err))
+			return commandResult{Response: pending}, pending.unanswered(s.fail("terminal: command", err))
 		}
 	}
 	prompt := r.Match
@@ -136,18 +145,34 @@ func (s *Session) exchange(ctx context.Context, cmd Command, until []expect.Case
 	}
 	resp, size, err := s.boundedResponse(cmd, r.Output, prompt, bound.limit, extension.Configuration(ctx))
 	if err != nil {
-		return pending, pending.unanswered(err)
+		return commandResult{Response: pending}, pending.unanswered(err)
 	}
 	if err := bound.charge(ctx, size); err != nil {
-		return pending, pending.unanswered(err)
+		return commandResult{Response: pending}, pending.unanswered(err)
 	}
 	if s.question != "" {
 		resp.Prompt = ""
-		resp.Notices = append(resp.Notices, Issue{Reason: s.question, Line: len(resp.Body)})
+		resp.Notices = append(resp.Notices, Issue{Reason: s.question, Line: len(resp.body)})
 	}
 	resp.WriteReceipt = pending.WriteReceipt
 	resp.Answered, resp.Duration = pending.Answered, pending.Duration
 	return resp, nil
+}
+
+// Retain the first write even if a callback exits before Exchange returns.
+// Pager replies and abort keys cannot replace the command's byte count.
+func (s *Session) trackSend(ev expect.Event) {
+	if ev.Op != expect.OpSend || !s.awaitingSend {
+		return
+	}
+	s.awaitingSend = false
+	if ev.Err != expect.ClassNone {
+		return
+	}
+	s.initialWrite = WriteReceipt{Sent: true, Written: ev.Bytes}
+	if s.o.CommandSent != nil && s.question == "" {
+		s.commandDone = s.o.CommandSent()
+	}
 }
 
 // The terminal owns the receive lease for the operation. Keep the initial
@@ -175,7 +200,7 @@ func (s *Session) sendAndWait(ctx context.Context, cmd Command, cases []expect.C
 	// A second frame can arrive during a callback or a blocking write.
 	opts = append(opts, expect.WithEmptyInput())
 	start := s.o.Now()
-	if s.o.CommandSent != nil && s.question == "" {
+	if s.o.CommandSent != nil || s.o.Observe != nil {
 		s.awaitingSend = true
 		defer s.endTracking()
 	}
@@ -232,15 +257,40 @@ func (s *Session) abort(ctx context.Context) (ok bool) {
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	key := s.c.g.Abort
-	if key == "" {
-		key = "\x03"
-	}
-	if _, err := s.x.Send(ctx, key); err != nil {
+	limit := cmp.Or(s.pendingLimit(ctx), s.o.MaxOutput)
+	if err := s.sendAbort(ctx, limit); err != nil {
 		return false
 	}
-	r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(expect.NoTimeout), expect.WithPendingLimit(s.pendingLimit(ctx)))
-	return err == nil && s.arrive(ctx, r) == nil
+	r, err := s.x.Expect(ctx, s.promptCases(), expect.WithTimeout(expect.NoTimeout), expect.WithPendingLimit(limit))
+	if err != nil {
+		return false
+	}
+	// Only the settled final prompt proves recovery. An earlier redraw
+	// can still revoke write access, even if the role changes back.
+	if _, err := s.observePrompts(ctx, r.Before); err != nil {
+		return false
+	}
+	return s.arrive(ctx, r) == nil && ctx.Err() == nil && s.x.Err() == nil
+}
+
+// sendAbort consumes any old prompt before sending the raw key. Poll
+// selects exactly one handler, even for an empty snapshot. Sending with
+// its context rejects input that arrived during the prompt checks.
+func (s *Session) sendAbort(ctx context.Context, limit int) error {
+	send := func(ctx context.Context, x *expect.Session, r expect.Result) (expect.Action, error) {
+		if r.Match != "" {
+			if _, err := s.inspectPending(ctx, r.Match); err != nil {
+				return expect.Return, err
+			}
+		}
+		_, err := x.Send(ctx, cmp.Or(s.c.g.Abort, "\x03"))
+		return expect.Return, err
+	}
+	_, err := s.x.Poll(ctx, []expect.Case{
+		{Name: "stale", Pattern: anything, Handler: send},
+		{Name: "empty", Pattern: expect.Timeout(), Handler: send},
+	}, expect.WithPendingLimit(limit), expect.WithEmptyInput())
+	return err
 }
 
 // resync aborts and keeps err; a failed abort breaks the session.
@@ -276,9 +326,6 @@ func (s *Session) discardStale(ctx context.Context) error {
 	return err
 }
 
-// A redrawn prompt can report a role change while a policy blocked.
-// Inspect all matching lines in order, including earlier loss of access
-// followed by an immediate promotion. Only a final prompt proves sync.
 func (s *Session) readPending(ctx context.Context) (bool, error) {
 	r, err := s.x.Poll(ctx, []expect.Case{{Name: "stale", Pattern: anything}}, expect.WithPendingLimit(s.pendingLimit(ctx)))
 	if errors.Is(err, expect.ErrTimeout) {
@@ -290,27 +337,42 @@ func (s *Session) readPending(ctx context.Context) (bool, error) {
 		}
 		return false, s.fail("terminal: pending input", err)
 	}
+	return s.inspectPending(ctx, r.Match)
+}
+
+// A redrawn prompt can report a role change while a policy blocked.
+// Inspect all matching lines in order, including earlier loss of access
+// followed by an immediate promotion. Only a final prompt proves sync.
+func (s *Session) inspectPending(ctx context.Context, text string) (bool, error) {
 	s.o.Logger.DebugContext(ctx, "terminal: pending input")
 	prior := s.mode
-	atPrompt := false
-	for line := range strings.FieldsFuncSeq(r.Match, func(c rune) bool { return c == '\n' || c == '\r' }) {
-		atPrompt = false
-		for i, p := range s.prompts {
-			if !p.re.MatchString(line) {
-				continue
-			}
-			if err := s.arrive(ctx, expect.Result{CaseIndex: i, Match: line}); err != nil {
-				return false, s.fail("terminal: pending prompt", err)
-			}
-			atPrompt = true
-			break
-		}
+	atPrompt, err := s.observePrompts(ctx, text)
+	if err != nil {
+		return false, s.fail("terminal: pending prompt", err)
 	}
 	if prior != s.mode {
 		return atPrompt, failure.New(failure.CodeProtocol, "terminal: pending prompt").Because("unexpected_mode")
 	}
 	if s.o.Recheck != nil {
 		return atPrompt, s.o.Recheck(ctx)
+	}
+	return atPrompt, nil
+}
+
+func (s *Session) observePrompts(ctx context.Context, text string) (bool, error) {
+	atPrompt := false
+	for line := range strings.FieldsFuncSeq(text, func(c rune) bool { return c == '\n' || c == '\r' }) {
+		atPrompt = false
+		for i, p := range s.prompts {
+			if !p.re.MatchString(line) {
+				continue
+			}
+			if err := s.arrive(ctx, expect.Result{CaseIndex: i, Match: line}); err != nil {
+				return false, err
+			}
+			atPrompt = true
+			break
+		}
 	}
 	return atPrompt, nil
 }

@@ -182,3 +182,81 @@ func TestReplyValuesRemainProtected(t *testing.T) {
 		t.Fatal("subsequent response exposed registered value", err)
 	}
 }
+
+func TestEvidenceUsesPrivateBody(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, expression, reject string
+		want                     failure.Code
+	}{
+		{"rejection wins", "ready", "state=s3cret", failure.CodeRejected},
+		{"positive proof", "state=s3cret", "", failure.CodeUnset},
+		{"mask is not proof", "REDACTED", "", failure.CodeUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const answer = "ready\r\nstate=s3cret\r\nsw1#"
+			s, _ := session(t, steps(
+				connectortest.Reply("verify\n", answer),
+				connectortest.Reply("verify\n", answer),
+				connectortest.Reply("verify\n", answer),
+			)...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			yes := []terminal.Signature{terminal.Sig("ready", tc.expression)}
+			var no []terminal.Signature
+			if tc.reject != "" {
+				no = []terminal.Signature{terminal.Sig("denied", tc.reject)}
+			}
+			check := func(r terminal.Response, err error) {
+				t.Helper()
+				if code(err) != tc.want || !r.Sent || strings.Contains(r.Raw, "s3cret") || !strings.Contains(r.Text(), secret.Mask) {
+					t.Errorf("wrong decision or unprotected response, got %v, want %v", err, tc.want)
+				}
+			}
+			p := terminal.Procedure{Name: "verify", Steps: []terminal.Command{{Text: "verify"}}, Success: yes, Failure: no}
+			rec, err := s.Execute(t.Context(), p)
+			check(rec.Responses[0], err)
+			p.Success, p.Failure = nil, nil
+			p.Evidence = map[int]terminal.StepEvidence{0: {Success: yes, Failure: no}}
+			rec, err = s.Execute(t.Context(), p)
+			check(rec.Responses[0], err)
+			res, err := s.RunScript(t.Context(), terminal.Script{Name: "verify", Steps: []terminal.ScriptStep{{Send: "verify", Expect: yes, Reject: no}}})
+			check(res.Steps[0].Response, err)
+		})
+	}
+}
+
+func TestProtectedCapturesNeverLeaveTheStep(t *testing.T) {
+	t.Parallel()
+	for _, expr := range []string{"value=(?P<data>.+)", "value=s3(?P<data>cr)et", "(?P<data>REDACTED)"} {
+		t.Run(expr, func(t *testing.T) {
+			t.Parallel()
+			const answer = "value=s3cret\r\nsw1#"
+			s, _ := session(t, steps(connectortest.Reply("test\n", answer), connectortest.Reply("test\n", answer), connectortest.Reply("test\n", answer))...)
+			if err := s.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			capture := []terminal.Signature{terminal.Sig("matched", expr)}
+			p := terminal.Procedure{Name: "test", Steps: []terminal.Command{{Text: "test"}}, Success: capture}
+			rec, err := s.Execute(t.Context(), p)
+			if code(err) != failure.CodeUnconfirmed || rec.Evidence != "" || len(rec.Values) != 0 {
+				t.Errorf("protected evidence escaped, err=%v", err)
+			}
+			p.Steps[0].Capture = capture
+			p.Steps = append(p.Steps, terminal.Command{Text: "use {data}"})
+			rec, err = s.Execute(t.Context(), p)
+			if code(err) != failure.CodeUnconfirmed || len(rec.Responses) != 1 || len(rec.Values) != 0 {
+				t.Errorf("protected capture used by procedure, err=%v", err)
+			}
+			sc := terminal.Script{Name: "test", Vars: map[string]string{"data": "old"}, Steps: []terminal.ScriptStep{
+				{Send: "test", Capture: capture}, {Send: "use {{.data}}"},
+			}}
+			result, err := s.RunScript(t.Context(), sc)
+			if code(err) != failure.CodeUnconfirmed || len(result.Steps) != 1 || len(result.Vars) != 0 {
+				t.Errorf("protected capture used by script, err=%v", err)
+			}
+		})
+	}
+}

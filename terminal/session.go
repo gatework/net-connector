@@ -91,6 +91,7 @@ type Options struct {
 type Session struct {
 	// Only the operation owner can send. expect delivers OpSend synchronously.
 	awaitingSend bool
+	initialWrite WriteReceipt
 	commandDone  func()
 	x            *expect.Session
 	close        func() error
@@ -122,7 +123,7 @@ type Session struct {
 	// scriptStep is the one-based script position held by the active operation.
 	scriptStep int
 	// The operation owner records an observer exit before unwinding.
-	interrupted EventKind
+	interrupted bool
 }
 
 type modePrompt struct {
@@ -362,11 +363,14 @@ func (s *Session) Run(ctx context.Context, cmd Command) (Response, error) {
 	if err := s.c.graph.validateModes(cmd); err != nil {
 		return Response{}, err
 	}
+	if err := s.protectReplies(cmd.Rules); err != nil {
+		return Response{}, err
+	}
 	r, err := s.run(ctx, cmd)
 	if err == nil && r.OK() {
 		err = s.checkMode(cmd.ExpectMode)
 	}
-	return cmd.project(r), err
+	return r.Response, err
 }
 
 // String identifies the session without device data.
@@ -405,15 +409,8 @@ func (s *Session) start(stream io.ReadWriteCloser) error {
 		// shows. The tap can still see redacted terminal control sequences.
 		expect.WithTerminalFilter(),
 	}
-	if s.o.CommandSent != nil {
-		opts = append(opts, expect.WithObserver(func(ev expect.Event) {
-			if ev.Op == expect.OpSend && s.awaitingSend {
-				s.awaitingSend = false
-				if ev.Err == expect.ClassNone {
-					s.commandDone = s.o.CommandSent()
-				}
-			}
-		}))
+	if s.o.CommandSent != nil || s.o.Observe != nil {
+		opts = append(opts, expect.WithObserver(s.trackSend))
 	}
 	if s.o.Charset != nil {
 		opts = append(opts, expect.WithCharset(s.o.Charset))
@@ -491,12 +488,25 @@ func (s *Session) arrive(ctx context.Context, r expect.Result) error {
 		return err
 	}
 	if s.o.PromptChanged != nil {
-		s.o.PromptChanged(ctx)
+		s.notifyPrompt(ctx)
 	}
 	if before != s.mode {
 		s.emit(ctx, Event{Kind: ModeChanged, From: before, To: s.mode})
 	}
 	return nil
+}
+
+// A role observer can exit during navigation or recovery, even when no
+// command observer is installed. Never continue a half-processed prompt.
+func (s *Session) notifyPrompt(ctx context.Context) {
+	returned := false
+	defer func() {
+		if !returned {
+			s.interrupt()
+		}
+	}()
+	s.o.PromptChanged(ctx)
+	returned = true
 }
 
 func (s *Session) recordPrompt(r expect.Result) error {

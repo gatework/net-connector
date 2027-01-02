@@ -48,7 +48,7 @@ func (s *Session) PreflightSharedLocks(ctx context.Context, actions []driver.Sha
 		if err != nil {
 			return err
 		}
-		return s.plan(reviewContext(ctx, OpSharedLock, true), steps(commands))
+		return s.plan(reviewContext(ctx, OpSharedLock, true), commandList{steps: commands})
 	})
 }
 

@@ -121,7 +121,10 @@ type Export struct {
 	// file rather than the running configuration; empty means the file
 	// the device will boot from (Comware, VRP read it from
 	// "display startup").
-	Source  string
+	Source string
+	// Timeout bounds the transfer command, including its interactive
+	// replies. Preparatory queries keep their own deadlines. Zero uses
+	// the platform default. Negative durations are invalid.
 	Timeout time.Duration
 }
 

@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -18,10 +19,7 @@ func (s *Session) Login(ctx context.Context) error {
 		return err
 	}
 	defer release()
-	timeout := s.c.g.Login.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
+	timeout := cmp.Or(s.c.g.Login.Timeout, 30*time.Second)
 	ctx, cancel := context.WithTimeoutCause(ctx, timeout, expect.ErrTimeout)
 	defer cancel()
 	s.emit(ctx, Event{Kind: LoginStart})

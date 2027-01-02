@@ -73,6 +73,35 @@ type Answer struct {
 	Limit  int    `yaml:"limit,omitempty"`
 }
 
+// UnmarshalYAML keeps Limit an int for Go callers while rejecting fractional
+// counts before the YAML decoder can round them toward zero.
+func (a *Answer) UnmarshalYAML(n *yaml.Node) error {
+	var count struct {
+		Limit yaml.Node `yaml:"limit"`
+	}
+	if err := n.Decode(&count); err != nil {
+		return err
+	}
+	if v := &count.Limit; !v.IsZero() && v.ShortTag() != "!!int" {
+		return fmt.Errorf("script: line %d: expected an integer reply limit", v.Line)
+	}
+
+	// Node.Decode does not inherit Decoder.KnownFields.
+	type plain Answer
+	var fields struct {
+		Value plain                `yaml:",inline"`
+		Extra map[string]yaml.Node `yaml:",inline"`
+	}
+	if err := n.Decode(&fields); err != nil {
+		return err
+	}
+	if len(fields.Extra) != 0 {
+		return fmt.Errorf("script: line %d: unknown answer field", n.Line)
+	}
+	*a = Answer(fields.Value)
+	return nil
+}
+
 // ByteLimit is a response limit in whole bytes. Zero inherits the session policy.
 type ByteLimit int64
 

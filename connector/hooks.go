@@ -140,6 +140,7 @@ type operation struct {
 	step                           int
 	via                            Via
 	save, confirmed, pending       bool
+	attempted                      bool
 	accepted, rejected, unanswered int
 	failedSteps                    int
 	interrupted                    atomic.Bool
@@ -149,10 +150,20 @@ type operation struct {
 func (op *operation) String() string { return string(op.kind) }
 
 func (op *operation) parentID() uint64 {
-	if op.parent == nil {
-		return 0
+	// Previews share the owner's ID, including nested procedure reviews.
+	for parent := op.parent; parent != nil; parent = parent.parent {
+		if parent.id != op.id {
+			return parent.id
+		}
 	}
-	return op.parent.id
+	return 0
+}
+
+// Goexit unwinds deferred completions with zero return values.
+func (op *operation) interrupt() {
+	for active := op; active != nil; active = active.parent {
+		active.interrupted.Store(true)
+	}
 }
 
 type operationKey struct{}
@@ -181,10 +192,15 @@ func (s *Session) begin(ctx context.Context, op *operation) context.Context {
 }
 
 func (s *Session) finish(ctx context.Context, err error) {
+	op := current(ctx)
+	if s.candidatePlatform && op.attempted {
+		// A completion observer can itself exit before the caller receives
+		// the handle or receipt. Settle ownership before releasing the flight.
+		defer s.settleCandidate(op, err)
+	}
 	if s.life.observe == nil {
 		return
 	}
-	op := current(ctx)
 	ev := outcome(OperationFinished, err)
 	if op.interrupted.Load() && err == nil {
 		ev.Code = failure.CodeInternal
@@ -228,10 +244,7 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 		if recover() != nil {
 			s.log.WarnContext(callbackFor(ctx), "connector: observer panic")
 		} else if !returned {
-			// A Goexit unwinds deferred completions with zero return values.
-			for active := op; active != nil; active = active.parent {
-				active.interrupted.Store(true)
-			}
+			op.interrupt()
 		}
 	}()
 	s.life.observe(callbackFor(ctx), ev)
@@ -240,6 +253,7 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 
 func (s *Session) terminalEvent(ctx context.Context, fact terminal.Event) {
 	if op := current(ctx); op != nil && fact.Kind == terminal.CommandDone && fact.Attempted {
+		op.attempted = true
 		switch fact.Verdict {
 		case terminal.Accepted:
 			op.accepted++
@@ -279,7 +293,7 @@ func (s *Session) checkWith(ctx, filtered context.Context, c Check) error {
 		return err
 	}
 	for _, p := range s.life.policies {
-		if err := callPolicy(filtered, p, c); err != nil {
+		if err := op.callPolicy(filtered, p, c); err != nil {
 			ev := outcome(PolicyDenied, err)
 			ev.Phase, ev.Step = c.Phase, c.Step
 			s.emit(ctx, ev)
@@ -292,13 +306,18 @@ func (s *Session) checkWith(ctx, filtered context.Context, c Check) error {
 	return nil
 }
 
-func callPolicy(ctx context.Context, p Policy, c Check) (err error) {
+func (op *operation) callPolicy(ctx context.Context, p Policy, c Check) (err error) {
+	returned := false
 	defer func() {
 		if recover() != nil {
 			err = failure.New(failure.CodeInternal, "connector: policy").Because("policy_panic")
+		} else if !returned {
+			op.interrupt()
 		}
 	}()
-	if err = p(ctx, c); err == nil {
+	err = p(ctx, c)
+	returned = true
+	if err == nil {
 		return nil
 	}
 	code := failure.Primary(err)
@@ -320,7 +339,15 @@ func (s *Session) guard(ctx context.Context, cmd terminal.CommandCheck) error {
 	}
 	if fn := op.beforeSend; fn != nil {
 		op.beforeSend = nil
-		if err := fn(ctx); err != nil {
+		returned := false
+		defer func() {
+			if !returned {
+				op.interrupt()
+			}
+		}()
+		err := fn(ctx)
+		returned = true
+		if err != nil {
 			return failure.Wrap(failure.Primary(err), "connector: register save", err)
 		}
 		return s.allowed(ctx, op.write)

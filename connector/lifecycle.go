@@ -154,7 +154,7 @@ func (s *Session) close(ctx context.Context) {
 	// sync.Once, so a later caller cannot recover a stranded stream or slot.
 	started := false
 	defer func() {
-		s.closeErr = errors.Join(drain, s.disconnect(ctx))
+		s.disconnect(ctx, drain)
 		if started {
 			s.finish(ctx, s.closeErr)
 			s.emit(ctx, outcome(SessionClosed, s.closeErr))
@@ -182,19 +182,21 @@ func (s *Session) close(ctx context.Context) {
 	}
 }
 
-// disconnect closes a terminal if login reached that point and returns
-// the device slot held by a login, a detection probe or a live session.
-func (s *Session) disconnect(ctx context.Context) error {
+// disconnect closes the terminal and returns the device slot. Store the
+// result before SlotReleased, whose observer can exit the closing goroutine.
+func (s *Session) disconnect(ctx context.Context, drain error) {
 	if s.release != nil {
 		defer func() {
 			s.release()
 			s.emit(ctx, Event{Kind: SlotReleased})
 		}()
 	}
-	if s.t == nil {
-		return nil
+	if s.t != nil {
+		s.closeErr = closeError(s.t.Close())
 	}
-	return closeError(s.t.Close())
+	if drain != nil {
+		s.closeErr = errors.Join(drain, s.closeErr)
+	}
 }
 
 // restore is bounded even if the caller has gone away. A synchronized

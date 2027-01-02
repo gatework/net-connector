@@ -251,8 +251,9 @@ func (d *Dialer) connect(ctx context.Context, s *Session, g terminal.Grammar) (e
 	connected := false
 	defer func() {
 		if !connected {
-			if closeErr := s.disconnect(ctx); closeErr != nil {
-				err = errors.Join(err, closeErr)
+			s.disconnect(ctx, nil)
+			if s.closeErr != nil {
+				err = errors.Join(err, s.closeErr)
 			}
 		}
 	}()
@@ -361,7 +362,9 @@ func (d *Dialer) login(ctx context.Context, s *Session, conn deviceTransport, g 
 	if permit != nil {
 		opts.CommandSent = permit.CommandSent
 	}
-	if s.life.observe != nil {
+	// Candidate ownership depends on actual writes even when the application
+	// installs a policy without an observer.
+	if s.life.observe != nil || s.candidatePlatform {
 		opts.Observe = s.terminalEvent
 	}
 	if s.inspector != nil {

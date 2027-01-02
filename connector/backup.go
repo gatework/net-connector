@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,21 +85,29 @@ type Backup struct {
 	// when Backup returns a validation error.
 	Received *transfer.Receipt `json:"received,omitempty"`
 
-	pending transfer.RecoverableReservation
+	pending      transfer.RecoverableReservation
+	reservedFile string
+	reservedPeer netip.Addr
 }
 
 // WaitReceipt retrieves receiver evidence after an interrupted TFTP backup,
-// even after session close. The caller owns the file at Path on success.
+// even after session close. A mismatched name or source returns the receipt
+// with a receipt_mismatch error. The caller owns any file at the returned
+// Path, including on mismatch.
 // A receipt alone never confirms the backup or changes its original outcome.
 // The pending handle is local to this result and is not serialized.
 func (b Backup) WaitReceipt(ctx context.Context) (transfer.Receipt, error) {
 	if b.Received != nil {
-		return *b.Received, nil
+		return *b.Received, b.checkReceipt(*b.Received)
 	}
 	if b.pending == nil {
 		return transfer.Receipt{}, failure.New(failure.CodeUnsupported, "connector: backup").Because("no_receipt")
 	}
-	return b.pending.Wait(ctx)
+	got, err := b.pending.Wait(ctx)
+	if err != nil {
+		return got, err
+	}
+	return got, b.checkReceipt(got)
 }
 
 // ReleaseReceipt abandons unclaimed TFTP files, including a commit in
@@ -108,6 +117,16 @@ func (b Backup) ReleaseReceipt() error {
 		return nil
 	}
 	return b.pending.Release()
+}
+
+func (b Backup) checkReceipt(got transfer.Receipt) error {
+	if b.reservedFile == "" {
+		return nil // No local TFTP reservation, e.g. an SFTP receipt.
+	}
+	if got.File != b.reservedFile || b.reservedPeer.IsValid() && got.Peer.Unmap() != b.reservedPeer {
+		return failure.New(failure.CodeUnconfirmed, "connector: backup").Because("receipt_mismatch")
+	}
+	return nil
 }
 
 // Backup reads the configuration, over the session or through a device
@@ -182,17 +201,15 @@ func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	if o.AnySource {
 		peer = netip.Addr{}
 	}
-	res, err := s.reserveUpload(peer)
+	res, file, err := s.reserveUpload(peer)
 	if err != nil {
 		return b, err
 	}
-	if extension.Nil(res) {
-		return b, failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
-	}
+	b.reservedFile, b.reservedPeer = file, peer
 	defer res.Cancel()
 	b.pending, _ = res.(transfer.RecoverableReservation)
 	s.emit(ctx, Event{Kind: TransferReserved})
-	p, err := s.exportProcedure(driver.Export{Server: s.rcv.Address(), File: res.File(), VRF: o.VRF})
+	p, err := s.exportProcedure(driver.Export{Server: s.rcv.Address(), File: file, VRF: o.VRF})
 	if err != nil {
 		return b, err
 	}
@@ -200,7 +217,7 @@ func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	if err != nil {
 		return b, err
 	}
-	rec, err := s.runExport(ctx, plan, res.File())
+	rec, err := s.runExport(ctx, plan, file)
 	b.Device = &rec
 	if err != nil {
 		return b, err
@@ -214,8 +231,8 @@ func (s *Session) upload(ctx context.Context, o BackupOptions) (Backup, error) {
 	}
 	b.pending = nil
 	b.Received = &got
-	if got.File != res.File() || peer.IsValid() && got.Peer.Unmap() != peer {
-		return b, failure.New(failure.CodeUnconfirmed, "connector: backup").Because("receipt_mismatch")
+	if err := b.checkReceipt(got); err != nil {
+		return b, err
 	}
 	if got.Bytes > s.maxOutput {
 		return b, failure.New(failure.CodeLimit, "connector: backup").Because("file_too_large")
@@ -253,6 +270,9 @@ func readUpload(ctx context.Context, got transfer.Receipt, deviceValues map[stri
 	if errors.Is(err, disk.ErrUnsafe) || err == nil && int64(len(data)) != got.Bytes {
 		return "", failure.New(failure.CodeUnconfirmed, "connector: backup").Because("size_mismatch")
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "", extension.Failure("connector: backup", err, "")
+	}
 	if err != nil {
 		return "", failure.Wrap(failure.CodeStorage, "connector: backup", err)
 	}
@@ -265,9 +285,30 @@ func readUpload(ctx context.Context, got transfer.Receipt, deviceValues map[stri
 	return text(data), nil
 }
 
-func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, error) {
+// Freeze the name once, before the device sees it. The receiver may have
+// advanced to another file by the time we retrieve the receipt.
+func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, string, error) {
 	info, _ := driver.ExportDetails(s.drv)
-	if info.FixedFile != "" {
+	// Exporters without protocol metadata still validate the request themselves.
+	if len(info.Protocols) > 0 && !slices.Contains(info.Protocols, string(driver.ProtocolTFTP)) {
+		return nil, "", failure.New(failure.CodeUnsupported, "connector: backup")
+	}
+	res, err := s.reserveName(peer, info.FixedFile)
+	if err != nil {
+		return nil, "", err
+	}
+	if extension.Nil(res) {
+		return nil, "", failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
+	}
+	file := res.File()
+	if file == "" || info.FixedFile != "" && file != info.FixedFile {
+		return nil, "", rejectReservation(res)
+	}
+	return res, file, nil
+}
+
+func (s *Session) reserveName(peer netip.Addr, fixed string) (transfer.Reservation, error) {
+	if fixed != "" {
 		if !peer.IsValid() || peer.IsUnspecified() || peer.IsMulticast() {
 			return nil, failure.New(failure.CodeInvalid, "connector: backup").Because("fixed_peer_required")
 		}
@@ -275,21 +316,7 @@ func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, error) {
 		if !ok {
 			return nil, failure.New(failure.CodeUnsupported, "connector: backup").Because("fixed_filename")
 		}
-		r, err := receiver.ReserveFile(info.FixedFile, peer)
-		if err != nil {
-			return nil, err
-		}
-		if extension.Nil(r) || r.File() == info.FixedFile {
-			return r, nil // upload rejects a nil reservation from either receiver.
-		}
-		r.Cancel()
-		mismatch := failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
-		if pending, ok := r.(transfer.RecoverableReservation); ok {
-			if err := pending.Release(); err != nil {
-				return nil, errors.Join(mismatch, failure.Wrap(failure.CodeStorage, "connector: release", err))
-			}
-		}
-		return nil, mismatch
+		return receiver.ReserveFile(fixed, peer)
 	}
 	label := s.dev.Name
 	if label == "" {
@@ -299,6 +326,17 @@ func (s *Session) reserveUpload(peer netip.Addr) (transfer.Reservation, error) {
 		label = s.dev.ID
 	}
 	return s.rcv.Reserve(label, peer)
+}
+
+func rejectReservation(r transfer.Reservation) error {
+	r.Cancel()
+	mismatch := failure.New(failure.CodeInvalid, "connector: backup").Because("reservation_mismatch")
+	if pending, ok := r.(transfer.RecoverableReservation); ok {
+		if err := pending.Release(); err != nil {
+			return errors.Join(mismatch, failure.Wrap(failure.CodeStorage, "connector: release", err))
+		}
+	}
+	return mismatch
 }
 
 // text returns data as a configuration, or "" when it is not text.

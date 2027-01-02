@@ -3,6 +3,7 @@
 package cisco
 
 import (
+	"cmp"
 	"regexp"
 	"strings"
 	"time"
@@ -118,17 +119,19 @@ func (IOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	if !e.TFTP() {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
-	if err := family.ValidateExport(e.Server, e.File); err != nil {
+	if err := family.ValidateExport(e); err != nil {
 		return terminal.Procedure{}, err
 	}
-	cmd := terminal.Command{Text: "copy running-config tftp:", Timeout: max(e.Timeout, 3*time.Minute), Rules: []terminal.Rule{
+	cmd := terminal.Command{Text: "copy running-config tftp:", Timeout: cmp.Or(e.Timeout, 3*time.Minute), Rules: []terminal.Rule{
 		{Name: "remote_host", Pattern: `(?i)Address or name of remote host \[[^\]]*\]\?`, Reply: terminal.Answer(e.Server)},
 		{Name: "destination_filename", Pattern: `(?i)Destination filename \[[^\]]*\]\?`, Reply: terminal.Answer(e.File)},
 	}}
+	// Prefer the byte count over an accompanying generic success message.
+	ok := family.UploadProof(`(?im)^[ \t]*\[OK - 0*(?P<bytes>[1-9][0-9]*) bytes\][ \t]*$`)
 	return terminal.Procedure{
 		Name: "export", Steps: []terminal.Command{cmd},
-		Success: append(family.FileSent(), terminal.Sig("file_sent", `(?im)^\s*\[OK - (?P<bytes>\d+) bytes\]\s*$`)),
-		Failure: family.FileFailed(),
+		Success: append([]terminal.Signature{ok}, family.FileSent()...),
+		Failure: append(family.FileFailed(), terminal.Sig("transfer_failed", `(?im)^[ \t]*\[OK - 0+ bytes\][ \t]*$`)),
 	}, nil
 }
 
@@ -138,21 +141,18 @@ func (NXOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	if !e.TFTP() {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
-	vrf := e.VRF
-	if vrf == "" {
-		vrf = "management"
-	}
-	if err := family.ValidateExport(e.Server, e.File, vrf); err != nil {
+	vrf := cmp.Or(e.VRF, "management")
+	if err := family.ValidateExport(e, vrf); err != nil {
 		return terminal.Procedure{}, err
 	}
 	cmd := "copy running-config tftp://" + e.Server + "/" + strings.TrimPrefix(e.File, "/") + " vrf " + vrf
 	return terminal.Procedure{
 		Name:  "export",
-		Steps: []terminal.Command{{Text: cmd, Timeout: max(e.Timeout, 3*time.Minute)}},
+		Steps: []terminal.Command{{Text: cmd, Timeout: cmp.Or(e.Timeout, 3*time.Minute)}},
 		Success: append(family.FileSent(),
-			terminal.Sig("file_sent", `(?im)^\s*TFTP put operation was successful`),
-			terminal.Sig("file_sent", `(?im)^\s*Copy complete\.?\s*$`)),
-		Failure: family.FileFailed(),
+			terminal.Sig("file_sent", `(?im)^[ \t]*TFTP put operation was successful[.!]?[ \t]*$`),
+			terminal.Sig("file_sent", `(?im)^[ \t]*Copy complete\.?[ \t]*$`)),
+		Failure: append(family.FileFailed(), terminal.Sig("transfer_failed", `(?im)^[ \t]*TFTP put operation (?:failed|was unsuccessful|completed with errors)\b`)),
 	}, nil
 }
 

@@ -84,11 +84,11 @@ func (s *Session) ConfirmCommit(ctx context.Context, proof CommitProof) (result 
 		return terminal.Receipt{}, failure.Wrap(failure.CodeInvalid, "connector: confirm", err)
 	}
 	current(ctx).proof = &proof
-	return s.candidateProcedure(ctx, OpConfirm, p, func(ctx context.Context, p terminal.Procedure) (terminal.Receipt, error) {
+	return s.candidateProcedure(ctx, OpConfirm, p, func(ctx context.Context, p terminal.ProcedurePlan) (terminal.Receipt, error) {
 		if err := s.checkProof(proof); err != nil {
 			return terminal.Receipt{}, err
 		}
-		rec, err := s.t.Execute(ctx, p)
+		rec, err := s.t.ExecutePlan(ctx, p)
 		if rec.Evidence == "commit_ok" && rec.Values["commit_id"] == proof.CommitID {
 			s.pending.Store(nil)
 		} else if rec.Evidence != "" || err == nil {
@@ -120,8 +120,8 @@ func (s *Session) checkCommitOptions(o driver.CommitOptions) error {
 	return nil
 }
 
-func (s *Session) executeCommit(ctx context.Context, p terminal.Procedure, o driver.CommitOptions) (terminal.Receipt, error) {
-	rec, err := s.t.Execute(ctx, p)
+func (s *Session) executeCommit(ctx context.Context, p terminal.ProcedurePlan, o driver.CommitOptions) (terminal.Receipt, error) {
+	rec, err := s.t.ExecutePlan(ctx, p)
 	if o.Confirm == 0 {
 		return rec, err
 	}

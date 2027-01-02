@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"iter"
 	"slices"
 
 	"github.com/gatework/net-connector/terminal"
@@ -16,7 +17,7 @@ const OpPreflight OpKind = "preflight"
 // checkpoint and save before the first change. Nothing is reserved: live
 // guards and send policies always run again at dispatch.
 func (s *Session) Preflight(ctx context.Context, commands []change.Command, checkpoint string, save bool) (err error) {
-	lines := changeLines(slices.Clone(commands), terminal.ModeAny)
+	lines := commandList{lines: slices.Clone(commands)}
 	ctx, done, err := s.acquireOp(ctx, &operation{kind: OpPreflight, save: save}, false)
 	if err != nil {
 		return err
@@ -52,29 +53,38 @@ func (s *Session) PreflightApply(ctx context.Context, set ConfigSet) (err error)
 // emitting a fictitious execution or allocating a new operation ID.
 func reviewContext(ctx context.Context, kind OpKind, write bool) context.Context {
 	parent := current(ctx)
-	op := &operation{callback: parent.callback, id: parent.id, parent: parent.parent, kind: kind, write: write, via: parent.via, save: parent.save}
+	// Keep the owner in the chain so interrupted reviews reach its completion.
+	op := &operation{callback: parent.callback, id: parent.id, parent: parent, kind: kind, write: write, via: parent.via, save: parent.save}
 	return context.WithValue(ctx, operationKey{}, op)
 }
 
-// A commandList lets validation and policy checks walk the same frozen
-// input without allocating a full terminal.Command per configuration line.
+// commandList borrows either terminal steps or the frozen configuration
+// lines. Each pass constructs its iterator locally, keeping it on the stack.
 type commandList struct {
-	count int
-	at    func(int) terminal.Command
+	steps []terminal.Command
+	lines []change.Command
+	mode  terminal.Mode
 }
 
-func changeLines(lines []change.Command, mode terminal.Mode) commandList {
-	return commandList{count: len(lines), at: func(i int) terminal.Command {
-		line := lines[i]
-		return terminal.Command{Text: line.Text, Sensitive: line.Sensitive, Mode: mode}
-	}}
-}
-
-func steps(commands []terminal.Command) commandList {
-	if len(commands) == 0 {
-		return commandList{}
+// all projects the same commands for validation, policy and execution.
+// Only the first line may enter configuration mode. Re-entering it later
+// would lose any subview selected by an earlier command.
+func (c commandList) all() iter.Seq2[int, terminal.Command] {
+	return func(yield func(int, terminal.Command) bool) {
+		if c.steps != nil {
+			slices.All(c.steps)(yield)
+			return
+		}
+		for i, line := range c.lines {
+			cmd := terminal.Command{Text: line.Text, Sensitive: line.Sensitive, Mode: c.mode}
+			if i > 0 && c.mode == terminal.ModeConfigSub {
+				cmd.RequireMode = c.mode
+			}
+			if !yield(i, cmd) {
+				return
+			}
+		}
 	}
-	return commandList{count: len(commands), at: func(i int) terminal.Command { return commands[i] }}
 }
 
 type runningPlan struct {
@@ -88,7 +98,7 @@ func (s *Session) planExtras(ctx context.Context, checkpoint string, save bool) 
 		}
 	}
 	if save {
-		plan.save, err = s.planSave(ctx)
+		plan.save, err = s.planSave(ctx, "")
 	}
 	return plan, err
 }

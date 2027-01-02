@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/gatework/net-connector/terminal"
@@ -38,15 +39,13 @@ func (s *Session) RunScript(ctx context.Context, sc terminal.Script) (result ter
 	if err := plan.ValidateCommands(s.validateRaw); err != nil {
 		return terminal.ScriptResult{}, err
 	}
+	if err := s.t.ValidateScriptPlan(plan); err != nil {
+		return terminal.ScriptResult{Name: sc.Name, Vars: maps.Clone(sc.Vars)}, err
+	}
 	res := terminal.ScriptResult{Name: sc.Name}
 	err = s.op(ctx, OpScript, nil, write, func(ctx context.Context) error {
-		if len(s.life.policies) > 0 {
-			filtered := callbackFor(ctx)
-			for _, cmd := range plan.Checks() {
-				if err := s.reviewStep(ctx, filtered, cmd); err != nil {
-					return err
-				}
-			}
+		if err := s.reviewChecks(ctx, plan); err != nil {
+			return err
 		}
 		var err error
 		res, err = s.t.RunScriptPlan(ctx, plan)

@@ -16,7 +16,7 @@ func (CNOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	if e.Protocol != "" && e.Protocol != "tftp" {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
-	if err := family.ValidateExport(e.Server, e.File); err != nil {
+	if err := family.ValidateExport(e); err != nil {
 		return terminal.Procedure{}, err
 	}
 	cmd := "copy running-config"
@@ -29,5 +29,10 @@ func (CNOS) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
 	cmd += " tftp://" + e.Server + "/" + e.File
-	return terminal.Procedure{Name: "export", Steps: []terminal.Command{{Text: cmd, Timeout: e.Timeout}}, Success: []terminal.Signature{terminal.Sig("file_sent", `(?im)^\s*Sent (?P<bytes>[1-9][0-9]*) bytes in [0-9.]+ seconds?\.?\s*$`)}, Failure: family.FileFailed()}, nil
+	return terminal.Procedure{
+		Name:    "export",
+		Steps:   []terminal.Command{{Text: cmd, Timeout: e.Timeout}},
+		Success: []terminal.Signature{family.SentBytes(true)},
+		Failure: family.FileFailed(),
+	}, nil
 }

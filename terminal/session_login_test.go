@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/gatework/expect"
 	"github.com/gatework/net-connector/connectortest"
@@ -12,6 +13,34 @@ import (
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/secret"
 )
+
+func TestLoginTimeoutPolicy(t *testing.T) {
+	t.Parallel()
+	g := grammar()
+	g.Login.Timeout = -1
+	if g.Validate() == nil {
+		t.Error("accepted negative login timeout")
+	}
+	for _, tc := range []struct{ timeout, want time.Duration }{
+		{0, 30 * time.Second},
+		{time.Second, time.Second},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			g.Login.Timeout = tc.timeout
+			stream, _ := connectortest.Start(t)
+			s, err := terminal.New(stream, g, creds(), terminal.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			start := time.Now()
+			err = s.Login(t.Context())
+			if elapsed := time.Since(start); elapsed != tc.want || code(err) != failure.CodeTimeout {
+				t.Fatalf("login timeout %v: elapsed %v, err %v", tc.timeout, elapsed, err)
+			}
+		})
+	}
+}
 
 func TestLoginBoundsEntireBanner(t *testing.T) {
 	t.Parallel()

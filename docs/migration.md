@@ -1,5 +1,23 @@
 # net-connector 迁移指南
 
+## 迁移到 v0.35.0
+
+- 原调用 `Session.Execute(ctx, p)` 保持可用。重复执行同一声明时可用 `p.Compile()` 取得只读计划，用 `Session.ValidateProcedurePlan(plan)` 检查目标会话的模式支持，再用 `Session.ExecutePlan(ctx, plan)` 执行。计划的零值无效。更改原声明后需要重新编译。
+- 脚本可通过 `Session.ValidateScriptPlan(plan)` 提前校验模式。连接器在调用策略前完成这项检查。规程和脚本在首条命令前登记所有步骤的 `Reply.Value`，早期步骤也无法捕获这些值。
+- 内置上传驱动优先处理设备报告的零字节或失败状态，命中失败签名时返回 `CodeRejected`。同一回包中重复出现的计数或文件名冲突时返回 `CodeUnconfirmed`。自定义驱动可为规程的成功签名设置 `ConsistentLines`，把带命名组的精确签名放在通用成功提示之前。其他类型的签名不支持此选项，默认行为保持不变。
+- 脚本和规程应匹配设备实际输出。脱敏标记不再充当成功或失败依据。与已登记保护值有交集的捕获不能写入变量或回执。请避免把这类内容作为后续命令的参数。
+- 独立保存及其预审均向策略和观察者传递 `Save=true`。私有候选部分加载后异常退出，只能在仍同步时丢弃。提交结果不明时会话关闭，请重新核查设备状态，避免重复提交。
+- 中止后只有新提示符能证明恢复。H3C、H3C 无线和华为上传只接受传输步骤的成功证据。明确不支持 TFTP 时在预约前返回 `CodeUnsupported`。
+- 普通 `Apply` 只在首行允许进入配置模式。批次未结束就回到操作视图时，后续行不再发送，返回 `CodeProtocol` 和 `unexpected_mode`，保留已发回执并跳过保存。`ContinueOnError` 只允许在配置视图内继续处理设备拒绝。需要退出后重新进入时，请拆成两个批次，检查前一批回执后再执行下一批。正常子视图切换和末行退出仍可使用。
+- 每个模式至多声明一个 `ModeSpec`。同一模式可对应多条提示符规则。`ModeConfigSub` 要求当前视图的 `Configuring` 属性为真，显式声明优先于内置默认值。
+- `ConfigPlan.VerifyOutput` 只在原始首行去除匹配记录提示符和完整命令的回显。优先使用 `RecordedPrompts.Before`，缺失时使用 `Prompt`。原始输出和摘要保持不变。
+- 脚本只发布成功步骤的捕获值。缺少 `Until` 问题时，本步声明的变量不会保留旧值或写入新值，已命中的 `Expect` 仍可从 `Evidence` 查阅。
+- `driver.Export.Timeout` 只约束实际传输命令及其交互。准备查询仍使用各自时限。之前依赖驱动把短时限延长到 3 分钟的调用方，可用零恢复平台默认值。负值在发送前报 `CodeInvalid`。`BackupOptions.Timeout` 的含义不变。
+- 策略调用 `runtime.Goexit` 时，未正常完成的操作及其父操作在没有其他错误时记录 `CodeInternal`。释放名额的观察者异常退出后，仍可重复调用 `Close` 取得关闭错误。
+- `Grammar.Login.Timeout` 不接受负值。使用零保留 30 秒默认时限。YAML 的 `answers[].limit` 请填写非负整数，省略或填零表示最多应答一次。
+- `Grammar.RecordedResponse` 和 `ConfigPlan.Verify` 在过滤异步日志等内容之前执行命令的 `MaxOutput`。按传入正文的字节数计算，行间各计一个 LF，不补算未录制的回显或提示符。超限返回 `CodeLimit`，请检查采集范围和原始记录。
+- `Backup.WaitReceipt` 对本次 TFTP 预约核对文件名和指定来源。错配时返回 `receipt_mismatch` 和原回执，调用方仍需清理回执中的文件。延迟回执不能单独证明备份成功。接收后读取文件遇到取消或超时，分别报告 `CodeCancelled` 或 `CodeTimeout`。
+
 ## 迁移到 v0.34.0
 
 脚本可按步骤限制响应字节数。Go 中使用 `terminal.ScriptStep.MaxOutput`（`int64`），YAML 对应 `script.Step.MaxOutput`（`script.ByteLimit`）。请使用具名字段构造结构体。

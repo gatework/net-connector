@@ -258,8 +258,7 @@ func newCaptures(steps []Command) *captures {
 
 // Only declared capture names are placeholders. Keep other braces in
 // vendor command text intact.
-func validateCaptureOrder(steps []Command) error {
-	c := newCaptures(steps)
+func (c *captures) validateOrder(steps []Command) error {
 	if len(c.names) == 0 {
 		return nil
 	}
@@ -292,29 +291,10 @@ func (c *captures) expand(text string) (string, error) {
 }
 
 // take applies the first matching signature of sigs to body.
-func (c *captures) take(sigs []Signature, body string) bool {
-	for _, sg := range sigs {
-		m := sg.re.FindStringSubmatch(body)
-		if m == nil {
-			continue
-		}
-		got := map[string]string{}
-		for i, n := range sg.re.SubexpNames() {
-			if n == "" || m[i] == "" {
-				continue
-			}
-			if !SafeWord(m[i]) {
-				return false
-			}
-			got[n] = m[i]
-		}
-		if len(got) == 0 {
-			return false
-		}
-		maps.Copy(c.values, got)
-		return true
-	}
-	return false
+func (c *captures) take(sigs []Signature, body evidenceText) bool {
+	got := body.capture(sigs)
+	maps.Copy(c.values, got)
+	return len(got) > 0
 }
 
 // Public receipts retain the verdict and the exact write proof. Sensitive

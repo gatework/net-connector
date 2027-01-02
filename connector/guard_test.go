@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
@@ -95,6 +96,38 @@ func TestSession_GuardMasksUnknownRole(t *testing.T) {
 	if code(err) != failure.CodeUnsupported || failure.Reason(err) != "ha_unknown" || strings.Contains(err.Error(), role) {
 		t.Fatalf("unrecognized HA state = %v", err)
 	}
+}
+
+func TestAbortPreservesTransientRoleLoss(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const active = "\r\nadmin@fw(active)> "
+		script := []step{
+			send(active), reply("set cli pager off\n", active),
+			reply("show system info\n", ""),
+			reply("\x03", "\r\nadmin@fw(passive)> "+active),
+			reply("show clock\n", "12:00:00"+active),
+		}
+		err := open(t, "palo_alto", script, func(ctx context.Context, s *connector.Session) error {
+			if !s.State().Writable {
+				t.Fatal("expected writable session before recovery")
+			}
+			r, err := s.Run(ctx, terminal.Command{Text: "show system info", Idle: time.Second})
+			if !r.Sent || failure.Reason(err) != string(terminal.ReasonStalled) || !s.Healthy() {
+				t.Fatalf("recovery: sent=%t healthy=%t err=%v", r.Sent, s.Healthy(), err)
+			}
+			if state := s.State(); state.Role != "active" || state.Writable {
+				t.Errorf("lost role change during recovery: %+v", state)
+			} else if err := s.Write(ctx, change.Command{Text: "set unit"}); code(err) != failure.CodeUnsupported {
+				t.Errorf("write after recovery: %v", err)
+			}
+			_, err = s.Show(ctx, "show clock")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 type abbreviatedHost struct{ driver.Driver }

@@ -95,13 +95,10 @@ func (gr *graph) configuring(m Mode) bool {
 // satisfies reports whether being in mode at satisfies a request for m.
 // ModeConfigSub asks for any configuring mode.
 func (gr *graph) satisfies(at, m Mode) bool {
-	if m == ModeAny || m == at {
-		return true
-	}
 	if m == ModeConfigSub {
 		return gr.configuring(at)
 	}
-	return m == modeOperational && !gr.configuring(at)
+	return m == ModeAny || m == at || m == modeOperational && !gr.configuring(at)
 }
 
 // next returns the first edge of a shortest path from at to a mode that
@@ -158,6 +155,9 @@ func compileGraph(g Grammar) (*graph, error) {
 	for _, sp := range g.Modes {
 		if !has(sp.Mode) {
 			return nil, fmt.Errorf("terminal: mode %s has no prompt", sp.Mode)
+		}
+		if _, ok := gr.specs[sp.Mode]; ok {
+			return nil, fmt.Errorf("terminal: duplicate mode %s", sp.Mode)
 		}
 		gr.specs[sp.Mode] = sp
 	}
@@ -253,7 +253,7 @@ func (s *Session) enter(ctx context.Context, m Mode) error {
 		}
 		e, ok := gr.next(s.mode, m)
 		if !ok {
-			if gr.derived && !gr.configuring(s.mode) && (m == modeOperational || !gr.configuring(m)) {
+			if gr.derived && m != ModeConfigSub && !gr.configuring(s.mode) && !gr.configuring(m) {
 				// The Privilege/Config fields never promised a way between
 				// operational modes they do not name: stay.
 				return nil
@@ -306,7 +306,7 @@ func (s *Session) move(ctx context.Context, e edge) error {
 	if !r.OK() {
 		return failure.New(failure.CodeRejected, "terminal: mode").Because(string(r.Reason()))
 	}
-	for _, line := range r.Body {
+	for _, line := range r.body {
 		if sg, ok := match(e.failed, line); ok {
 			return failure.New(failure.CodeRejected, "terminal: mode").Because(string(sg.Reason))
 		}

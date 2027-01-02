@@ -2,8 +2,6 @@ package connector
 
 import (
 	"context"
-	"maps"
-	"slices"
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
@@ -15,40 +13,40 @@ import (
 type procedurePlan struct {
 	kind      OpKind
 	write     bool
-	procedure terminal.Procedure
+	procedure terminal.ProcedurePlan
 }
 
-func freeze(p terminal.Procedure) terminal.Procedure {
-	p.Steps = slices.Clone(p.Steps)
-	for i := range p.Steps {
-		p.Steps[i] = p.Steps[i].Clone()
+func (s *Session) compileProcedure(p terminal.Procedure) (terminal.ProcedurePlan, error) {
+	plan, err := p.Compile()
+	if err != nil {
+		return terminal.ProcedurePlan{}, failure.Wrap(failure.CodeInvalid, "connector: procedure", err)
 	}
-	p.Success = slices.Clone(p.Success)
-	p.Failure = slices.Clone(p.Failure)
-	p.Evidence = maps.Clone(p.Evidence)
-	for i, e := range p.Evidence {
-		e.Success = slices.Clone(e.Success)
-		e.Failure = slices.Clone(e.Failure)
-		p.Evidence[i] = e
+	if err := s.t.ValidateProcedurePlan(plan); err != nil {
+		return terminal.ProcedurePlan{}, err
 	}
-	return p
+	return plan, nil
 }
 
 func (s *Session) prepareProcedure(ctx context.Context, kind OpKind, p terminal.Procedure, write bool) (*procedurePlan, error) {
-	return s.reviewProcedure(ctx, kind, freeze(p), write)
-}
-
-func (s *Session) reviewProcedure(ctx context.Context, kind OpKind, p terminal.Procedure, write bool) (*procedurePlan, error) {
-	if err := p.Validate(); err != nil {
-		return nil, failure.Wrap(failure.CodeInvalid, "connector: procedure", err)
-	}
-	if err := s.plan(reviewContext(ctx, kind, write), steps(p.Steps)); err != nil {
+	plan, err := s.compileProcedure(p)
+	if err != nil {
 		return nil, err
 	}
-	return &procedurePlan{kind, write, p}, nil
+	return s.reviewProcedure(ctx, kind, plan, write)
 }
 
-type executeProcedure func(context.Context, terminal.Procedure) (terminal.Receipt, error)
+func (s *Session) reviewProcedure(ctx context.Context, kind OpKind, plan terminal.ProcedurePlan, write bool) (*procedurePlan, error) {
+	ctx = reviewContext(ctx, kind, write)
+	if err := s.check(ctx, Check{Phase: CheckOperation}); err != nil {
+		return nil, err
+	}
+	if err := s.reviewChecks(ctx, plan); err != nil {
+		return nil, err
+	}
+	return &procedurePlan{kind, write, plan}, nil
+}
+
+type executeProcedure func(context.Context, terminal.ProcedurePlan) (terminal.Receipt, error)
 
 // Candidate lifecycle operations always use the same checked execution
 // path as ordinary commits, including admission, policy and receipts.
@@ -76,16 +74,8 @@ func (s *Session) runProcedure(ctx context.Context, plan *procedurePlan, execute
 }
 
 func (s *Session) executeStage(ctx context.Context, plan *procedurePlan) (StageResult, error) {
-	rec, err := s.runProcedure(ctx, plan, s.t.Execute)
+	rec, err := s.runProcedure(ctx, plan, s.t.ExecutePlan)
 	return stageOf(rec, err), err
-}
-
-func (s *Session) planSave(ctx context.Context) (*procedurePlan, error) {
-	sv, ok := driver.As[driver.Saver](s.drv)
-	if !ok {
-		return nil, failure.New(failure.CodeUnsupported, "connector: save")
-	}
-	return s.prepareProcedure(ctx, OpSave, sv.SaveProcedure(), true)
 }
 
 func (s *Session) planCheckpoint(ctx context.Context, kind OpKind, name string) (*procedurePlan, error) {

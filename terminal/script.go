@@ -1,11 +1,13 @@
 package terminal
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gatework/expect"
@@ -146,6 +148,12 @@ type ScriptPlan struct {
 	steps []compiledStep
 }
 
+// String keeps script variables, commands and replies out of logs.
+func (ScriptPlan) String() string { return "terminal.ScriptPlan" }
+
+// GoString also hides the plan when printed in Go syntax.
+func (p ScriptPlan) GoString() string { return p.String() }
+
 // Compile validates the entire dialogue and binds commands that do not
 // depend on device output. Answers belong to the preceding question.
 func (sc Script) Compile() (ScriptPlan, error) {
@@ -172,8 +180,7 @@ func (p ScriptPlan) Checks() []CommandCheck {
 	checks := make([]CommandCheck, 0, len(p.steps))
 	for i, st := range p.steps {
 		if st.static != "" {
-			cmd := st.command(st.static)
-			checks = append(checks, CommandCheck{Step: i + 1, Text: maskIf(cmd), Sensitive: cmd.Sensitive, Mode: cmd.Mode, Risk: cmd.Allow})
+			checks = append(checks, st.command(st.static).preview(i+1))
 		}
 	}
 	return checks
@@ -292,12 +299,26 @@ func (s *Session) RunScript(ctx context.Context, sc Script) (ScriptResult, error
 	return s.RunScriptPlan(ctx, plan)
 }
 
+// ValidateScriptPlan checks all declared modes without I/O, including those
+// on steps whose command text depends on runtime captures.
+func (s *Session) ValidateScriptPlan(plan ScriptPlan) error {
+	if len(plan.steps) == 0 {
+		return failure.New(failure.CodeInvalid, "terminal: script")
+	}
+	for i := range plan.steps {
+		if !s.c.graph.supports(plan.steps[i].Mode) {
+			return failure.New(failure.CodeUnsupported, "terminal: mode").Because("unknown_mode")
+		}
+	}
+	return nil
+}
+
 // RunScriptPlan executes a previously compiled dialogue. The caller may
 // reuse the plan concurrently on other sessions.
 func (s *Session) RunScriptPlan(ctx context.Context, plan ScriptPlan) (ScriptResult, error) {
 	res := ScriptResult{Name: plan.name, Vars: maps.Clone(plan.vars)}
-	if len(plan.steps) == 0 {
-		return res, failure.New(failure.CodeInvalid, "terminal: script")
+	if err := s.ValidateScriptPlan(plan); err != nil {
+		return res, err
 	}
 	if res.Vars == nil {
 		res.Vars = map[string]string{}
@@ -308,9 +329,9 @@ func (s *Session) RunScriptPlan(ctx context.Context, plan ScriptPlan) (ScriptRes
 	}
 	defer release()
 	defer func() { s.scriptStep = 0 }()
-	for _, st := range plan.steps {
-		if !s.c.graph.supports(st.Mode) {
-			return res, failure.New(failure.CodeUnsupported, "terminal: mode").Because("unknown_mode")
+	for i := range plan.steps {
+		if err := s.protectReplies(plan.steps[i].Rules); err != nil {
+			return res, err
 		}
 	}
 	for i, st := range plan.steps {
@@ -356,20 +377,16 @@ func (s *Session) step(ctx context.Context, i int, st compiledStep, vars map[str
 		}
 	}
 	r, err := s.run(ctx, cmd, st.until...)
-	sr.Response = cmd.project(r)
+	sr.Response = r.Response
 	if err != nil {
 		sr.Failure, sr.Reason = failure.Primary(err), Reason(failure.Reason(err))
 		return sr, err
 	}
-	sr.Failure, sr.Reason, sr.Evidence = judge(st.ScriptStep, r, vars)
-	if sr.OK() && len(st.Until) > 0 {
-		if s.question == "" {
-			sr.Failure, sr.Reason = failure.CodeUnconfirmed, ReasonNoUntil
-		} else if sr.Evidence == "" {
-			sr.Evidence = s.question
-		}
-	}
-	if !sr.OK() && (!st.Continue || len(st.until) > 0) {
+	decision := judge(st.ScriptStep, r.Response, s.evidence(strings.Join(r.body, "\n")), s.question)
+	sr.Failure, sr.Reason, sr.Evidence = decision.failure, decision.reason, decision.evidence
+	if sr.OK() {
+		maps.Copy(vars, decision.captures)
+	} else if !st.Continue || len(st.until) > 0 {
 		// Never send the next answer as an independent command at a prompt.
 		return sr, failure.New(sr.Failure, "terminal: script "+name).Because(string(sr.Reason))
 	}
@@ -385,27 +402,40 @@ func (s *Session) hangUp(ctx context.Context, err error) error {
 	return s.resync(ctx, err)
 }
 
-// judge decides the step from the device's answer and takes captures
-// into vars. It returns the failure and its reason, or the evidence.
-func judge(st ScriptStep, r Response, vars map[string]string) (failure.Code, Reason, Reason) {
+type stepDecision struct {
+	failure  failure.Code
+	reason   Reason
+	evidence Reason
+	captures map[string]string
+}
+
+// judge evaluates the entire reply before the caller publishes any captures.
+func judge(st ScriptStep, r Response, body evidenceText, question Reason) stepDecision {
 	if !r.OK() {
-		return failure.CodeRejected, r.Reason(), ""
+		return stepDecision{failure: failure.CodeRejected, reason: r.Reason()}
 	}
-	body := r.Text()
-	if sg, ok := match(st.Reject, body); ok {
-		return failure.CodeRejected, sg.Reason, ""
+	if sg, ok := match(st.Reject, body.text); ok {
+		return stepDecision{failure: failure.CodeRejected, reason: sg.Reason}
 	}
 	var evidence Reason
 	if len(st.Expect) > 0 {
-		evidence, _ = findEvidence(st.Expect, body)
+		evidence = body.expect(st.Expect)
 		if evidence == "" {
-			return failure.CodeUnconfirmed, ReasonNoEvidence, ""
+			return stepDecision{failure: failure.CodeUnconfirmed, reason: ReasonNoEvidence}
 		}
 	}
+	var values map[string]string
 	if len(st.Capture) > 0 {
-		if !(&captures{values: vars}).take(st.Capture, body) {
-			return failure.CodeUnconfirmed, ReasonNoCapture, ""
+		values = body.capture(st.Capture)
+		if len(values) == 0 {
+			return stepDecision{failure: failure.CodeUnconfirmed, reason: ReasonNoCapture}
 		}
 	}
-	return failure.CodeUnset, "", evidence
+	if len(st.Until) > 0 {
+		if question == "" {
+			return stepDecision{failure: failure.CodeUnconfirmed, reason: ReasonNoUntil, evidence: evidence}
+		}
+		evidence = cmp.Or(evidence, question)
+	}
+	return stepDecision{evidence: evidence, captures: values}
 }

@@ -1,9 +1,11 @@
 package vendors_test
 
 import (
+	"cmp"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/profiles"
@@ -81,6 +83,54 @@ func TestCapabilities(t *testing.T) {
 	}
 	if len(r.Platforms()) != len(want) {
 		t.Errorf("platforms = %v", r.Platforms())
+	}
+}
+
+func TestExportTimeout(t *testing.T) {
+	t.Parallel()
+	r := vendors.Builtin()
+	for _, platform := range r.Platforms() {
+		d, _ := r.Lookup(platform)
+		ex, ok := driver.As[driver.Exporter](d)
+		if !ok {
+			continue
+		}
+		t.Run(platform, func(t *testing.T) {
+			t.Parallel()
+			e := driver.Export{Server: "192.0.2.9", File: "core.cfg"}
+			var fallback time.Duration
+			switch platform {
+			case "juniper":
+				e.Protocol, e.Username = "scp", "backup"
+				fallback = 3 * time.Minute
+			case "h3c", "h3c_wireless", "huawei", "cisco_ios", "cisco_nxos":
+				fallback = 3 * time.Minute
+			case "palo_alto":
+				e.File = ""
+			}
+			for _, timeout := range []time.Duration{-1, 0, time.Second, 5 * time.Minute} {
+				e.Timeout = timeout
+				p, err := ex.ExportProcedure(e)
+				if timeout < 0 {
+					if err == nil {
+						t.Error("negative export timeout accepted")
+					}
+					continue
+				}
+				if err != nil || len(p.Steps) == 0 {
+					t.Fatalf("export: %v", err)
+				}
+				for i, cmd := range p.Steps {
+					var want time.Duration
+					if i == len(p.Steps)-1 {
+						want = cmp.Or(timeout, fallback)
+					}
+					if cmd.Timeout != want {
+						t.Errorf("timeout %v step %d: got %v, want %v", timeout, i+1, cmd.Timeout, want)
+					}
+				}
+			}
+		})
 	}
 }
 

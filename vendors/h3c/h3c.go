@@ -3,6 +3,7 @@
 package h3c
 
 import (
+	"cmp"
 	"regexp"
 	"time"
 
@@ -111,7 +112,7 @@ func (Switch) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	if !e.TFTP() {
 		return terminal.Procedure{}, driver.ErrUnsupported
 	}
-	if err := family.ValidateExport(e.Server, e.File, e.Source, e.VRF); err != nil {
+	if err := family.ValidateExport(e, e.Source, e.VRF); err != nil {
 		return terminal.Procedure{}, err
 	}
 	var steps []terminal.Command
@@ -124,10 +125,5 @@ func (Switch) ExportProcedure(e driver.Export) (terminal.Procedure, error) {
 	if e.VRF != "" {
 		cmd += " vpn-instance " + e.VRF
 	}
-	return terminal.Procedure{
-		Name:    "export",
-		Steps:   append(steps, terminal.Command{Text: cmd, Timeout: max(e.Timeout, 3*time.Minute)}),
-		Success: family.FileSent(),
-		Failure: family.FileFailed(),
-	}, nil
+	return family.UploadFile(steps, terminal.Command{Text: cmd, Timeout: cmp.Or(e.Timeout, 3*time.Minute)}), nil
 }
